@@ -1,54 +1,60 @@
 /* ============================================================
    finesse · register=product/h5 · 校园外卖四端 · 印刷票据语言
-   A=celadon-paper + pine-ink + persimmon · B=system-800/400 + tabular-mono
+   A=warm-paper + chili-red + espresso-ink · B=system-800/400 + tabular-mono
    C=ticket-receipt + rail-and-table · D=feedback-only
    E=printed-ticket/ledger · SOUL=6 SPECTACLE=1 DENSITY=7
    ------------------------------------------------------------
    所有颜色、字号、圆角、阴影只在这里定义。
    页面与组件一律引用 token，不写裸色值。
+   半透明色用 rgb 拆分变量：rgba(var(--ink-rgb), .08)
    ============================================================ */
 
 :root{
   /* ---------- 基底 ---------- */
-  --page:#E7EBDF;          /* 后台画布 */
-  --paper:#F2F4E8;         /* 手机页面底 */
-  --bg:#FBFCF6;            /* 卡片 */
-  --inset:#EAEEE0;         /* 内嵌块 / 表头 */
-  --border:rgba(14,32,23,.09);
-  --border-2:rgba(14,32,23,.17);
+  --page:#E6D8CB;          /* 后台画布 */
+  --paper:#F1E4D7;         /* 手机页面底 */
+  --bg:#FDF9F4;            /* 卡片 */
+  --inset:#EBDCCD;         /* 内嵌块 / 表头 */
+
+  --ink-rgb:36,22,16;
+  --light-rgb:246,237,229;
+
+  --border:rgba(var(--ink-rgb),.10);
+  --border-2:rgba(var(--ink-rgb),.19);
 
   /* ---------- 墨色 ---------- */
-  --ink-1:#0F1B15;
-  --ink-2:#31453A;
-  --ink-3:#5C6F64;
+  --ink-1:#241610;
+  --ink-2:#4E362A;
+  --ink-3:#715A4F;
 
   /* ---------- 夜面（骑手端 / 后台导航栏） ---------- */
-  --night:#0D1712;
-  --night-2:#15221B;
-  --night-3:#1D2C23;
-  --night-line:rgba(240,243,232,.11);
-  --n-ink-1:#F0F3E8;
-  --n-ink-2:#B3C0B5;
-  --n-ink-3:#84958A;
+  --night:#1A110C;
+  --night-2:#241811;
+  --night-3:#2F2017;
+  --night-line:rgba(var(--light-rgb),.11);
+  --n-ink-1:#F6EDE5;
+  --n-ink-2:#C2B0A2;
+  --n-ink-3:#957F70;
 
-  /* ---------- 信号色（时间与待办） ---------- */
-  --accent:#C0491F;
-  --accent-soft:rgba(192,73,31,.11);
-  --accent-deep:#8E3413;
-  --on-accent:#FFF8F4;
+  /* ---------- 信号色（时间、待办、主操作） ---------- */
+  --accent:#B83718;
+  --accent-soft:rgba(184,55,24,.11);
+  --accent-deep:#8A2508;
+  --on-accent:#FFF6F0;
+  --on-ink:#F8F0E8;
 
   /* ---------- 语义（状态，不当品牌色用） ---------- */
-  --jade:#1E6346;
-  --jade-soft:rgba(30,99,70,.11);
-  --ox:#8A2B22;
-  --ox-soft:rgba(138,43,34,.09);
-  --amber:#8F6314;
-  --amber-soft:rgba(143,99,20,.13);
+  --jade:#2C6B4A;
+  --jade-soft:rgba(44,107,74,.11);
+  --ox:#7A1E16;
+  --ox-soft:rgba(122,30,22,.10);
+  --amber:#8A5A12;
+  --amber-soft:rgba(138,90,18,.14);
 
-  /* ---------- 投影 ---------- */
-  --shadow:0 1px 2px rgba(14,32,23,.05), 0 1px 1px rgba(14,32,23,.04);
-  --shadow-lg:0 40px 90px -50px rgba(14,32,23,.45);
-  --glow:0 12px 32px -14px rgba(192,73,31,.55);
+  /* ---------- 投影（全部往暖墨偏） ---------- */
+  --shadow:0 1px 2px rgba(58,30,18,.05), 0 1px 1px rgba(58,30,18,.04);
+  --shadow-lg:0 40px 90px -50px rgba(58,30,18,.46);
+  --glow:0 12px 30px -14px rgba(184,55,24,.50);
 
   /* ---------- 圆角 ---------- */
   --r-l:26px;
@@ -89,6 +95,7 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
 ul,ol,dl,dd{margin:0;padding:0;list-style:none}
 h1,h2,h3,h4,p{margin:0}
 a{color:inherit;text-decoration:none}
+svg{display:block}
 
 .mono{
   font-family:var(--mono);
@@ -123,11 +130,11 @@ a{color:inherit;text-decoration:none}
 .btn:active{transform:scale(.972)}
 .btn:focus-visible{outline:none;box-shadow:0 0 0 3px var(--accent-soft),0 0 0 1px var(--accent)}
 
-.btn--ink{background:var(--ink-1);color:#F4F7EC;box-shadow:var(--shadow)}
-.btn--ink:active{background:#1B2C22}
+.btn--ink{background:var(--ink-1);color:var(--on-ink);box-shadow:var(--shadow)}
+.btn--ink:active{background:#33211A}
 
 .btn--signal{background:var(--accent);color:var(--on-accent);box-shadow:var(--glow)}
-.btn--signal:active{background:#A83D18}
+.btn--signal:active{background:#9C2C10}
 
 .btn--ghost{
   background:transparent;
@@ -137,12 +144,12 @@ a{color:inherit;text-decoration:none}
 .btn--ghost:active{background:var(--inset)}
 
 .btn--quiet{background:var(--inset);color:var(--ink-2)}
-.btn--quiet:active{background:#E2E7D7}
+.btn--quiet:active{background:#E3D2C1}
 
 .btn--danger{
   background:transparent;
   color:var(--ox);
-  border:1px solid rgba(138,43,34,.34);
+  border:1px solid rgba(122,30,22,.36);
 }
 .btn--danger:active{background:var(--ox-soft)}
 
@@ -178,7 +185,7 @@ a{color:inherit;text-decoration:none}
 .chip--signal{background:var(--accent-soft);color:var(--accent-deep)}
 .chip--amber{background:var(--amber-soft);color:var(--amber)}
 .chip--ox{background:var(--ox-soft);color:var(--ox)}
-.chip--night{background:rgba(240,243,232,.10);color:var(--n-ink-2)}
+.chip--night{background:rgba(var(--light-rgb),.10);color:var(--n-ink-2)}
 
 .st{display:inline-flex;align-items:center;gap:7px;font-size:var(--t-13);font-weight:600;white-space:nowrap}
 .st i{

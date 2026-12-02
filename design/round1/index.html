@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>校园外卖四端 · 任务 1 视觉方向</title>
+<title>校园外卖四端 · 任务 1 视觉方向（修订 2）</title>
 <link rel="stylesheet" href="assets/tokens.css">
 <style>
   html{scroll-behavior:smooth}
@@ -24,28 +24,38 @@
     text-wrap:balance;
   }
   .lead{
-    margin-top:14px;max-width:760px;
+    margin-top:14px;max-width:780px;
     font-size:var(--t-15);color:var(--ink-2);line-height:1.75;
   }
   .lead b{color:var(--ink-1);font-weight:650}
 
-  /* ---------- 方向 ---------- */
+  /* ---------- 改动 / 未改 ---------- */
   .dir{
-    margin-top:34px;
-    display:grid;grid-template-columns:1fr 1fr;gap:0;
+    margin-top:32px;
+    display:grid;grid-template-columns:1.15fr 1fr;gap:0;
     background:var(--bg);border:1px solid var(--border);border-radius:var(--r);
     box-shadow:var(--shadow);overflow:hidden;
   }
   .dir > div{padding:22px 24px}
-  .dir > div + div{border-left:1px solid var(--border)}
+  .dir > div + div{border-left:1px solid var(--border);background:var(--inset)}
   .dir h3{
     font-size:var(--t-11);letter-spacing:.10em;color:var(--ink-3);
-    font-weight:650;margin-bottom:9px;
+    font-weight:650;margin-bottom:11px;
   }
-  .dir p{font-size:var(--t-13);color:var(--ink-2);line-height:1.72}
-  .dir p + p{margin-top:8px}
-  .dir .bad h3{color:var(--ox)}
-  .dir .bad p{color:#6E4A44}
+  .dir ol{display:flex;flex-direction:column;gap:9px;counter-reset:i}
+  .dir li{
+    position:relative;padding-left:24px;
+    font-size:var(--t-13);color:var(--ink-2);line-height:1.7;
+  }
+  .dir li::before{
+    counter-increment:i;content:counter(i,decimal-leading-zero);
+    position:absolute;left:0;top:2px;
+    font-family:var(--mono);font-size:11px;color:var(--accent);
+    font-weight:600;letter-spacing:.02em;
+  }
+  .dir b{color:var(--ink-1);font-weight:650}
+  .dir .keep p{font-size:var(--t-13);color:var(--ink-2);line-height:1.75}
+  .dir .keep p + p{margin-top:8px}
 
   /* ---------- 段落 ---------- */
   .sec{margin-top:52px}
@@ -58,16 +68,14 @@
   .sec-h p{font-size:var(--t-12);color:var(--ink-3);margin-left:auto;text-align:right}
 
   /* ---------- 设备框 ---------- */
-  .row3{
-    display:flex;gap:22px;justify-content:center;flex-wrap:wrap;
-  }
+  .row3{display:flex;gap:22px;justify-content:center;flex-wrap:wrap}
   .cell{width:calc(390px * .87 + 18px)}
   .dev{
     --s:.87;
     padding:9px;
-    background:#101A14;
+    background:var(--night);
     border-radius:44px;
-    box-shadow:0 40px 80px -46px rgba(14,32,23,.55);
+    box-shadow:0 40px 80px -46px rgba(58,30,18,.55);
   }
   .dev .screen{
     width:calc(390px * var(--s));
@@ -96,14 +104,21 @@
   .cap a{
     display:inline-flex;align-items:center;gap:4px;
     margin-top:9px;font-size:var(--t-11);font-weight:600;color:var(--accent-deep);
-    border-bottom:1px solid rgba(192,73,31,.3);padding-bottom:1px;
+    border-bottom:1px solid rgba(184,55,24,.3);padding-bottom:1px;
   }
   .cap a svg{width:12px;height:12px}
 
+  .note-line{
+    margin-top:24px;padding:12px 15px;
+    background:var(--bg);border:1px solid var(--border);border-radius:12px;
+    font-size:var(--t-12);color:var(--ink-3);line-height:1.7;
+  }
+  .note-line b{color:var(--ink-2);font-weight:650}
+
   /* ---------- 后台框 ---------- */
   .dev-wide{
-    --s:.78;padding:10px;border-radius:16px;background:#0F1B15;
-    box-shadow:0 40px 90px -50px rgba(14,32,23,.6);
+    --s:.78;padding:10px;border-radius:16px;background:var(--night);
+    box-shadow:0 40px 90px -50px rgba(58,30,18,.6);
     width:calc(1440px * .78 + 20px);max-width:100%;margin:0 auto;
   }
   .dev-wide .screen{
@@ -143,16 +158,16 @@
   .sw .s{display:flex;gap:9px;align-items:center;min-width:0}
   .sw .c{
     width:38px;height:38px;border-radius:9px;flex:none;
-    border:1px solid rgba(14,32,23,.10);
+    border:1px solid rgba(var(--ink-rgb),.10);
   }
   .sw b{display:block;font-size:var(--t-12);font-weight:600;line-height:1.3}
-  .sw span{display:block;font-family:var(--mono);font-size:11.5px;color:var(--ink-3);margin-top:2px}
-  .sw i{display:block;font-style:normal;font-size:11.5px;color:var(--ink-3);margin-top:1px}
+  .sw span{display:block;font-family:var(--mono);font-size:var(--t-11);color:var(--ink-3);margin-top:2px}
+  .sw i{display:block;font-style:normal;font-size:var(--t-11);color:var(--ink-3);margin-top:1px}
 
   .ty{display:flex;flex-direction:column;gap:9px}
   .ty .r{display:flex;align-items:baseline;gap:12px}
   .ty .k{
-    width:70px;flex:none;font-family:var(--mono);font-size:11.5px;color:var(--ink-3);
+    width:70px;flex:none;font-family:var(--mono);font-size:var(--t-11);color:var(--ink-3);
   }
   .ty .v{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
@@ -175,7 +190,7 @@
     display:flex;justify-content:space-between;align-items:flex-end;
     padding:10px 0 14px;
   }
-  .specimen .tot span{font-size:11.5px;color:var(--ink-3);padding-bottom:3px}
+  .specimen .tot span{font-size:var(--t-11);color:var(--ink-3);padding-bottom:3px}
   .specimen .tot b{font-family:var(--mono);font-size:22px;font-weight:600;letter-spacing:-.03em}
 
   /* ---------- 待确认 ---------- */
@@ -195,7 +210,7 @@
   .ask b{font-size:var(--t-14);font-weight:650;display:block}
   .ask p{font-size:var(--t-12);color:var(--ink-2);margin-top:5px;line-height:1.68}
   .ask em{
-    display:inline-block;font-style:normal;font-size:11.5px;font-weight:650;
+    display:inline-block;font-style:normal;font-size:var(--t-11);font-weight:650;
     color:var(--accent-deep);background:var(--accent-soft);
     border-radius:5px;padding:1px 6px;margin-left:6px;vertical-align:1px;
   }
@@ -227,27 +242,29 @@
     <div class="doc-meta">
       <span>任务 01 / 视觉方向</span>
       <span class="sep"></span>
-      <span>校园外卖四端</span>
+      <span>修订 2 · 按三条选择调整</span>
       <span class="sep"></span>
       <span data-date>2026-12-02</span>
     </div>
     <h1>把一张订单，当成一张小票来设计</h1>
     <p class="lead">
-      这是四个代表页的第一版视觉方向，用同一笔虚构订单串起来：<b>#0186 · 湘味小炒 · 7 号楼 2 单元</b>。
-      页面都是可滚动的真实 HTML，不是截图。看完请告诉我配色、学生端要不要地图、商家端用什么设备，我按你的选择把四端推平，再进入任务 2 和 3。
+      同一笔虚构订单 <b>#0186 · 湘味小炒 · 7 号楼 2 单元</b> 串起四个端。这一版按你的三条选择改了：配色转暖、学生端补地图、商家端按小程序收敛。页面仍是可滚动的真实 HTML，不是截图。
     </p>
   </header>
 
   <section class="dir">
-    <div class="bad">
-      <h3>被否掉的默认</h3>
-      <p>「校园外卖」最容易滑向两套现成皮肤：消费级的黄橙外卖配色，和通用后台的蓝灰卡片墙。</p>
-      <p>前者会让商家端、骑手端看起来像给学生的另一个 App；后者会让四个端彼此不认识。这套方案两个都不用。</p>
-    </div>
     <div>
-      <h3>这一版的方向</h3>
-      <p>纸色底、墨绿字、柿子橙只用来标「需要你动作」。金额、票号、倒计时一律等宽对齐，小票用虚线和缺口切成餐品与金额两段。</p>
-      <p>骑手端整页转成夜面，因为那是唯一在户外、戴手套、单手使用的场景。一张订单在这门生意里真的会变成纸：商家打小票、骑手凭餐、站长对账，界面就跟着这张纸走。</p>
+      <h3>这一版改了什么</h3>
+      <ol>
+        <li><b>配色从墨绿转暖。</b>纸色换暖纸，墨绿换成暖黑，主操作从墨黑改成辣椒红。餐饮的热度交给红色承担，纸色只负责让小票和小票上的数字好读。</li>
+        <li><b>学生端加了地图。</b>只画商家到你这一栋：走过的路是实线，剩下的是虚线，骑手在两者交界处。中转站不出现在这张图上，和状态文案一致。</li>
+        <li><b>商家端按小程序收敛。</b>去掉毛玻璃改实色底栏，触控目标 44px 起，接单键放大到 46px。小程序里没有 hover，所有反馈都走按下态。</li>
+      </ol>
+    </div>
+    <div class="keep">
+      <h3>没动的部分</h3>
+      <p>票据语言不变：票号、虚线缺口、两侧半圆、等宽金额。四端共用一份 tokens，改一处全部同步。</p>
+      <p>骑手端仍然是全站唯一的夜面，也仍然是唯一能看段次和中转的地方。后台仍然只给汇总状态。</p>
     </div>
   </section>
 
@@ -267,9 +284,9 @@
           <div class="t"><b>学生 · 订单详情</b><span>390 × 844</span></div>
           <p class="goal">一眼看到「到哪一步」和「实际付了多少」</p>
           <ul>
-            <li>状态压成一句：配送中、预计送达、四段进度轨，全程没有中转节点。</li>
-            <li>到手价做成票据：商品、包装、配送、优惠分行，实付 30px 等宽数字。</li>
-            <li>售后单独一行，写明按商品申请、受可退余额限制。</li>
+            <li>状态压成一句：配送中、预计送达、路线图只到你的楼，不出现中转站。</li>
+            <li>票据式到手价：商品、包装、配送、优惠分行，实付 30px 等宽数字。</li>
+            <li>三段时间一行：接单 / 出餐 / 取餐。中转不再给学生新增可见节点。</li>
           </ul>
           <a href="screens/student.html" target="_blank">全屏打开
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17L17 7M17 7H9M17 7v8"/></svg>
@@ -282,12 +299,12 @@
           <div class="screen"><iframe src="screens/merchant.html" title="商家接单工作台"></iframe></div>
         </div>
         <div class="cap">
-          <div class="t"><b>商家 · 接单工作台</b><span>390 × 844</span></div>
+          <div class="t"><b>商家 · 接单工作台</b><span>小程序 390 × 844</span></div>
           <p class="goal">午高峰两秒判断接不接</p>
           <ul>
-            <li>剩余时间放右上角，少于 60 秒转柿子色，卡片顶边同步缩短。</li>
-            <li>备注用暖色块单独拎出来，不和餐品混在一起。</li>
-            <li>接单、拒单常驻卡底；拒单是描边，减少误触。制作中单独一段，打印失败可重试。</li>
+            <li>剩余时间放右上角，少于 60 秒转辣椒红，卡片顶边同步缩短。</li>
+            <li>接单键 46px 辣椒红，拒单是描边，指头落点不会错。</li>
+            <li>备注用暖色块单独拎出；制作中单独一段，打印失败可重试。</li>
           </ul>
           <a href="screens/merchant.html" target="_blank">全屏打开
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17L17 7M17 7H9M17 7v8"/></svg>
@@ -314,6 +331,10 @@
       </div>
 
     </div>
+
+    <p class="note-line">
+      <b>地图说明。</b>原型里是同尺寸的路线示意图，用来定版式和信息层级。生产环境接腾讯地图（国内合规白名单），按同一块尺寸、同一组标注替换，只画商家到交付点的路径，不暴露中转站。Key 与配额需要项目方申请。
+    </p>
   </section>
 
   <section class="sec">
@@ -346,39 +367,39 @@
         <div class="sw">
           <div class="s">
             <span class="c" style="background:var(--paper)"></span>
-            <div><b>纸色</b><span>#F2F4E8</span><i>移动端页面底</i></div>
+            <div><b>暖纸</b><span>#F1E4D7</span><i>移动端页面底</i></div>
           </div>
           <div class="s">
             <span class="c" style="background:var(--ink-1)"></span>
-            <div><b>墨绿</b><span>#0F1B15</span><i>主按钮 / 正文</i></div>
+            <div><b>暖黑</b><span>#241610</span><i>正文 / 次主按钮</i></div>
           </div>
           <div class="s">
             <span class="c" style="background:var(--accent)"></span>
-            <div><b>柿子</b><span>#C0491F</span><i>只标时间与待办</i></div>
+            <div><b>辣椒</b><span>#B83718</span><i>主操作 / 时间压力</i></div>
           </div>
           <div class="s">
             <span class="c" style="background:var(--jade)"></span>
-            <div><b>青竹</b><span>#1E6346</span><i>完成 / 正常</i></div>
+            <div><b>青竹</b><span>#2C6B4A</span><i>完成 / 正常</i></div>
           </div>
           <div class="s">
             <span class="c" style="background:var(--ox)"></span>
-            <div><b>绛红</b><span>#8A2B22</span><i>超时 / 异常</i></div>
+            <div><b>绛红</b><span>#7A1E16</span><i>超时 / 异常</i></div>
           </div>
           <div class="s">
             <span class="c" style="background:var(--amber)"></span>
-            <div><b>陈黄</b><span>#8F6314</span><i>待处理 / 备注</i></div>
+            <div><b>陈黄</b><span>#8A5A12</span><i>待处理 / 备注</i></div>
           </div>
           <div class="s">
             <span class="c" style="background:var(--night)"></span>
-            <div><b>夜面</b><span>#0D1712</span><i>骑手端 / 导航栏</i></div>
+            <div><b>夜面</b><span>#1A110C</span><i>骑手端 / 导航栏</i></div>
           </div>
           <div class="s">
             <span class="c" style="background:var(--bg)"></span>
-            <div><b>卡面</b><span>#FBFCF6</span><i>小票 / 卡片</i></div>
+            <div><b>卡面</b><span>#FDF9F4</span><i>小票 / 卡片</i></div>
           </div>
         </div>
         <p style="margin-top:14px;font-size:var(--t-11);color:var(--ink-3);line-height:1.6">
-          没有一个纯白或纯黑。柿子橙只回答一个问题：现在哪件事需要你动手，它从不做装饰。
+          没有一个纯白或纯黑。辣椒红只回答一个问题：现在哪件事需要你动手，它从不做装饰。
         </p>
       </div>
 
@@ -401,18 +422,18 @@
       <div class="panel">
         <h3>按钮</h3>
         <div class="btns">
-          <button class="btn btn--ink">接单</button>
-          <button class="btn btn--signal">确认入站</button>
+          <button class="btn btn--signal">接单</button>
+          <button class="btn btn--ink">出餐</button>
           <button class="btn btn--ghost">联系商家</button>
           <button class="btn btn--danger">拒单</button>
         </div>
         <div class="btns" style="margin-top:10px">
-          <button class="btn btn--sm btn--ink">出餐</button>
+          <button class="btn btn--sm btn--signal">确认入站</button>
           <button class="btn btn--sm btn--ghost">补打</button>
           <button class="btn btn--lg btn--ink" style="flex:1">确认送达</button>
         </div>
         <p style="margin-top:14px;font-size:var(--t-11);color:var(--ink-3);line-height:1.6">
-          墨色是常规动作，柿子色只留给骑手的关键确认，描边是可能后悔的动作。高度 44 / 52 / 60 三档，都过 44px 触控底线。
+          辣椒红是「现在要做的这一件」，暖黑是常规动作，描边是可能后悔的动作。高度 44 / 52 / 60 三档，都过 44px 触控底线。
         </p>
       </div>
 
@@ -440,30 +461,30 @@
 
   <section class="sec">
     <div class="sec-h">
-      <h2>需要你定三件事</h2>
-      <p>定完我就按选择把四端推平</p>
+      <h2>还剩三件要你定</h2>
+      <p>这三件会改到实现方式，不是改配色</p>
     </div>
 
     <div class="ask">
       <div class="item">
         <span class="n">01</span>
         <div>
-          <b>配色走哪一头<em>影响全部四端</em></b>
-          <p>现在是纸色 + 墨绿 + 柿子橙，偏克制、偏机构感。如果你希望更贴餐饮的热度，可以整体转砖红；想更冷静就压掉柿子橙，只留墨绿和青竹。选定后我一次推平，不再逐页调。</p>
+          <b>商家端做小程序，还是 App<em>影响硬件能力</em></b>
+          <p>小程序免安装、商家扫码即用，但小程序里接蓝牙小票打印机要走微信的蓝牙接口，后台常驻和到点强提醒也受限；App 能直连打印机、能后台响铃，代价是要装、要更新。你店里的打印机型号决定这一条，告诉我型号我按实际能力排任务 2 的打印流程。</p>
         </div>
       </div>
       <div class="item">
         <span class="n">02</span>
         <div>
-          <b>学生端要不要地图<em>影响详情页结构</em></b>
-          <p>这一版用四段进度轨代替地图，好处是「配送中」这件事不会被中转路线拆穿。要地图的话，下一轮我做成真实路径组件，只画商家到你这一栋，不画中转站。</p>
+          <b>腾讯地图的 Key 和配额谁来申请<em>上线前必须到位</em></b>
+          <p>国内合规只认腾讯、高德、百度、天地图。我按腾讯地图排的实现，需要项目方的账号申请 Key 并配到部署环境，测试阶段先用示意图。你确认用腾讯，我就把它写进任务 2 的联调清单。</p>
         </div>
       </div>
       <div class="item">
         <span class="n">03</span>
         <div>
-          <b>商家端用什么设备<em>影响接单区布局</em></b>
-          <p>现在按 390 手机画，一屏两张待接单。如果店里实际是平板或收银机横屏，给我一个大致尺寸，我改横版：左列排队、右列详情，接单按钮会更大。</p>
+          <b>骑手端要不要导航图<em>影响进行中页高度</em></b>
+          <p>这一版骑手页保持单屏、只放确认动作，导航交给手机里的地图 App。如果要在页面内嵌路线，我会把「二段说明」收成一行，腾出约 100px 放一张窄图，但确认键会被往下推。</p>
         </div>
       </div>
     </div>
@@ -471,10 +492,10 @@
 
   <footer class="foot">
     <div style="flex:1;min-width:280px">
-      <b>说明。</b>本页所有姓名、电话、金额、单号均为演示数据。四个页面共用 <span class="mono">assets/tokens.css</span>，时间按当前时刻生成，所以不会出现状态栏和订单时间对不上的情况。
+      <b>说明。</b>本页所有姓名、电话、金额、单号均为演示数据。四个页面共用 <span class="mono">assets/tokens.css</span>，时间按当前时刻生成，不会出现状态栏和订单时间对不上。
     </div>
     <div style="flex:1;min-width:280px">
-      <b>下一步。</b>确认后执行任务 2（补齐四端原型，覆盖 PRD 首期功能表）与任务 3（同一订单联动四端、跑异常场景、出交付材料与提交号）。
+      <b>下一步。</b>这三件定了我就执行任务 2（补齐四端原型，覆盖 PRD 首期功能表）与任务 3（同一订单联动四端、跑异常场景、出交付材料与提交号）。
     </div>
   </footer>
 

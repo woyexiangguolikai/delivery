@@ -3,15 +3,15 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
-<meta name="theme-color" content="#0D1712">
+<meta name="theme-color" content="#1A110C">
 <title>骑手 · 进行中</title>
 <link rel="stylesheet" href="../assets/tokens.css">
 <style>
-  :root{ --n-jade:#63BE92; }
+  :root{ --n-jade:#8FBE94; }
 
   html,body{height:100%;overflow-x:clip}
   body{
-    overflow:hidden;background:#0A110D;
+    overflow:hidden;background:#120B08;
     display:flex;align-items:center;justify-content:center;
   }
   .phone{
@@ -38,10 +38,10 @@
     display:grid;grid-template-columns:44px 1fr 44px;align-items:center;
   }
   .nav .icon-btn{color:var(--n-ink-1)}
-  .nav .icon-btn:active{background:rgba(240,243,232,.10)}
+  .nav .icon-btn:active{background:rgba(var(--light-rgb),.10)}
   .nav-t{display:flex;align-items:center;gap:8px;min-width:0}
   .nav-t h1{font-size:var(--t-17);font-weight:700;letter-spacing:.01em}
-  .nav-t .chip{background:rgba(192,73,31,.20);color:#F2A88B}
+  .nav-t .chip{background:rgba(184,55,24,.20);color:#EFA78C}
 
   /* ---------- 滚动区 ---------- */
   #app{
@@ -69,7 +69,7 @@
     font-size:var(--t-13);color:var(--n-ink-2);
   }
   .dest-m .mono{color:var(--n-ink-1);font-size:var(--t-13)}
-  .dest-m .dot{width:2px;height:2px;border-radius:50%;background:rgba(240,243,232,.3);display:inline-block;transform:translateY(-3px)}
+  .dest-m .dot{width:2px;height:2px;border-radius:50%;background:rgba(var(--light-rgb),.3);display:inline-block;transform:translateY(-3px)}
 
   .timebox{
     position:relative;overflow:hidden;
@@ -88,7 +88,7 @@
   .timebox .big small{font-size:13px;font-weight:500;letter-spacing:0;margin-left:2px;color:var(--n-ink-2)}
   .timebox .due{text-align:right;font-size:var(--t-11);color:var(--n-ink-3);line-height:1.5}
   .timebox .due b{display:block;font-family:var(--mono);font-size:var(--t-14);color:var(--n-ink-1);font-weight:600}
-  .meter{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(240,243,232,.09)}
+  .meter{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(var(--light-rgb),.09)}
   .meter i{display:block;height:100%;width:68%;background:var(--accent)}
 
   /* ---------- 段次轨 ---------- */
@@ -103,17 +103,17 @@
   }
   .steps::after{
     content:"";position:absolute;left:37.5%;width:50%;top:5px;height:1px;
-    background-image:linear-gradient(90deg,rgba(240,243,232,.34) 0 4px,transparent 4px 8px);
+    background-image:linear-gradient(90deg,rgba(var(--light-rgb),.34) 0 4px,transparent 4px 8px);
     background-size:8px 1px;
   }
   .steps li{display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center}
   .steps i{
     width:11px;height:11px;border-radius:50%;
-    background:var(--night);border:1px solid rgba(240,243,232,.26);
+    background:var(--night);border:1px solid rgba(var(--light-rgb),.26);
     position:relative;z-index:1;
   }
   .steps .done i{background:var(--n-jade);border-color:var(--n-jade)}
-  .steps .now i{background:var(--accent);border-color:var(--accent);box-shadow:0 0 0 4px rgba(192,73,31,.24)}
+  .steps .now i{background:var(--accent);border-color:var(--accent);box-shadow:0 0 0 4px rgba(184,55,24,.24)}
   .steps b{font-size:var(--t-11);font-weight:600;color:var(--n-ink-3)}
   .steps .done b{color:var(--n-ink-2)}
   .steps .now b{color:var(--n-ink-1)}
@@ -144,26 +144,26 @@
     display:flex;align-items:center;gap:11px;
     padding:13px 12px;border-radius:12px;
     border:1px solid var(--night-line);
-    background:rgba(240,243,232,.02);
+    background:rgba(var(--light-rgb),.02);
     text-align:left;
     transition:border-color .16s ease,background-color .16s ease;
   }
   .opt + .opt{margin-top:8px}
   .opt .rd{
     width:18px;height:18px;border-radius:50%;flex:none;
-    border:1.5px solid rgba(240,243,232,.34);
+    border:1.5px solid rgba(var(--light-rgb),.34);
     display:grid;place-items:center;
   }
   .opt .rd::after{content:"";width:8px;height:8px;border-radius:50%;background:transparent}
-  .opt.on{border-color:rgba(192,73,31,.55);background:rgba(192,73,31,.10)}
+  .opt.on{border-color:rgba(184,55,24,.55);background:rgba(184,55,24,.10)}
   .opt.on .rd{border-color:var(--accent)}
   .opt.on .rd::after{background:var(--accent)}
   .opt .oi{flex:1;min-width:0}
   .opt .oi b{display:block;font-size:var(--t-14);font-weight:650;letter-spacing:-.005em}
   .opt .oi i{display:block;font-style:normal;font-size:var(--t-11);color:var(--n-ink-3);margin-top:3px}
   .opt .pick{
-    font-size:11.5px;font-weight:650;color:#F2A88B;
-    background:rgba(192,73,31,.18);border-radius:99px;padding:3px 7px;flex:none;
+    font-size:11.5px;font-weight:650;color:#EFA78C;
+    background:rgba(184,55,24,.18);border-radius:99px;padding:3px 7px;flex:none;
   }
   .opt:active{transform:scale(.99)}
 
@@ -172,7 +172,7 @@
     margin-top:14px;
     display:flex;gap:10px;align-items:flex-start;
     padding:12px 14px;
-    border:1px dashed rgba(240,243,232,.20);
+    border:1px dashed rgba(var(--light-rgb),.20);
     border-radius:12px;
   }
   .split svg{width:16px;height:16px;flex:none;margin-top:1px;color:var(--n-ink-3)}
@@ -194,7 +194,7 @@
     transition:background-color .16s ease,transform .16s ease;
   }
   .act-row button svg{width:15px;height:15px}
-  .act-row button:active{background:rgba(240,243,232,.06);transform:scale(.985)}
+  .act-row button:active{background:rgba(var(--light-rgb),.06);transform:scale(.985)}
 
   .next-hint{
     text-align:center;font-size:var(--t-11);color:var(--n-ink-3);
@@ -204,11 +204,11 @@
   .btn--lg{width:100%;font-weight:700;letter-spacing:.02em}
 
   @media (min-width:560px){
-    body{background:radial-gradient(120% 90% at 50% 0%, #14241C 0%, #080F0B 66%)}
+    body{background:radial-gradient(120% 90% at 50% 0%, #241811 0%, #100A07 66%)}
     .phone{
       width:390px;height:min(844px,94vh);
-      border-radius:44px;border:1px solid rgba(240,243,232,.10);
-      box-shadow:0 46px 110px -34px rgba(0,0,0,.75),0 0 0 10px #060B08;
+      border-radius:44px;border:1px solid rgba(var(--light-rgb),.10);
+      box-shadow:0 46px 110px -34px rgba(0,0,0,.75),0 0 0 10px #100A07;
     }
     .actions{border-radius:0 0 44px 44px}
   }
