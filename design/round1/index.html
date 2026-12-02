@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>校园外卖四端 · 任务 1 视觉方向</title>
+<link rel="stylesheet" href="assets/tokens.css">
+<style>
+  html{scroll-behavior:smooth}
+  body{background:var(--page);color:var(--ink-1);line-height:1.6}
+
+  .wrap{max-width:1240px;margin:0 auto;padding:44px 32px 90px}
+
+  /* ---------- 页头 ---------- */
+  .doc-meta{
+    display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+    font-family:var(--mono);font-size:var(--t-11);
+    color:var(--ink-3);letter-spacing:.06em;
+  }
+  .doc-meta .sep{width:3px;height:3px;border-radius:50%;background:var(--border-2)}
+  h1{
+    margin-top:14px;
+    font-size:38px;line-height:1.18;font-weight:800;letter-spacing:-.035em;
+    text-wrap:balance;
+  }
+  .lead{
+    margin-top:14px;max-width:760px;
+    font-size:var(--t-15);color:var(--ink-2);line-height:1.75;
+  }
+  .lead b{color:var(--ink-1);font-weight:650}
+
+  /* ---------- 方向 ---------- */
+  .dir{
+    margin-top:34px;
+    display:grid;grid-template-columns:1fr 1fr;gap:0;
+    background:var(--bg);border:1px solid var(--border);border-radius:var(--r);
+    box-shadow:var(--shadow);overflow:hidden;
+  }
+  .dir > div{padding:22px 24px}
+  .dir > div + div{border-left:1px solid var(--border)}
+  .dir h3{
+    font-size:var(--t-11);letter-spacing:.10em;color:var(--ink-3);
+    font-weight:650;margin-bottom:9px;
+  }
+  .dir p{font-size:var(--t-13);color:var(--ink-2);line-height:1.72}
+  .dir p + p{margin-top:8px}
+  .dir .bad h3{color:var(--ox)}
+  .dir .bad p{color:#6E4A44}
+
+  /* ---------- 段落 ---------- */
+  .sec{margin-top:52px}
+  .sec-h{
+    display:flex;align-items:baseline;gap:14px;
+    padding-bottom:12px;border-bottom:1px solid var(--border-2);
+    margin-bottom:22px;
+  }
+  .sec-h h2{font-size:var(--t-20);font-weight:750;letter-spacing:-.02em}
+  .sec-h p{font-size:var(--t-12);color:var(--ink-3);margin-left:auto;text-align:right}
+
+  /* ---------- 设备框 ---------- */
+  .row3{
+    display:flex;gap:22px;justify-content:center;flex-wrap:wrap;
+  }
+  .cell{width:calc(390px * .87 + 18px)}
+  .dev{
+    --s:.87;
+    padding:9px;
+    background:#101A14;
+    border-radius:44px;
+    box-shadow:0 40px 80px -46px rgba(14,32,23,.55);
+  }
+  .dev .screen{
+    width:calc(390px * var(--s));
+    height:calc(844px * var(--s));
+    border-radius:36px;overflow:hidden;position:relative;
+    background:var(--paper);
+  }
+  .dev iframe{
+    width:390px;height:844px;border:0;display:block;
+    transform:scale(var(--s));transform-origin:0 0;
+  }
+  .cap{margin-top:14px}
+  .cap .t{display:flex;align-items:baseline;gap:8px}
+  .cap .t b{font-size:var(--t-15);font-weight:700}
+  .cap .t span{font-family:var(--mono);font-size:var(--t-11);color:var(--ink-3)}
+  .cap .goal{font-size:var(--t-12);color:var(--ink-3);margin-top:3px}
+  .cap ul{margin-top:10px;display:flex;flex-direction:column;gap:6px}
+  .cap li{
+    position:relative;padding-left:13px;
+    font-size:var(--t-12);color:var(--ink-2);line-height:1.6;
+  }
+  .cap li::before{
+    content:"";position:absolute;left:0;top:8px;
+    width:5px;height:5px;border-radius:50%;background:var(--border-2);
+  }
+  .cap a{
+    display:inline-flex;align-items:center;gap:4px;
+    margin-top:9px;font-size:var(--t-11);font-weight:600;color:var(--accent-deep);
+    border-bottom:1px solid rgba(192,73,31,.3);padding-bottom:1px;
+  }
+  .cap a svg{width:12px;height:12px}
+
+  /* ---------- 后台框 ---------- */
+  .dev-wide{
+    --s:.78;padding:10px;border-radius:16px;background:#0F1B15;
+    box-shadow:0 40px 90px -50px rgba(14,32,23,.6);
+    width:calc(1440px * .78 + 20px);max-width:100%;margin:0 auto;
+  }
+  .dev-wide .screen{
+    width:calc(1440px * var(--s));height:calc(900px * var(--s));
+    border-radius:7px;overflow:hidden;position:relative;background:var(--bg);
+  }
+  .dev-wide iframe{
+    width:1440px;height:900px;border:0;display:block;
+    transform:scale(var(--s));transform-origin:0 0;
+  }
+  .wide-notes{
+    display:grid;grid-template-columns:repeat(3,1fr);gap:22px;
+    margin-top:22px;
+  }
+  .wide-notes li{
+    position:relative;padding-left:13px;
+    font-size:var(--t-12);color:var(--ink-2);line-height:1.65;
+  }
+  .wide-notes li::before{
+    content:"";position:absolute;left:0;top:8px;
+    width:5px;height:5px;border-radius:50%;background:var(--border-2);
+  }
+  .wide-notes b{color:var(--ink-1);font-weight:650}
+
+  /* ---------- 样式规范 ---------- */
+  .spec{display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:start}
+  .panel{
+    background:var(--bg);border:1px solid var(--border);border-radius:var(--r);
+    box-shadow:var(--shadow);padding:20px 20px 22px;
+  }
+  .panel h3{
+    font-size:var(--t-11);letter-spacing:.10em;color:var(--ink-3);
+    font-weight:650;margin-bottom:14px;
+  }
+
+  .sw{display:grid;grid-template-columns:repeat(2,1fr);gap:11px}
+  .sw .s{display:flex;gap:9px;align-items:center;min-width:0}
+  .sw .c{
+    width:38px;height:38px;border-radius:9px;flex:none;
+    border:1px solid rgba(14,32,23,.10);
+  }
+  .sw b{display:block;font-size:var(--t-12);font-weight:600;line-height:1.3}
+  .sw span{display:block;font-family:var(--mono);font-size:11.5px;color:var(--ink-3);margin-top:2px}
+  .sw i{display:block;font-style:normal;font-size:11.5px;color:var(--ink-3);margin-top:1px}
+
+  .ty{display:flex;flex-direction:column;gap:9px}
+  .ty .r{display:flex;align-items:baseline;gap:12px}
+  .ty .k{
+    width:70px;flex:none;font-family:var(--mono);font-size:11.5px;color:var(--ink-3);
+  }
+  .ty .v{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+  .btns{display:flex;flex-wrap:wrap;gap:9px}
+  .btns .btn{flex:none}
+
+  .sts{display:flex;flex-direction:column;gap:10px}
+  .sts .r{display:flex;align-items:center;gap:12px}
+  .sts .r .st{width:96px;flex:none}
+  .sts .r p{font-size:var(--t-11);color:var(--ink-3);line-height:1.45}
+
+  .specimen{
+    margin-top:12px;background:var(--paper);border:1px solid var(--border);
+    border-radius:12px;padding:14px 14px 0;
+  }
+  .specimen .l{display:flex;align-items:baseline;gap:8px;font-size:var(--t-12);padding:4px 0}
+  .specimen .l span{flex:1;min-width:0}
+  .specimen .l b{font-family:var(--mono);font-size:var(--t-12);font-weight:500}
+  .specimen .tot{
+    display:flex;justify-content:space-between;align-items:flex-end;
+    padding:10px 0 14px;
+  }
+  .specimen .tot span{font-size:11.5px;color:var(--ink-3);padding-bottom:3px}
+  .specimen .tot b{font-family:var(--mono);font-size:22px;font-weight:600;letter-spacing:-.03em}
+
+  /* ---------- 待确认 ---------- */
+  .ask{
+    background:var(--bg);border:1px solid var(--border);border-radius:var(--r);
+    box-shadow:var(--shadow);overflow:hidden;
+  }
+  .ask .item{
+    display:grid;grid-template-columns:26px 1fr;gap:12px;
+    padding:18px 22px;
+  }
+  .ask .item + .item{border-top:1px solid var(--border)}
+  .ask .n{
+    font-family:var(--mono);font-size:var(--t-12);color:var(--ink-3);
+    padding-top:1px;
+  }
+  .ask b{font-size:var(--t-14);font-weight:650;display:block}
+  .ask p{font-size:var(--t-12);color:var(--ink-2);margin-top:5px;line-height:1.68}
+  .ask em{
+    display:inline-block;font-style:normal;font-size:11.5px;font-weight:650;
+    color:var(--accent-deep);background:var(--accent-soft);
+    border-radius:5px;padding:1px 6px;margin-left:6px;vertical-align:1px;
+  }
+
+  .foot{
+    margin-top:56px;padding-top:18px;border-top:1px solid var(--border-2);
+    display:flex;align-items:flex-start;gap:20px;flex-wrap:wrap;
+    font-size:var(--t-11);color:var(--ink-3);line-height:1.7;
+  }
+  .foot b{color:var(--ink-2);font-weight:600}
+
+  @media (max-width:1080px){
+    .spec{grid-template-columns:1fr}
+    .dir{grid-template-columns:1fr}
+    .dir > div + div{border-left:0;border-top:1px solid var(--border)}
+    .wide-notes{grid-template-columns:1fr}
+  }
+  @media (max-width:760px){
+    .wrap{padding:30px 18px 60px}
+    h1{font-size:29px}
+    .row3{gap:18px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="doc-meta">
+      <span>任务 01 / 视觉方向</span>
+      <span class="sep"></span>
+      <span>校园外卖四端</span>
+      <span class="sep"></span>
+      <span data-date>2026-12-02</span>
+    </div>
+    <h1>把一张订单，当成一张小票来设计</h1>
+    <p class="lead">
+      这是四个代表页的第一版视觉方向，用同一笔虚构订单串起来：<b>#0186 · 湘味小炒 · 7 号楼 2 单元</b>。
+      页面都是可滚动的真实 HTML，不是截图。看完请告诉我配色、学生端要不要地图、商家端用什么设备，我按你的选择把四端推平，再进入任务 2 和 3。
+    </p>
+  </header>
+
+  <section class="dir">
+    <div class="bad">
+      <h3>被否掉的默认</h3>
+      <p>「校园外卖」最容易滑向两套现成皮肤：消费级的黄橙外卖配色，和通用后台的蓝灰卡片墙。</p>
+      <p>前者会让商家端、骑手端看起来像给学生的另一个 App；后者会让四个端彼此不认识。这套方案两个都不用。</p>
+    </div>
+    <div>
+      <h3>这一版的方向</h3>
+      <p>纸色底、墨绿字、柿子橙只用来标「需要你动作」。金额、票号、倒计时一律等宽对齐，小票用虚线和缺口切成餐品与金额两段。</p>
+      <p>骑手端整页转成夜面，因为那是唯一在户外、戴手套、单手使用的场景。一张订单在这门生意里真的会变成纸：商家打小票、骑手凭餐、站长对账，界面就跟着这张纸走。</p>
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h">
+      <h2>移动三端</h2>
+      <p>帧内可滚动 · 点标题下方链接可全屏打开</p>
+    </div>
+
+    <div class="row3">
+
+      <div class="cell">
+        <div class="dev">
+          <div class="screen"><iframe src="screens/student.html" title="学生订单详情"></iframe></div>
+        </div>
+        <div class="cap">
+          <div class="t"><b>学生 · 订单详情</b><span>390 × 844</span></div>
+          <p class="goal">一眼看到「到哪一步」和「实际付了多少」</p>
+          <ul>
+            <li>状态压成一句：配送中、预计送达、四段进度轨，全程没有中转节点。</li>
+            <li>到手价做成票据：商品、包装、配送、优惠分行，实付 30px 等宽数字。</li>
+            <li>售后单独一行，写明按商品申请、受可退余额限制。</li>
+          </ul>
+          <a href="screens/student.html" target="_blank">全屏打开
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17L17 7M17 7H9M17 7v8"/></svg>
+          </a>
+        </div>
+      </div>
+
+      <div class="cell">
+        <div class="dev">
+          <div class="screen"><iframe src="screens/merchant.html" title="商家接单工作台"></iframe></div>
+        </div>
+        <div class="cap">
+          <div class="t"><b>商家 · 接单工作台</b><span>390 × 844</span></div>
+          <p class="goal">午高峰两秒判断接不接</p>
+          <ul>
+            <li>剩余时间放右上角，少于 60 秒转柿子色，卡片顶边同步缩短。</li>
+            <li>备注用暖色块单独拎出来，不和餐品混在一起。</li>
+            <li>接单、拒单常驻卡底；拒单是描边，减少误触。制作中单独一段，打印失败可重试。</li>
+          </ul>
+          <a href="screens/merchant.html" target="_blank">全屏打开
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17L17 7M17 7H9M17 7v8"/></svg>
+          </a>
+        </div>
+      </div>
+
+      <div class="cell">
+        <div class="dev">
+          <div class="screen"><iframe src="screens/rider.html" title="骑手进行中"></iframe></div>
+        </div>
+        <div class="cap">
+          <div class="t"><b>骑手 · 进行中</b><span>390 × 844</span></div>
+          <p class="goal">戴手套、在太阳下、单手完成一次确认</p>
+          <ul>
+            <li>顶部直接写「去哪」，不是「配送中」；距离、骑行时间、件数一行给全。</li>
+            <li>段次轨在入站与二段之间断开，虚线表示这一段不归你。</li>
+            <li>主按钮 60px 常驻底部，上面一行小字复述即将提交的动作。</li>
+          </ul>
+          <a href="screens/rider.html" target="_blank">全屏打开
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17L17 7M17 7H9M17 7v8"/></svg>
+          </a>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h">
+      <h2>站长端 · 订单列表</h2>
+      <p>桌面 1440 × 900 · 缩放预览</p>
+    </div>
+
+    <div class="dev-wide">
+      <div class="screen"><iframe src="screens/station.html" title="站长订单列表"></iframe></div>
+    </div>
+
+    <ul class="wide-notes">
+      <li><b>异常在 3 秒内被找到。</b>顶部一条异常条写明「2 单待接超时，最长 8 分 12 秒」，一键筛出；超时行整行浅红底，状态里单独一行时间。</li>
+      <li><b>只给汇总状态。</b>右侧详情是出餐、取餐、承诺送达，段次和中转节点不出现在这个视图。骑手端才是唯一能看段次的地方。</li>
+      <li><b>金额能对上账。</b>实付 36.00 = 商户应结 31.16 + 平台服务费 1.84 + 配送费 3.00，首单券 5 元注明由平台出资。</li>
+    </ul>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h">
+      <h2>共用颜色 · 字级 · 按钮 · 状态</h2>
+      <p>四个页面共用一份 tokens，改一处四端同步</p>
+    </div>
+
+    <div class="spec">
+
+      <div class="panel">
+        <h3>颜色</h3>
+        <div class="sw">
+          <div class="s">
+            <span class="c" style="background:var(--paper)"></span>
+            <div><b>纸色</b><span>#F2F4E8</span><i>移动端页面底</i></div>
+          </div>
+          <div class="s">
+            <span class="c" style="background:var(--ink-1)"></span>
+            <div><b>墨绿</b><span>#0F1B15</span><i>主按钮 / 正文</i></div>
+          </div>
+          <div class="s">
+            <span class="c" style="background:var(--accent)"></span>
+            <div><b>柿子</b><span>#C0491F</span><i>只标时间与待办</i></div>
+          </div>
+          <div class="s">
+            <span class="c" style="background:var(--jade)"></span>
+            <div><b>青竹</b><span>#1E6346</span><i>完成 / 正常</i></div>
+          </div>
+          <div class="s">
+            <span class="c" style="background:var(--ox)"></span>
+            <div><b>绛红</b><span>#8A2B22</span><i>超时 / 异常</i></div>
+          </div>
+          <div class="s">
+            <span class="c" style="background:var(--amber)"></span>
+            <div><b>陈黄</b><span>#8F6314</span><i>待处理 / 备注</i></div>
+          </div>
+          <div class="s">
+            <span class="c" style="background:var(--night)"></span>
+            <div><b>夜面</b><span>#0D1712</span><i>骑手端 / 导航栏</i></div>
+          </div>
+          <div class="s">
+            <span class="c" style="background:var(--bg)"></span>
+            <div><b>卡面</b><span>#FBFCF6</span><i>小票 / 卡片</i></div>
+          </div>
+        </div>
+        <p style="margin-top:14px;font-size:var(--t-11);color:var(--ink-3);line-height:1.6">
+          没有一个纯白或纯黑。柿子橙只回答一个问题：现在哪件事需要你动手，它从不做装饰。
+        </p>
+      </div>
+
+      <div class="panel">
+        <h3>字级</h3>
+        <div class="ty">
+          <div class="r"><span class="k">34 / 800</span><span class="v" style="font-size:34px;font-weight:800;letter-spacing:-.02em;line-height:1.2">配送中</span></div>
+          <div class="r"><span class="k">30 / 600</span><span class="v" style="font-family:var(--mono);font-size:30px;font-weight:600;letter-spacing:-.03em;line-height:1.2">¥36.00</span></div>
+          <div class="r"><span class="k">20 / 750</span><span class="v" style="font-size:20px;font-weight:750;letter-spacing:-.02em">湘味小炒 云栖店</span></div>
+          <div class="r"><span class="k">15 / 650</span><span class="v" style="font-size:15px;font-weight:650">7 号楼 2 单元 · 门口交接</span></div>
+          <div class="r"><span class="k">13 / 400</span><span class="v" style="font-size:13px;color:var(--ink-2)">少放辣，餐具 1 份，到了打电话</span></div>
+          <div class="r"><span class="k">11.5 / 600</span><span class="v" style="font-size:11.5px;color:var(--ink-3)">接单剩余 · 超时 8:12 · 平均送达 31 分</span></div>
+          <div class="r"><span class="k">等宽</span><span class="v" style="font-family:var(--mono);font-size:13px">#0186 · 12:52 · ¥31.16 · 240 m</span></div>
+        </div>
+        <p style="margin-top:14px;font-size:var(--t-11);color:var(--ink-3);line-height:1.6">
+          中文用系统黑体，数字和票号一律等宽。金额右对齐，小数位对齐，对账时不用拿尺子量。
+        </p>
+      </div>
+
+      <div class="panel">
+        <h3>按钮</h3>
+        <div class="btns">
+          <button class="btn btn--ink">接单</button>
+          <button class="btn btn--signal">确认入站</button>
+          <button class="btn btn--ghost">联系商家</button>
+          <button class="btn btn--danger">拒单</button>
+        </div>
+        <div class="btns" style="margin-top:10px">
+          <button class="btn btn--sm btn--ink">出餐</button>
+          <button class="btn btn--sm btn--ghost">补打</button>
+          <button class="btn btn--lg btn--ink" style="flex:1">确认送达</button>
+        </div>
+        <p style="margin-top:14px;font-size:var(--t-11);color:var(--ink-3);line-height:1.6">
+          墨色是常规动作，柿子色只留给骑手的关键确认，描边是可能后悔的动作。高度 44 / 52 / 60 三档，都过 44px 触控底线。
+        </p>
+      </div>
+
+      <div class="panel">
+        <h3>状态</h3>
+        <div class="sts">
+          <div class="r"><span class="st st--ink"><i></i>配送中</span><p>进行中，不需要人管</p></div>
+          <div class="r"><span class="st st--jade"><i></i>已送达</span><p>终态，可继续售后</p></div>
+          <div class="r"><span class="st st--amber"><i></i>待接单</span><p>有时间余量，注意即可</p></div>
+          <div class="r"><span class="st st--ox"><i></i>超时未接</span><p>必须现在处理</p></div>
+        </div>
+        <div class="specimen">
+          <div class="l"><span>小炒黄牛肉</span><b>×1</b><b style="margin-left:12px">26.00</b></div>
+          <div class="l"><span>米饭</span><b>×2</b><b style="margin-left:12px">4.00</b></div>
+          <div class="ticket__cut" style="margin:8px 0 0"></div>
+          <div class="tot"><span>实付</span><b>¥36.00</b></div>
+        </div>
+        <p style="margin-top:12px;font-size:var(--t-11);color:var(--ink-3);line-height:1.6">
+          状态永远是「圆点 + 文字」，颜色只是第三重编码。色弱用户靠文字和时间也能读完整张单。
+        </p>
+      </div>
+
+    </div>
+  </section>
+
+  <section class="sec">
+    <div class="sec-h">
+      <h2>需要你定三件事</h2>
+      <p>定完我就按选择把四端推平</p>
+    </div>
+
+    <div class="ask">
+      <div class="item">
+        <span class="n">01</span>
+        <div>
+          <b>配色走哪一头<em>影响全部四端</em></b>
+          <p>现在是纸色 + 墨绿 + 柿子橙，偏克制、偏机构感。如果你希望更贴餐饮的热度，可以整体转砖红；想更冷静就压掉柿子橙，只留墨绿和青竹。选定后我一次推平，不再逐页调。</p>
+        </div>
+      </div>
+      <div class="item">
+        <span class="n">02</span>
+        <div>
+          <b>学生端要不要地图<em>影响详情页结构</em></b>
+          <p>这一版用四段进度轨代替地图，好处是「配送中」这件事不会被中转路线拆穿。要地图的话，下一轮我做成真实路径组件，只画商家到你这一栋，不画中转站。</p>
+        </div>
+      </div>
+      <div class="item">
+        <span class="n">03</span>
+        <div>
+          <b>商家端用什么设备<em>影响接单区布局</em></b>
+          <p>现在按 390 手机画，一屏两张待接单。如果店里实际是平板或收银机横屏，给我一个大致尺寸，我改横版：左列排队、右列详情，接单按钮会更大。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <div style="flex:1;min-width:280px">
+      <b>说明。</b>本页所有姓名、电话、金额、单号均为演示数据。四个页面共用 <span class="mono">assets/tokens.css</span>，时间按当前时刻生成，所以不会出现状态栏和订单时间对不上的情况。
+    </div>
+    <div style="flex:1;min-width:280px">
+      <b>下一步。</b>确认后执行任务 2（补齐四端原型，覆盖 PRD 首期功能表）与任务 3（同一订单联动四端、跑异常场景、出交付材料与提交号）。
+    </div>
+  </footer>
+
+</div>
+<script src="assets/clock.js"></script>
+</body>
+</html>

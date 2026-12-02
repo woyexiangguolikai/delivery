@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#F2F4E8">
+<title>商家 · 接单工作台</title>
+<link rel="stylesheet" href="../assets/tokens.css">
+<style>
+  html,body{height:100%;overflow-x:clip}
+  body{
+    overflow:hidden;background:#DDE2D2;
+    display:flex;align-items:center;justify-content:center;
+  }
+  .phone{
+    position:relative;width:100%;height:100%;overflow:hidden;
+    background:var(--paper);display:flex;flex-direction:column;
+  }
+
+  /* ---------- 状态栏 ---------- */
+  .status{
+    flex:none;
+    height:calc(env(safe-area-inset-top) + 44px);
+    padding:env(safe-area-inset-top) 24px 0;
+    display:flex;align-items:center;justify-content:space-between;
+    font-size:12.5px;font-weight:600;letter-spacing:.02em;color:var(--ink-1);
+  }
+  .status .mono{font-size:12.5px}
+  .st-icons{display:flex;align-items:center;gap:6px;color:var(--ink-2)}
+  .st-icons svg{display:block}
+
+  /* ---------- 页头 ---------- */
+  .hd{
+    flex:none;
+    padding:2px 20px 0;
+    display:grid;grid-template-columns:1fr 44px;gap:10px;align-items:start;
+  }
+  .hd h1{
+    font-size:var(--t-20);font-weight:800;letter-spacing:-.02em;line-height:1.2;
+  }
+  .hd h1 span{font-weight:500;color:var(--ink-3);font-size:var(--t-13);letter-spacing:0;margin-left:5px}
+  .hd-m{
+    display:flex;align-items:center;gap:7px;flex-wrap:wrap;
+    margin-top:7px;font-size:var(--t-11);color:var(--ink-3);
+  }
+  .hd-m .sep{width:2px;height:2px;border-radius:50%;background:var(--border-2)}
+  .bell{
+    position:relative;width:44px;height:44px;border-radius:50%;
+    display:grid;place-items:center;color:var(--ink-2);
+    border:1px solid var(--border);
+    background:var(--bg);
+  }
+  .bell svg{width:20px;height:20px}
+  .bell::after{
+    content:"";position:absolute;top:9px;right:10px;
+    width:7px;height:7px;border-radius:50%;
+    background:var(--accent);
+    box-shadow:0 0 0 2px var(--bg);
+  }
+  .bell:active{transform:scale(.94)}
+
+  /* ---------- 分段 ---------- */
+  .seg{
+    flex:none;
+    margin:14px 20px 0;
+    height:44px;padding:4px;
+    display:grid;grid-template-columns:repeat(3,1fr);gap:4px;
+    background:var(--inset);
+    border:1px solid var(--border);
+    border-radius:13px;
+  }
+  .seg button{
+    border-radius:10px;
+    display:inline-flex;align-items:center;justify-content:center;gap:6px;
+    font-size:var(--t-13);font-weight:600;color:var(--ink-2);
+    transition:background-color .18s ease,color .18s ease,box-shadow .18s ease;
+  }
+  .seg button b{
+    font-family:var(--mono);font-size:var(--t-12);font-weight:600;
+    color:var(--ink-3);
+  }
+  .seg button.on{background:var(--ink-1);color:#F4F7EC;box-shadow:var(--shadow)}
+  .seg button.on b{color:#C9D3C0}
+  .seg button:active{transform:scale(.98)}
+
+  /* ---------- 滚动区 ---------- */
+  #app{
+    flex:1;overflow-y:auto;overflow-x:clip;
+    padding:14px 20px calc(env(safe-area-inset-bottom) + 100px);
+    scrollbar-width:none;
+  }
+  #app::-webkit-scrollbar{width:0}
+
+  /* ---------- 订单票 ---------- */
+  .tk{
+    position:relative;
+    background:var(--bg);
+    border:1px solid var(--border);
+    border-radius:var(--r);
+    box-shadow:var(--shadow);
+    overflow:hidden;
+  }
+  .tk + .tk{margin-top:11px}
+
+  .tk-timer{height:3px;background:rgba(14,32,23,.14);position:relative}
+  .tk-timer i{position:absolute;inset:0 auto 0 0;display:block;background:rgba(14,32,23,.26)}
+  .tk.urgent .tk-timer{background:var(--accent-soft)}
+  .tk.urgent .tk-timer i{background:var(--accent)}
+
+  .tk-hd{
+    display:flex;align-items:center;gap:8px;
+    padding:13px 16px 0;
+  }
+  .tk-no{font-family:var(--mono);font-size:var(--t-15);font-weight:600;letter-spacing:.01em}
+  .tk-hd .grow{flex:1}
+  .cd{text-align:right;line-height:1.1}
+  .cd b{
+    display:block;font-family:var(--mono);font-size:19px;font-weight:600;
+    letter-spacing:-.02em;color:var(--ink-2);
+  }
+  .tk.urgent .cd b{color:var(--accent)}
+  .cd span{display:block;font-size:11.5px;color:var(--ink-3);margin-top:2px;letter-spacing:.04em}
+
+  .tk-items{padding:9px 16px 0}
+  .tk-items li{
+    display:flex;align-items:baseline;gap:8px;
+    padding:5px 0;font-size:var(--t-14);
+  }
+  .tk-items .nm{flex:1;min-width:0}
+  .tk-items .nm em{font-style:normal;color:var(--ink-3);font-size:var(--t-11);margin-left:6px}
+  .tk-items .qt{font-family:var(--mono);font-size:var(--t-13);color:var(--ink-2)}
+
+  .tk-note{
+    display:flex;gap:8px;align-items:flex-start;
+    margin:9px 16px 0;padding:9px 10px;
+    background:var(--amber-soft);
+    border-radius:9px;
+  }
+  .tk-note .k{
+    flex:none;font-size:11.5px;font-weight:700;color:var(--amber);
+    letter-spacing:.04em;padding-top:1px;
+  }
+  .tk-note p{font-size:var(--t-12);color:#6E4E10;line-height:1.45}
+
+  .tk-cut{
+    position:relative;height:1px;margin:13px 0 0;
+    border-top:1px dashed var(--border-2);
+  }
+  .tk-cut::before,.tk-cut::after{
+    content:"";position:absolute;top:-7px;width:14px;height:14px;border-radius:50%;
+    background:var(--paper);
+  }
+  .tk-cut::before{left:-7px}
+  .tk-cut::after{right:-7px}
+
+  .tk-ft{
+    display:flex;align-items:center;gap:10px;
+    padding:11px 16px 13px;
+  }
+  .tk-sum{flex:1;min-width:0;font-size:var(--t-11);color:var(--ink-3)}
+  .tk-sum b{
+    display:block;font-family:var(--mono);font-size:var(--t-15);
+    color:var(--ink-1);font-weight:600;margin-top:3px;letter-spacing:-.01em;
+  }
+  .tk-ft .btn{flex:none;--h:46px}
+  .tk-ft .btn--danger{padding:0 14px}
+  .tk-ft .btn--ink{padding:0 24px}
+
+  /* ---------- 制作中 ---------- */
+  .sec-h{
+    display:flex;align-items:center;gap:8px;
+    margin:22px 0 9px;
+  }
+  .sec-h h3{font-size:var(--t-13);font-weight:700;letter-spacing:.02em}
+  .sec-h .n{
+    font-family:var(--mono);font-size:var(--t-11);color:var(--ink-3);
+    background:var(--inset);border-radius:99px;padding:2px 7px;
+  }
+  .sec-h .ln{flex:1;height:1px;background:var(--border)}
+
+  .mc{
+    background:var(--bg);border:1px solid var(--border);border-radius:14px;
+    padding:13px 15px;
+  }
+  .mc + .mc{margin-top:9px}
+  .mc-l{display:flex;align-items:center;gap:9px}
+  .mc-l .mono{font-size:var(--t-14);font-weight:600}
+  .mc-l .m{flex:1;min-width:0;font-size:var(--t-11);color:var(--ink-3)}
+  .mc-t{
+    display:flex;align-items:center;gap:7px;
+    margin-top:9px;padding-top:9px;border-top:1px solid var(--border);
+    font-size:var(--t-11);color:var(--ink-3);
+  }
+  .mc-t svg{width:13px;height:13px;flex:none}
+  .mc-t .fail{color:var(--ox);font-weight:650;display:inline-flex;align-items:center;gap:5px}
+  .mc-t .retry{
+    margin-left:auto;font-size:var(--t-11);font-weight:650;color:var(--ink-1);
+    border-bottom:1px solid var(--border-2);padding-bottom:1px;
+  }
+  .mc-t .ok{display:inline-flex;align-items:center;gap:5px}
+
+  /* ---------- TabBar ---------- */
+  .tabbar{
+    position:absolute;left:0;right:0;bottom:0;z-index:50;
+    height:calc(env(safe-area-inset-bottom) + 64px);
+    padding:6px 12px env(safe-area-inset-bottom);
+    display:grid;grid-template-columns:repeat(4,1fr);
+    background:rgba(251,252,246,.94);
+    backdrop-filter:blur(16px);
+    border-top:1px solid var(--border);
+  }
+  .tabbar button{
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+    color:var(--ink-3);font-size:11.5px;font-weight:600;
+    border-radius:14px;
+    transition:color .16s ease,background-color .16s ease;
+  }
+  .tabbar button svg{width:21px;height:21px}
+  .tabbar button.on{color:var(--ink-1)}
+  .tabbar button.on .wrap{background:var(--inset)}
+  .tabbar .wrap{
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:3px;padding:5px 12px;border-radius:11px;
+    transition:background-color .16s ease;
+  }
+  .tabbar button:active .wrap{background:var(--inset)}
+
+  @media (min-width:560px){
+    body{background:radial-gradient(120% 90% at 50% 0%, #E9EDDD 0%, #D8DECB 66%)}
+    .phone{
+      width:390px;height:min(844px,94vh);
+      border-radius:44px;border:1px solid rgba(14,32,23,.14);
+      box-shadow:0 46px 110px -34px rgba(14,32,23,.42),0 0 0 10px #101A14;
+    }
+    .tabbar{border-radius:0 0 44px 44px}
+  }
+</style>
+</head>
+<body>
+<div class="phone">
+
+  <div class="status">
+    <span class="mono" data-clock>12:44</span>
+    <span class="st-icons" aria-hidden="true">
+      <svg width="17" height="11" viewBox="0 0 17 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="5" width="3" height="6" rx="1"/><rect x="9" y="2.5" width="3" height="8.5" rx="1"/><rect x="13.5" y="0" width="3" height="11" rx="1"/></svg>
+      <svg width="15" height="11" viewBox="0 0 15 11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M1 4.2a9.5 9.5 0 0 1 13 0M3.4 6.6a6 6 0 0 1 8.2 0M5.9 9a2.4 2.4 0 0 1 3.2 0"/></svg>
+      <svg width="24" height="11" viewBox="0 0 24 11" fill="none"><rect x="0.6" y="0.6" width="19" height="9.8" rx="2.6" stroke="currentColor" stroke-opacity=".45" stroke-width="1.1"/><rect x="2.4" y="2.4" width="13" height="6.2" rx="1.4" fill="currentColor"/><path d="M21.6 4v3a2 2 0 0 0 0-3z" fill="currentColor" fill-opacity=".5"/></svg>
+    </span>
+  </div>
+
+  <div class="hd">
+    <div>
+      <h1>湘味小炒<span>云栖店</span></h1>
+      <div class="hd-m">
+        <span class="st st--jade"><i></i>营业中</span>
+        <span class="sep"></span>
+        <span>今日 38 单 · 拒 1 · 均出餐 11 分</span>
+      </div>
+    </div>
+    <button class="bell" aria-label="新单提醒已开启">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.268 21a2 2 0 0 0 3.464 0m-10.47-5.674A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></svg>
+    </button>
+  </div>
+
+  <div class="seg" role="tablist">
+    <button class="on" role="tab" aria-selected="true">待接 <b>3</b></button>
+    <button role="tab" aria-selected="false">制作中 <b>2</b></button>
+    <button role="tab" aria-selected="false">待取 <b>1</b></button>
+  </div>
+
+  <main id="app">
+
+    <article class="tk urgent">
+      <div class="tk-timer"><i style="width:40%"></i></div>
+
+      <div class="tk-hd">
+        <span class="tk-no">#0186</span>
+        <span class="chip">新单</span>
+        <span class="grow"></span>
+        <span class="cd">
+          <b data-mmss="48">00:48</b>
+          <span>接单剩余</span>
+        </span>
+      </div>
+
+      <ul class="tk-items">
+        <li><span class="nm">小炒黄牛肉<em>中辣</em></span><span class="qt">×1</span></li>
+        <li><span class="nm">米饭</span><span class="qt">×2</span></li>
+        <li><span class="nm">紫菜蛋花汤</span><span class="qt">×1</span></li>
+      </ul>
+
+      <div class="tk-note">
+        <span class="k">备注</span>
+        <p>少放辣，餐具 1 份。到了打我电话，别按门铃。</p>
+      </div>
+
+      <div class="tk-cut"></div>
+
+      <div class="tk-ft">
+        <div class="tk-sum">4 件<b>实付 ¥36.00</b></div>
+        <button class="btn btn--sm btn--danger">拒单</button>
+        <button class="btn btn--sm btn--ink">接单</button>
+      </div>
+    </article>
+
+    <article class="tk">
+      <div class="tk-timer"><i style="width:81%"></i></div>
+
+      <div class="tk-hd">
+        <span class="tk-no">#0185</span>
+        <span class="grow"></span>
+        <span class="cd">
+          <b data-mmss="97">01:37</b>
+          <span>接单剩余</span>
+        </span>
+      </div>
+
+      <ul class="tk-items">
+        <li><span class="nm">农家小炒肉<em>微辣 · 加饭</em></span><span class="qt">×1</span></li>
+        <li><span class="nm">米饭</span><span class="qt">×1</span></li>
+      </ul>
+
+      <div class="tk-cut"></div>
+
+      <div class="tk-ft">
+        <div class="tk-sum">2 件<b>实付 ¥21.50</b></div>
+        <button class="btn btn--sm btn--danger">拒单</button>
+        <button class="btn btn--sm btn--ink">接单</button>
+      </div>
+    </article>
+
+    <div class="sec-h">
+      <h3>制作中</h3>
+      <span class="n">2</span>
+      <span class="ln"></span>
+      <span style="font-size:var(--t-11);color:var(--ink-3)">出餐后自动通知骑手</span>
+    </div>
+
+    <div class="mc">
+      <div class="mc-l">
+        <span class="mono">#0183</span>
+        <span class="m">3 件 · 12:09 接单</span>
+        <button class="btn btn--sm btn--ink">出餐</button>
+      </div>
+      <div class="mc-t">
+        <span class="fail">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4m0 4h.01"/></svg>
+          打印失败 · 小票未出
+        </span>
+        <button class="retry">重试打印</button>
+      </div>
+    </div>
+
+    <div class="mc">
+      <div class="mc-l">
+        <span class="mono">#0184</span>
+        <span class="m">2 件 · 12:11 接单</span>
+        <button class="btn btn--sm btn--ink">出餐</button>
+      </div>
+      <div class="mc-t">
+        <span class="ok">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
+          已打印 12:11
+        </span>
+        <button class="retry">补打</button>
+      </div>
+    </div>
+
+  </main>
+
+  <nav class="tabbar">
+    <button class="on" aria-current="page">
+      <span class="wrap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5h8m-8 7h8m-8 7h8M3 17l2 2l4-4M3 7l2 2l4-4"/></svg>
+        接单
+      </span>
+    </button>
+    <button>
+      <span class="wrap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M15 21v-5a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v5m8.774-10.69a1.12 1.12 0 0 0-1.549 0a2.5 2.5 0 0 1-3.451 0a1.12 1.12 0 0 0-1.548 0a2.5 2.5 0 0 1-3.452 0a1.12 1.12 0 0 0-1.549 0a2.5 2.5 0 0 1-3.77-3.248l2.889-4.184A2 2 0 0 1 7 2h10a2 2 0 0 1 1.653.873l2.895 4.192a2.5 2.5 0 0 1-3.774 3.244"/><path d="M4 10.95V19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8.05"/></svg>
+        商品
+      </span>
+    </button>
+    <button>
+      <span class="wrap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/></svg>
+        账单
+      </span>
+    </button>
+    <button>
+      <span class="wrap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>
+        我的
+      </span>
+    </button>
+  </nav>
+
+</div>
+<script src="../assets/clock.js"></script>
+</body>
+</html>

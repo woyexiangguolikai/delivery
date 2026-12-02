@@ -1,0 +1,249 @@
+/* ============================================================
+   finesse · register=product/h5 · 校园外卖四端 · 印刷票据语言
+   A=celadon-paper + pine-ink + persimmon · B=system-800/400 + tabular-mono
+   C=ticket-receipt + rail-and-table · D=feedback-only
+   E=printed-ticket/ledger · SOUL=6 SPECTACLE=1 DENSITY=7
+   ------------------------------------------------------------
+   所有颜色、字号、圆角、阴影只在这里定义。
+   页面与组件一律引用 token，不写裸色值。
+   ============================================================ */
+
+:root{
+  /* ---------- 基底 ---------- */
+  --page:#E7EBDF;          /* 后台画布 */
+  --paper:#F2F4E8;         /* 手机页面底 */
+  --bg:#FBFCF6;            /* 卡片 */
+  --inset:#EAEEE0;         /* 内嵌块 / 表头 */
+  --border:rgba(14,32,23,.09);
+  --border-2:rgba(14,32,23,.17);
+
+  /* ---------- 墨色 ---------- */
+  --ink-1:#0F1B15;
+  --ink-2:#31453A;
+  --ink-3:#5C6F64;
+
+  /* ---------- 夜面（骑手端 / 后台导航栏） ---------- */
+  --night:#0D1712;
+  --night-2:#15221B;
+  --night-3:#1D2C23;
+  --night-line:rgba(240,243,232,.11);
+  --n-ink-1:#F0F3E8;
+  --n-ink-2:#B3C0B5;
+  --n-ink-3:#84958A;
+
+  /* ---------- 信号色（时间与待办） ---------- */
+  --accent:#C0491F;
+  --accent-soft:rgba(192,73,31,.11);
+  --accent-deep:#8E3413;
+  --on-accent:#FFF8F4;
+
+  /* ---------- 语义（状态，不当品牌色用） ---------- */
+  --jade:#1E6346;
+  --jade-soft:rgba(30,99,70,.11);
+  --ox:#8A2B22;
+  --ox-soft:rgba(138,43,34,.09);
+  --amber:#8F6314;
+  --amber-soft:rgba(143,99,20,.13);
+
+  /* ---------- 投影 ---------- */
+  --shadow:0 1px 2px rgba(14,32,23,.05), 0 1px 1px rgba(14,32,23,.04);
+  --shadow-lg:0 40px 90px -50px rgba(14,32,23,.45);
+  --glow:0 12px 32px -14px rgba(192,73,31,.55);
+
+  /* ---------- 圆角 ---------- */
+  --r-l:26px;
+  --r:18px;
+  --r-s:12px;
+  --r-xs:8px;
+
+  /* ---------- 字 ---------- */
+  --font:"PingFang SC","HarmonyOS Sans SC","MiSans","Source Han Sans SC","Microsoft YaHei",system-ui,sans-serif;
+  --mono:"SF Mono","JetBrains Mono","Cascadia Mono",Consolas,ui-monospace,monospace;
+
+  /* ---------- 字号（固定阶梯，不用 clamp） ---------- */
+  --t-11:11.5px;
+  --t-12:12px;
+  --t-13:13px;
+  --t-14:14px;
+  --t-15:15px;
+  --t-17:17px;
+  --t-20:20px;
+  --t-26:26px;
+  --t-34:34px;
+}
+
+*,*::before,*::after{
+  box-sizing:border-box;
+  -webkit-tap-highlight-color:transparent;
+}
+html,body{margin:0;padding:0}
+
+body{
+  font-family:var(--font);
+  color:var(--ink-1);
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+}
+
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+ul,ol,dl,dd{margin:0;padding:0;list-style:none}
+h1,h2,h3,h4,p{margin:0}
+a{color:inherit;text-decoration:none}
+
+.mono{
+  font-family:var(--mono);
+  font-variant-numeric:tabular-nums;
+  letter-spacing:-.01em;
+}
+.num{font-variant-numeric:tabular-nums}
+
+/* ============================================================
+   按钮：一套变体，全站复用
+   ============================================================ */
+.btn{
+  --h:52px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  height:var(--h);
+  padding:0 18px;
+  border-radius:var(--r-s);
+  font-size:var(--t-15);
+  font-weight:650;
+  letter-spacing:.01em;
+  line-height:1;
+  white-space:nowrap;
+  transition:transform .16s cubic-bezier(.32,.86,.28,1),
+             background-color .16s ease,
+             border-color .16s ease,
+             box-shadow .16s ease;
+}
+.btn svg{width:17px;height:17px;flex:none}
+.btn:active{transform:scale(.972)}
+.btn:focus-visible{outline:none;box-shadow:0 0 0 3px var(--accent-soft),0 0 0 1px var(--accent)}
+
+.btn--ink{background:var(--ink-1);color:#F4F7EC;box-shadow:var(--shadow)}
+.btn--ink:active{background:#1B2C22}
+
+.btn--signal{background:var(--accent);color:var(--on-accent);box-shadow:var(--glow)}
+.btn--signal:active{background:#A83D18}
+
+.btn--ghost{
+  background:transparent;
+  color:var(--ink-1);
+  border:1px solid var(--border-2);
+}
+.btn--ghost:active{background:var(--inset)}
+
+.btn--quiet{background:var(--inset);color:var(--ink-2)}
+.btn--quiet:active{background:#E2E7D7}
+
+.btn--danger{
+  background:transparent;
+  color:var(--ox);
+  border:1px solid rgba(138,43,34,.34);
+}
+.btn--danger:active{background:var(--ox-soft)}
+
+.btn--sm{--h:44px;padding:0 14px;font-size:var(--t-13);border-radius:10px}
+.btn--lg{--h:60px;font-size:var(--t-17);border-radius:14px}
+.btn--block{display:flex;width:100%}
+
+.icon-btn{
+  width:44px;height:44px;
+  display:inline-grid;place-items:center;
+  border-radius:50%;
+  transition:background-color .16s ease,transform .16s ease;
+}
+.icon-btn svg{width:21px;height:21px}
+.icon-btn:active{transform:scale(.92)}
+
+/* ============================================================
+   状态：颜色 + 文字 + 形状三重编码，不靠颜色单打独斗
+   ============================================================ */
+.chip{
+  display:inline-flex;align-items:center;gap:5px;
+  height:22px;padding:0 8px;
+  border-radius:99px;
+  font-size:var(--t-11);
+  font-weight:650;
+  letter-spacing:.02em;
+  background:var(--inset);
+  color:var(--ink-2);
+  white-space:nowrap;
+}
+.chip svg{width:12px;height:12px}
+.chip--jade{background:var(--jade-soft);color:var(--jade)}
+.chip--signal{background:var(--accent-soft);color:var(--accent-deep)}
+.chip--amber{background:var(--amber-soft);color:var(--amber)}
+.chip--ox{background:var(--ox-soft);color:var(--ox)}
+.chip--night{background:rgba(240,243,232,.10);color:var(--n-ink-2)}
+
+.st{display:inline-flex;align-items:center;gap:7px;font-size:var(--t-13);font-weight:600;white-space:nowrap}
+.st i{
+  width:7px;height:7px;border-radius:50%;
+  background:currentColor;flex:none;
+}
+.st--jade{color:var(--jade)}
+.st--ink{color:var(--ink-2)}
+.st--signal{color:var(--accent-deep)}
+.st--amber{color:var(--amber)}
+.st--ox{color:var(--ox)}
+.st--mute{color:var(--ink-3);font-weight:500}
+
+/* ============================================================
+   卡片 / 分割线 / 键值行
+   ============================================================ */
+.card{
+  background:var(--bg);
+  border:1px solid var(--border);
+  border-radius:var(--r);
+  box-shadow:var(--shadow);
+}
+.rule{height:1px;background:var(--border);border:0;margin:0}
+.dash{height:1px;border-top:1px dashed var(--border-2)}
+
+.kv{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:11px 0}
+.kv + .kv{border-top:1px solid var(--border)}
+.kv dt{font-size:var(--t-13);color:var(--ink-3);flex:none}
+.kv dd{font-size:var(--t-13);color:var(--ink-1);text-align:right;font-weight:550}
+
+/* ============================================================
+   票据：虚线 + 两侧缺口 + 等宽票号
+   ============================================================ */
+.ticket{
+  position:relative;
+  background:var(--bg);
+  border:1px solid var(--border);
+  border-radius:0 0 var(--r) var(--r);
+  box-shadow:var(--shadow);
+}
+.ticket__cut{
+  position:relative;
+  height:1px;
+  margin:14px 0;
+  border-top:1px dashed var(--border-2);
+}
+.ticket__cut::before,
+.ticket__cut::after{
+  content:"";
+  position:absolute;
+  top:-7px;
+  width:14px;height:14px;
+  border-radius:50%;
+  background:var(--paper);
+}
+.ticket__cut::before{left:-8px}
+.ticket__cut::after{right:-8px}
+
+/* ============================================================
+   无障碍与降噪
+   ============================================================ */
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{
+    animation-duration:.01ms !important;
+    animation-iteration-count:1 !important;
+    transition-duration:.01ms !important;
+  }
+}
