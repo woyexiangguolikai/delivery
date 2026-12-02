@@ -54,10 +54,9 @@
   .sv-name b{min-width:0;flex:0 1 auto;font-size:14.5px;font-weight:700;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .sv-name .sub{font-size:11.5px;color:var(--ink-3);white-space:nowrap;flex:none}
   .sv-line{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px}
-  .sv-sales{font-family:var(--mono);font-size:11.5px;color:var(--ink-3)}
-  .sv-tag{font-size:11.5px;line-height:1.55;padding:0 5px;border-radius:5px;
-    border:1px solid var(--border-2);color:var(--ink-3);white-space:nowrap}
-  .sv-tag--jade{color:var(--jade);border-color:rgba(44,107,74,.26);background:rgba(44,107,74,.06)}
+  .sv-kind{font-size:11.5px;color:var(--ink-3)}
+  .sv-count{font-size:11.5px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+  .sv-line .dot2{color:var(--border-2)}
   .sv-fee{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px;
     font-size:11.5px;color:var(--ink-3)}
   .sv-fee b{font-family:var(--mono);font-weight:650;color:var(--ink-2)}
@@ -113,9 +112,6 @@
   .shop-head .m .dot2{color:var(--border-2)}
   .shop-head .to{margin-top:4px;font-size:11.5px;color:var(--ink-3)}
   .shop-head .to b{color:var(--ink-2);font-weight:650}
-  .closedbar{display:flex;align-items:center;gap:8px;padding:10px 12px;margin:10px 0;
-    background:var(--ox-soft);border:1px solid rgba(122,30,22,.18);border-radius:10px;
-    color:var(--ox);font-size:12px;font-weight:600;line-height:1.45}
 
   .cat{position:sticky;top:0;z-index:5;background:var(--paper);display:flex;gap:6px;overflow-x:auto;
     padding:10px 0 8px;margin:0 -18px;padding-left:18px;padding-right:18px;scrollbar-width:none}
@@ -291,6 +287,11 @@ function quickAdd(shopId, id) {
    演示状态的购物车是预填的（复现结算页用），不该在首页冒充用户的选择。 */
 var cartTouched = false;
 function cartChange(shopId, id, delta) {
+  var st = Store.shopState(shopId, Store.get());
+  if (st !== 'open') {
+    UI.toast(st === 'paused' ? '这家店暂停接单，暂时不能加购' : '这家店休息中，暂时不能加购');
+    return false;
+  }
   var switched = Store.cart(shopId, id, delta);
   cartTouched = true;
   if (route() === 'home') {
@@ -300,7 +301,9 @@ function cartChange(shopId, id, delta) {
   return switched;
 }
 
-/* 首页购物车条：数量和金额都走 cartTotals，和店铺页、结算页同一口径 */
+/* 首页购物车条：数量和金额都走 cartTotals，和店铺页、结算页同一口径。
+   能不能下单由 ct.block 决定，不看金额是否为 0——
+   运费 0 元是可送订单，不能因此被写成「休息中」。 */
 function renderHomeBar() {
   var box = UI.$('#bottom'), page = UI.$('#page');
   if (!box) return;
@@ -310,16 +313,25 @@ function renderHomeBar() {
     if (page) page.style.paddingBottom = '';
     return;
   }
-  var sh = ct.shop, open = sh.open && ct.fee;
+  var sh = ct.shop;
+  var blocked = ct.block === 'unreachable' || ct.block === 'paused' || ct.block === 'closed';
+  var note =
+    ct.block === 'unreachable' ? '当前门店不配送到此楼栋' :
+    ct.block === 'paused' ? '暂停接单，恢复后可继续' :
+    ct.block === 'closed' ? '休息中' + (sh.opensAt ? '，' + sh.opensAt + ' 开门' : '') :
+    ct.gap > 0 ? '还差 ' + UI.money(ct.gap) + ' 起送' :
+    ct.count + ' 件 · 已满足起送';
+  var btn =
+    ct.block === 'unreachable' ? '<button class="btn btn--ghost" onclick="pickBldg()">换楼栋</button>' :
+    blocked ? '<button class="btn btn--ghost" disabled style="opacity:.5">暂不接单</button>' :
+    ct.gap > 0 ? '<button class="btn btn--ghost" onclick="openShop(\'' + sh.id + '\')">去凑单</button>' :
+    '<button class="btn btn--signal" onclick="go(\'cart\')">去结算</button>';
   box.innerHTML = '<div class="cartbar cartbar--above">' +
     '<button class="g" onclick="openShop(\'' + sh.id + '\')">' +
-      '<div class="v">' + UI.money(ct.subtotal) + '</div><div class="s">' + sh.name + ' · ' +
-      (!open ? '休息中，暂不接单' : ct.gap > 0 ? '还差 ' + UI.money(ct.gap) + ' 起送' : ct.count + ' 件 · 已满足起送') +
-    '</div></button>' +
-    (!open ? '<button class="btn btn--ghost" style="opacity:.5" disabled>暂不接单</button>'
-      : ct.gap > 0 ? '<button class="btn btn--ghost" onclick="openShop(\'' + sh.id + '\')">去凑单</button>'
-      : '<button class="btn btn--signal" onclick="go(\'cart\')">去结算</button>') +
-    '</div>';
+      (blocked
+        ? '<div class="v" style="font-size:14px;color:var(--ink-2)">不可下单</div>'
+        : '<div class="v">' + UI.money(ct.subtotal) + '</div>') +
+      '<div class="s">' + sh.name + ' · ' + note + '</div></button>' + btn + '</div>';
   if (page) page.style.paddingBottom = '104px';
 }
 
@@ -339,12 +351,13 @@ function renderList() {
         (q ? '清除搜索' : '切换楼栋') + '</button></div>';
   } else {
     html += '<div class="resbar"><span class="c"><b>' + res.open.length + '</b> 家可送' +
-      (res.rest.length ? ' · ' + res.rest.length + ' 家休息' : '') + '</span>' +
+      (res.rest.length ? ' · ' + res.rest.length + ' 家' +
+        (res.rest.some(function (x) { return x.state === 'paused'; }) ? '休息或暂停' : '休息') : '') + '</span>' +
       '<button class="sort" onclick="toggleSort()">' + UI.ic('nav', 12) +
         (local.sort === 'eta' ? '送达最快' : '起送最低') + '</button></div>';
     html += res.open.map(shopCard).join('');
     if (res.rest.length) {
-      html += '<div class="rest-head"><span>休息中的店</span><span class="ln"></span></div>' + res.rest.map(restCard).join('');
+      html += '<div class="rest-head"><span>暂不可接单的店</span><span class="ln"></span></div>' + res.rest.map(restCard).join('');
     }
     html += '<p class="small muted" style="margin:14px 2px 0;line-height:1.7">价格为菜品单价，配送费另计。可送店铺与送达时间按当前楼栋计算。</p>';
   }
@@ -417,20 +430,22 @@ function shopPhoto(sh, cls) {
     '" alt="' + UI.esc(sh.name) + ' 门店" loading="lazy"></span>';
   return '<span class="' + cls + ' ph">' + UI.esc(sh.name.slice(0, 1)) + '</span>';
 }
-function comma(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
 
+/* 门店卡只放能核验的信息：店名、档口、品类、在售款数、起送、运费、时效、菜品。
+   月售、明厨亮灶、可堂食这类没有数据来源的数字与背书一律不出现。 */
 function shopCard(sh) {
-  var tags = '<span class="sv-tag">' + (sh.dineIn ? '可堂食' : '仅外卖') + '</span>' +
-    (sh.kitchen ? '<span class="sv-tag sv-tag--jade">明厨亮灶</span>' : '');
+  var live = sh.dishes.filter(function (d) { return !d.soldOut; }).length;
+  var fee = sh.fee ? '¥' + (sh.fee / 100).toFixed(0) : '免';
   /* 点卡片任意处进店；点橱窗里的某道菜，进店并定位到那道菜 */
   return '<article class="shop" onclick="openShop(\'' + sh.id + '\')">' +
     '<div class="sv-top">' +
       shopPhoto(sh, 'sv-photo') +
       '<div class="sv-info">' +
         '<div class="sv-name"><b>' + sh.name + '</b><span class="sub">' + sh.sub + '</span></div>' +
-        '<div class="sv-line"><span class="sv-sales">月售 ' + comma(sh.sales) + '</span>' + tags + '</div>' +
+        '<div class="sv-line"><span class="sv-kind">' + sh.kind + '</span>' +
+          '<span class="dot2">·</span><span class="sv-count">' + live + ' 款在售</span></div>' +
         '<div class="sv-fee">起送 <b>¥' + (sh.min / 100).toFixed(0) + '</b><span class="dot2">·</span>' +
-          '配送 <b>¥' + (sh.fee / 100).toFixed(0) + '</b><span class="dot2">·</span>约 <b>' + sh.eta + '</b> 分钟</div>' +
+          '配送 <b>' + fee + '</b><span class="dot2">·</span>约 <b>' + sh.eta + '</b> 分钟</div>' +
       '</div>' +
     '</div>' +
     '<div class="sv-win">' +
@@ -455,23 +470,26 @@ function winItem(sh, d) {
   '</div>';
 }
 function restCard(sh) {
+  var fee = sh.fee ? '配送 ¥' + (sh.fee / 100).toFixed(0) : '免配送费';
   var line = sh.hitDish
-    ? sh.hitDish.name + ' ' + UI.money(sh.hitDish.price) + ' · 休息中'
-    : (sh.opensAt ? sh.opensAt + ' 开门' : '今日休息') + ' · 起送 ¥' + (sh.min / 100).toFixed(0) + ' · 配送 ¥' + (sh.fee / 100).toFixed(0);
+    ? sh.hitDish.name + ' ' + UI.money(sh.hitDish.price) + ' · ' + sh.stateLabel
+    : '起送 ¥' + (sh.min / 100).toFixed(0) + ' · ' + fee + ' · ' +
+      (sh.state === 'paused' ? '暂停接单' : (sh.opensAt ? sh.opensAt + ' 开门' : '今日休息'));
   return '<button class="restshop" onclick="openShop(\'' + sh.id + '\')">' +
     thumb(sh.rep, 'pic') +
     '<div class="g"><b>' + sh.name + '</b><span class="s">' + line + '</span></div>' +
-    '<span class="tag">休息中</span></button>';
+    '<span class="tag">' + sh.stateLabel + '</span></button>';
 }
 
 function pickBldg() {
   UI.$('#sheet').innerHTML = '<div class="grab"></div><h3>送到哪一栋</h3>' +
     '<p class="lead">换楼栋会重新算可送店铺、送达时间和配送费。</p>' +
     Store.AREAS.map(function (a) {
-      var n = Store.shopsAt(Object.assign({}, S, { area: a.id }), {}).open.length;
+      var r = Store.shopsAt(Object.assign({}, S, { area: a.id }), {});
+      var tail = r.open.length ? r.open.length + ' 家可送'
+        : r.rest.length ? '仅 ' + r.rest.length + ' 家暂不接单' : '暂无店铺可送';
       return '<button class="opt ' + (S.area === a.id ? 'on' : '') + '" onclick="setBldg(\'' + a.id + '\')">' +
-        '<span class="rd"></span><span class="oi"><b>' + a.name + '</b><i>' + a.point + ' · ' +
-        (n ? n + ' 家可送' : '暂无店铺可送') + '</i></span></button>';
+        '<span class="rd"></span><span class="oi"><b>' + a.name + '</b><i>' + a.point + ' · ' + tail + '</i></span></button>';
     }).join('');
   UI.openSheet('sheet');
 }
@@ -488,6 +506,8 @@ function vShop() {
   var jump = seg[2] || null;
   var sh = Store.shopOf(shopId);
   var f = Store.feeAt(shopId, S.area);
+  var state = Store.shopState(shopId, S);
+  var openNow = state === 'open';
   var area = Store.areaOf(S.area);
   var dishes = sh.dishes.map(function (d) { return Store.dishOf(d.id, S); });
 
@@ -497,11 +517,11 @@ function vShop() {
   UI.$('#tabs').style.display = 'none';
 
   if (!f) {
-    UI.$('#page').innerHTML = '<div class="closedbar">' + UI.ic('alert', 16) +
-      '<span>这家店不送 ' + area.short + '。换一栋楼，或回首页看能送的店。</span></div>' +
-      '<div class="empty">' + UI.ic('pin', 30) + '<b>不在配送范围</b><p>' + sh.name + ' 目前只送 ' +
+    UI.$('#page').innerHTML = '<div class="closedbar">' + UI.ic('ban', 16) +
+      '<span>这家店不送 ' + area.short + '，现在不能下单。已选的餐品还在购物车里。</span></div>' +
+      '<div class="empty">' + UI.ic('pin', 30) + '<b>当前门店不配送到此楼栋</b><p>' + sh.name + ' 目前只送 ' +
       Object.keys(sh.delivery).filter(function (k) { return sh.delivery[k]; })
-        .map(function (k) { return Store.areaOf(k).short; }).join('、') + '。</p>' +
+        .map(function (k) { return Store.areaOf(k).short; }).join('、') + '。换一栋楼就能继续。</p>' +
       '<button class="btn btn--ink" style="margin-top:6px" onclick="pickBldg()">切换楼栋</button></div>';
     UI.$('#bottom').innerHTML = '';
     return;
@@ -525,12 +545,14 @@ function vShop() {
   UI.$('#page').innerHTML =
     '<div class="shop-head">' +
       '<div class="m"><span>起送 <b>¥' + (sh.min / 100).toFixed(0) + '</b></span><span class="dot2">·</span>' +
-        '<span>配送 <b>¥' + (f.fee / 100).toFixed(0) + '</b></span><span class="dot2">·</span>' +
+        '<span>配送 <b>' + (f.fee ? '¥' + (f.fee / 100).toFixed(0) : '免费') + '</b></span><span class="dot2">·</span>' +
         '<span>约 <b>' + f.eta + '</b> 分钟</span><span class="dot2">·</span>' +
         '<span>' + sh.kind + '</span></div>' +
       '<div class="to">送到 <b>' + area.name + '</b> · ' + area.point + '</div></div>' +
-    (sh.open ? '' : '<div class="closedbar">' + UI.ic('clock', 16) +
-      '<span>休息中，' + (sh.opensAt || '稍后') + ' 开门。可以先看菜单，暂时不能下单。</span></div>') +
+    (openNow ? '' : '<div class="closedbar">' + UI.ic(state === 'paused' ? 'ban' : 'clock', 16) +
+      '<span>' + (state === 'paused'
+        ? '商家暂停接单，暂时不能下单。已选的餐品保留在购物车，恢复营业后可继续结算。'
+        : '休息中，' + (sh.opensAt || '稍后') + ' 开门。可以先看菜单，暂时不能下单。') + '</span></div>') +
     '<div class="cat">' + cats.map(function (c) {
       return '<button class="' + (c === cat ? 'on' : '') + '" onclick="local.shopCat=\'' + c + '\';render()">' + c + '</button>';
     }).join('') + '</div>' +
@@ -541,7 +563,7 @@ function vShop() {
         '<div class="g"><b>' + d.name + '</b><div class="sp">' + (d.spec || '标准份') + ' · 库存 ' + d.stock + '</div>' +
         '<div class="pr">' + UI.money(d.price) + '</div></div>' +
         '<div class="act">' + (d.soldOut ? '<span class="soldout">售罄</span>'
-          : (!sh.open ? '<span class="soldout">休息中</span>'
+          : (!openNow ? '<span class="soldout">' + (state === 'paused' ? '暂停接单' : '休息中') + '</span>'
           : (q ? '<span class="step"><button onclick="cartChange(\'' + shopId + '\',\'' + d.id + '\',-1)">−</button><span>' + q + '</span><button onclick="cartChange(\'' + shopId + '\',\'' + d.id + '\',1)">+</button></span>'
                : '<button class="addbtn" aria-label="加入 ' + d.name + '" onclick="cartChange(\'' + shopId + '\',\'' + d.id + '\',1)">' + UI.ic('plus', 15) + '</button>'))) +
         '</div></div>';
@@ -549,9 +571,10 @@ function vShop() {
 
   UI.$('#bottom').innerHTML = '<div class="cartbar">' +
     '<div class="g"><div class="v">' + UI.money(sub) + '</div><div class="s">' +
-      (!sh.open ? '休息中，暂不接单' : gap > 0 ? '还差 ' + UI.money(gap) + ' 起送' : '已满足起送 · ' + count + ' 件') +
+      (!openNow ? (state === 'paused' ? '暂停接单中' : '休息中，暂不接单')
+        : gap > 0 ? '还差 ' + UI.money(gap) + ' 起送' : '已满足起送 · ' + count + ' 件') +
     '</div></div>' +
-    (!sh.open ? '<button class="btn btn--ghost" disabled style="opacity:.5">暂不接单</button>'
+    (!openNow ? '<button class="btn btn--ghost" disabled style="opacity:.5">暂不接单</button>'
       : gap > 0 ? '<button class="btn btn--ghost" disabled style="opacity:.5">差 ' + UI.money(gap) + '</button>'
       : '<button class="btn btn--signal" onclick="go(\'cart\')">去结算</button>') +
     '</div>';
@@ -565,6 +588,30 @@ function vShop() {
 }
 
 /* ---------------- 结算 ---------------- */
+/* 不能提交的四种原因各自给一句话，且都不给应付报价：
+   不配送 / 暂停接单 / 休息 / 未达起送。金额只在真的能付时才算出来。 */
+function cartBlock(ct, area) {
+  if (ct.block === 'unreachable') {
+    return '<div class="errbox" style="margin-top:6px">' + UI.ic('ban', 17) +
+      '<div><b>当前门店不配送到此楼栋</b><p>' + ct.shop.name + ' 不送 ' + area.name +
+      '。已选的 ' + ct.count + ' 件餐品还在购物车里，切到可送楼栋就能继续结算。</p></div></div>';
+  }
+  if (ct.block === 'paused') {
+    return '<div class="errbox" style="margin-top:6px">' + UI.ic('ban', 17) +
+      '<div><b>' + ct.shop.name + ' 暂停接单</b><p>商家暂时不接单。已选的 ' + ct.count +
+      ' 件餐品保留，恢复营业后不用重新加购就能继续。</p></div></div>';
+  }
+  if (ct.block === 'closed') {
+    return '<div class="errbox" style="margin-top:6px">' + UI.ic('clock', 17) +
+      '<div><b>' + ct.shop.name + ' 休息中</b><p>' + (ct.shop.opensAt ? ct.shop.opensAt + ' 开门' : '今日休息') +
+      '。餐品保留在购物车，营业后可以继续结算。</p></div></div>';
+  }
+  if (ct.block === 'gap') {
+    return '<p class="hint" style="margin:8px 0 0">还差 ' + UI.money(ct.gap) + ' 起送，再加一点就能提交。</p>';
+  }
+  return '';
+}
+
 function vCart() {
   var ct = Store.cartTotals(S);
   UI.$('#bar').innerHTML = '<div class="appbar appbar--left">' +
@@ -578,8 +625,13 @@ function vCart() {
   }
   var area = Store.areaOf(S.area);
   var soldOutInCart = ct.items.filter(function (i) { var d = Store.dishOf(i.id, S); return d && d.soldOut; });
+  /* 三种「现在不能提交」：地址不到、商家停单、本日休息。起送差额另行处理。 */
+  var stopped = ct.block === 'unreachable' || ct.block === 'paused' || ct.block === 'closed';
+  /* 不配送时不渲染费用卡：那会给出一个配送费 0 元的假报价 */
+  var showFees = ct.deliverable;
   UI.$('#page').innerHTML =
-    (soldOutInCart.length
+    cartBlock(ct, area) +
+    (soldOutInCart.length && !stopped
       ? '<div class="errbox" style="margin-top:6px">' + UI.ic('alert', 17) +
         '<div><b>' + soldOutInCart.map(function (i) { return i.name; }).join('、') + ' 已售罄</b>' +
         '<p>这一件不能再提交。移除后金额会变成 ' + UI.money(ct.total - soldOutInCart.reduce(function (a, i) { return a + i.sum; }, 0)) + '，由你确认后再付。</p></div></div>'
@@ -589,7 +641,7 @@ function vCart() {
       '<div style="flex:1"><b style="font-size:14px">' + area.name + '</b>' +
       '<div class="small muted" style="margin-top:2px">周予安 · 138****6621 · ' + area.point + '</div></div>' +
       UI.ic('chev', 16) + '</div></button>' +
-    '<div class="sec-t"><h2>餐品</h2><span>' + ct.shop.name + '</span></div>' +
+    '<div class="sec-t"><h2>餐品</h2><span>' + ct.shop.name + ' · ' + ct.count + ' 件</span></div>' +
     '<div class="card" style="padding:0 16px">' + ct.items.map(function (i) {
       var d = Store.dishOf(i.id, S);
       var out = d && d.soldOut;
@@ -601,46 +653,51 @@ function vCart() {
              : '<span class="step"><button onclick="cartChange(\'' + ct.shop.id + '\',\'' + i.id + '\',-1)">−</button><span>' + i.qty + '</span><button onclick="cartChange(\'' + ct.shop.id + '\',\'' + i.id + '\',1)">+</button></span>') +
         '<span class="mono" style="width:56px;text-align:right;font-size:13px">' + UI.money(i.sum) + '</span></div>';
     }).join('') + '</div>' +
-    '<div class="sec-t"><h2>费用</h2><span>配送费按 ' + area.short + '</span></div>' +
-    '<div class="card pad" style="padding-top:4px;padding-bottom:4px"><div class="bill">' +
-      '<div class="l"><span>商品</span><b>' + UI.num(ct.subtotal) + '</b></div>' +
-      '<div class="l"><span>包装费</span><b>' + UI.num(ct.packing) + '</b></div>' +
-      '<div class="l"><span>配送费</span><b>' + UI.num(ct.delivery) + '</b></div>' +
-      '<div class="l disc"><span>首单券</span><b>−' + UI.num(ct.coupon) + '</b></div>' +
-    '</div></div>' +
+    (showFees
+      ? '<div class="sec-t"><h2>费用</h2><span>配送费按 ' + area.short + '</span></div>' +
+        '<div class="card pad" style="padding-top:4px;padding-bottom:4px"><div class="bill">' +
+          '<div class="l"><span>商品</span><b>' + UI.num(ct.subtotal) + '</b></div>' +
+          '<div class="l"><span>包装费</span><b>' + UI.num(ct.packing) + '</b></div>' +
+          '<div class="l"><span>配送费' + (ct.delivery === 0 ? '（免配送费）' : '') + '</span><b>' + UI.num(ct.delivery) + '</b></div>' +
+          '<div class="l disc"><span>首单券</span><b>−' + UI.num(ct.coupon) + '</b></div>' +
+        '</div></div>'
+      : '<p class="hint" style="margin:12px 0 0">运费与应付金额要等你选到可送楼栋后再计算，现在不给出报价。</p>') +
     '<div class="card" style="margin-top:10px"><div class="row"><div class="grow"><div class="t">备注</div>' +
       '<div class="s">' + (ct.shop.id === 'xiang' ? UI.esc(S.order.note) : '无备注') + '</div></div>' + UI.ic('chev', 16) + '</div></div>' +
     '<p class="small muted" style="margin:16px 0 0;line-height:1.7">菜品价与配送费分开计算，优惠由平台出资，均为演示值。提交前会再校验营业状态、库存和送达范围。</p>';
-  UI.$('#bottom').innerHTML = '<div class="bar"><div class="bar-info"><div class="l">' + (soldOutInCart.length ? '需先移除售罄商品' : '实付') + '</div>' +
-    '<div class="v">' + UI.money(ct.total) + '</div></div>' +
-    (soldOutInCart.length
-      ? '<button class="btn btn--ghost" style="flex:0 0 140px;opacity:.5" disabled>无法提交</button>'
-      : '<button class="btn btn--signal" style="flex:0 0 140px" onclick="go(\'pay\')">去支付</button>') + '</div>';
+  var label, value, action;
+  if (stopped) {
+    /* 不配送时连金额都不给：没有可送条件就没有应付报价 */
+    label = ct.block === 'unreachable' ? '应付金额' : '当前不可提交';
+    value = ct.block === 'unreachable' ? '未报价' : UI.money(ct.quote);
+    action = ct.block === 'unreachable'
+      ? '<button class="btn btn--ink" style="flex:0 0 140px" onclick="pickBldg()">切换楼栋</button>'
+      : '<button class="btn btn--ghost" style="flex:0 0 140px;opacity:.5" disabled>暂不可提交</button>';
+  } else if (soldOutInCart.length) {
+    label = '需先移除售罄商品'; value = UI.money(ct.total);
+    action = '<button class="btn btn--ghost" style="flex:0 0 140px;opacity:.5" disabled>无法提交</button>';
+  } else if (ct.gap > 0) {
+    label = '还差 ' + UI.money(ct.gap) + ' 起送'; value = UI.money(ct.total);
+    action = '<button class="btn btn--ghost" style="flex:0 0 140px;opacity:.5" disabled>差 ' + UI.money(ct.gap) + '</button>';
+  } else {
+    label = '实付'; value = UI.money(ct.total);
+    action = '<button class="btn btn--signal" style="flex:0 0 140px" onclick="go(\'pay\')">去支付</button>';
+  }
+  UI.$('#bottom').innerHTML = '<div class="bar"><div class="bar-info"><div class="l">' + label + '</div>' +
+    '<div class="v">' + value + '</div></div>' + action + '</div>';
 }
 
 /* ---------------- 支付 ---------------- */
+/* 支付页也走 cartTotals 的同一个判据：只要 block 不为 null，就没有可点的支付按钮。
+   这样从结算页、首页、或直接输入 #/pay 进来，都提交不了。 */
 function vPay() {
   var ct = Store.cartTotals(S);
   UI.$('#bar').innerHTML = '<div class="appbar appbar--left">' +
     '<button class="icon-btn" onclick="go(\'cart\')" aria-label="返回">' + UI.ic('back', 21) + '</button><h1>支付</h1><span></span></div>';
   UI.$('#tabs').style.display = 'none';
   if (!local.payState) local.payState = 'ready';
-  if (local.payState === 'ready') {
-    if (!ct.items.length) { go('home'); return; }
-    UI.$('#page').innerHTML = '<div class="center" style="padding:26px 4px 0">' +
-      '<div class="small muted">实付金额</div>' +
-      '<div class="mono" style="font-size:34px;font-weight:600;letter-spacing:-.03em;margin-top:6px">' + UI.money(ct.total) + '</div>' +
-      '<div class="small muted" style="margin-top:8px">模拟支付，不产生真实扣款</div></div>' +
-      '<div class="card" style="margin-top:22px"><div class="row"><div class="grow"><div class="t">汇付 · 模拟收银台</div>' +
-      '<div class="s">' + ct.shop.name + ' · ' + ct.count + ' 件 · 配送费 ' + UI.money(ct.delivery) + '</div></div><span class="tag tag--jade">演示</span></div></div>' +
-      '<p class="small muted" style="margin:16px 0;line-height:1.7">点击支付后会先显示查询中，用于演示「支付结果不明确时先查单」。重复点击只会对应一笔有效收款。</p>';
-    UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--signal" onclick="doPay()">确认支付 ' + UI.money(ct.total) + '</button></div>';
-  } else if (local.payState === 'query') {
-    UI.$('#page').innerHTML = '<div class="center" style="padding:40px 4px">' +
-      '<div class="mono" style="font-size:13px;color:var(--ink-3)">正在向渠道查询结果…</div>' +
-      '<div class="small muted" style="margin-top:10px">不重复扣款，先查单再决定</div></div>';
-    UI.$('#bottom').innerHTML = '';
-  } else {
+
+  if (local.payState === 'done') {
     UI.$('#page').innerHTML = '<div class="center" style="padding:30px 4px 0">' +
       UI.ic('check', 40) + '<div style="font-size:22px;font-weight:800;margin-top:12px">支付成功</div>' +
       '<div class="small muted" style="margin-top:6px">商家已收到新单，正在等待接单</div></div>' +
@@ -648,14 +705,65 @@ function vPay() {
       '<div class="s">汇付流水 ' + S.pay.no + '</div></div><span class="tag tag--jade">已支付</span></div></div>';
     UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="go(\'home\')">回首页</button>' +
       '<button class="btn btn--ink" onclick="go(\'order\')">查看订单</button></div>';
+    return;
+  }
+
+  if (!ct.items.length) { go('home'); return; }
+
+  if (!ct.canOrder) {
+    var area = Store.areaOf(S.area);
+    var title =
+      ct.block === 'unreachable' ? '当前门店不配送到此楼栋' :
+      ct.block === 'paused' ? '商家暂停接单' :
+      ct.block === 'closed' ? '门店休息中' :
+      ct.block === 'gap' ? '还差 ' + UI.money(ct.gap) + ' 起送' : '购物车是空的';
+    var why =
+      ct.block === 'unreachable' ? ct.shop.name + ' 不送 ' + area.name + '。已选餐品保留在购物车，切到可送楼栋后可继续。' :
+      ct.block === 'paused' ? ct.shop.name + ' 现在不接单。恢复营业后不用重新加购就能继续。' :
+      ct.block === 'closed' ? (ct.shop.opensAt ? ct.shop.opensAt + ' 开门' : '今日休息') + '，餐品保留在购物车。' :
+      ct.block === 'gap' ? '再加一点就能提交，金额按当前楼栋计算。' : '回首页挑点吃的。';
+    UI.$('#page').innerHTML = '<div class="center" style="padding:26px 4px 0">' +
+      UI.ic('ban', 34) + '<div style="font-size:19px;font-weight:800;margin-top:12px">' + title + '</div>' +
+      '<div class="small muted" style="margin-top:8px;line-height:1.65;max-width:260px">' + why + '</div></div>' +
+      '<div class="card" style="margin-top:22px"><div class="row"><div class="grow"><div class="t">' + ct.shop.name +
+      ' · ' + ct.count + ' 件</div><div class="s">这一单现在没有可提交的应付金额</div></div>' +
+      '<span class="tag tag--ox">未提交</span></div></div>';
+    UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="go(\'cart\')">返回购物车</button>' +
+      (ct.block === 'unreachable' ? '<button class="btn btn--ink" onclick="pickBldg()">切换楼栋</button>' : '') + '</div>';
+    return;
+  }
+
+  if (local.payState === 'ready') {
+    UI.$('#page').innerHTML = '<div class="center" style="padding:26px 4px 0">' +
+      '<div class="small muted">实付金额</div>' +
+      '<div class="mono" style="font-size:34px;font-weight:600;letter-spacing:-.03em;margin-top:6px">' + UI.money(ct.total) + '</div>' +
+      '<div class="small muted" style="margin-top:8px">模拟支付，不产生真实扣款</div></div>' +
+      '<div class="card" style="margin-top:22px"><div class="row"><div class="grow"><div class="t">汇付 · 模拟收银台</div>' +
+      '<div class="s">' + ct.shop.name + ' · ' + ct.count + ' 件 · 配送费 ' + (ct.delivery === 0 ? '免' : UI.money(ct.delivery)) + '</div></div><span class="tag tag--jade">演示</span></div></div>' +
+      '<p class="small muted" style="margin:16px 0;line-height:1.7">点击支付后会先显示查询中，用于演示「支付结果不明确时先查单」。重复点击只会对应一笔有效收款。</p>';
+    UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--signal" onclick="doPay()">确认支付 ' + UI.money(ct.total) + '</button></div>';
+  } else if (local.payState === 'query') {
+    UI.$('#page').innerHTML = '<div class="center" style="padding:40px 4px">' +
+      '<div class="mono" style="font-size:13px;color:var(--ink-3)">正在向渠道查询结果…</div>' +
+      '<div class="small muted" style="margin-top:10px">不重复扣款，先查单再决定</div></div>';
+    UI.$('#bottom').innerHTML = '';
   }
 }
 function doPay() {
+  /* 点击那一刻再判一次：页面可能已经因为暂停接单或换楼栋变得不可提交 */
+  var ct = Store.cartTotals(Store.get());
+  if (!ct.canOrder) {
+    local.payState = null;
+    UI.toast('这一单现在不能提交');
+    render();
+    return;
+  }
   local.payState = 'query';
   vPay();
   setTimeout(function () {
-    Store.pay();
-    local.payState = 'done';
+    var r = Store.pay();
+    local.payState = r.ok ? 'done' : null;
+    if (!r.ok) UI.toast('状态已变化，这一单没有提交');
     render();
   }, 1400);
 }

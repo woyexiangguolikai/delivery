@@ -1,7 +1,10 @@
 /* 演示状态机：四端共用一份订单、一份账。
    所有金额用「分」存储，显示时统一走 money()。
-   店铺与菜单是静态目录（SHOPS），只有售罄、购物车、订单状态进 state。
-   配送费与预计送达按楼栋计算：feeAt(shop, area) 是唯一出口。 */
+   店铺与菜单是静态目录（SHOPS），只有营业状态、售罄、购物车、订单状态进 state。
+   配送条件（能不能送、运费多少、多久到）只有一个出口 feeAt(shop, area)：
+   返回 null 表示这栋楼不送，返回 {fee:0} 表示送但免运费——两者不能混。
+   营业状态只有一个出口 shopState(shopId, state)：
+   'open' 可下单 / 'paused' 商家手动暂停 / 'closed' 本日未到营业时间。 */
 (function (global) {
   var KEY = 'dshProtoV2';
   var RIDERS = {
@@ -20,11 +23,14 @@
     { id: 'a1', name: '1 号楼 1 单元', short: '1 号楼', point: '门口交接', dist: '1.4 km' }
   ];
 
-  /* ---------- 店铺与各自菜单 ---------- */
+  /* ---------- 店铺与各自菜单 ----------
+     门店卡只展示能核验的信息：店名、档口、品类、菜品与价格、起送、运费、时效。
+     销量、明厨亮灶、可堂食这类没有数据来源的经营背书不进目录，也不在页面上出现。
+     麦香在 3 号楼走自提柜，运费为 0：这是「可送但免运费」，与「不送」是两回事。 */
   var SHOPS = [
     {
       id: 'xiang', name: '湘味小炒', sub: '云栖店', kind: '米饭 · 现炒',
-      photo: 'xiang.jpg', sales: 1286, dineIn: true, kitchen: true,
+      photo: 'xiang.jpg',
       tags: ['米饭', '汤粥'], open: true, min: 1500, prep: 8,
       note: '一份现炒，米饭另点',
       /* 时效与起送刻意交叉：湘味更快但起送高，麦香更便宜但慢一点，
@@ -40,10 +46,10 @@
     },
     {
       id: 'mai', name: '麦香早餐', sub: '南门档口', kind: '早餐 · 粥品',
-      photo: 'mai.jpg', sales: 2104, dineIn: false, kitchen: true,
+      photo: 'mai.jpg',
       tags: ['早餐', '面食', '汤粥'], open: true, min: 800, prep: 4,
       note: '早上现蒸，可单点',
-      delivery: { a7: { fee: 200, eta: 15 }, a3: { fee: 300, eta: 19 }, a5: { fee: 200, eta: 17 }, a9: { fee: 400, eta: 24 }, a11: { fee: 400, eta: 28 } },
+      delivery: { a7: { fee: 200, eta: 15 }, a3: { fee: 0, eta: 16 }, a5: { fee: 200, eta: 17 }, a9: { fee: 400, eta: 24 }, a11: { fee: 400, eta: 28 } },
       dishes: [
         { id: 'bao', name: '鲜肉包', cat: '招牌', kind: '早餐', price: 300, spec: '2 个装', img: 'bao.jpg', stock: 40, rep: true },
         { id: 'congee', name: '皮蛋瘦肉粥', cat: '粥品', kind: '汤粥', price: 600, spec: '', img: 'congee.jpg', stock: 25 },
@@ -53,7 +59,7 @@
     },
     {
       id: 'chuan', name: '川味小面', sub: '三食堂', kind: '面食 · 汤面',
-      photo: null, sales: 764, dineIn: true, kitchen: false,
+      photo: null,
       tags: ['面食'], open: false, min: 1200, prep: 6, opensAt: '10:30',
       note: '现煮，辣度可选',
       delivery: { a7: { fee: 300, eta: 19 }, a3: null, a5: { fee: 300, eta: 21 }, a9: null, a11: null },
@@ -76,11 +82,20 @@
 
   function areaOf(id) { return AREAS.filter(function (a) { return a.id === id; })[0] || AREAS[0]; }
   function shopOf(id) { return SHOPS.filter(function (s) { return s.id === id; })[0] || SHOPS[0]; }
-  /* 配送条件的唯一出口：没配就是送不到 */
+  /* 配送条件的唯一出口：没配就是送不到；配了 fee:0 是「送但免运费」 */
   function feeAt(shopId, areaId) {
     var sh = shopOf(shopId);
     return sh.delivery[areaId] || null;
   }
+  /* 营业状态的唯一出口：目录里的营业时段 + 商家手动暂停，两件事分开存。
+     学生端的可送店数、搜索、门店页、加购、结算全部问这一个函数。 */
+  function shopState(shopId, s) {
+    var sh = shopOf(shopId);
+    if (s && s.paused && s.paused[shopId]) return 'paused';
+    if (!sh.open) return 'closed';
+    return 'open';
+  }
+  function isOpen(shopId, s) { return shopState(shopId, s) === 'open'; }
   function dishOf(id, s) {
     var d = DISH[id];
     if (!d) return null;
@@ -98,7 +113,9 @@
       v: Date.now(),
       step: 0,
       t0: Date.now(),
-      open: true,
+      /* 商家手动暂停接单的店：{ shopId: true }。
+         和目录里的 open（本日营业时段）分开，暂停不影响购物车，恢复后原单可续。 */
+      paused: {},
       area: 'a7',
       scenario: opt.scenario || 'none',
       soldOut: {},
@@ -183,41 +200,70 @@
       refundable: subtotal + FEE.packing - refunded
     };
   }
-  /* 购物车：按当前楼栋与店铺重算，和店铺页、首页共用同一口径 */
+  /* 购物车：按当前楼栋与店铺重算，和店铺页、首页共用同一口径。
+     block 是「为什么现在不能提交」，null 才代表这笔单可以付：
+       empty       购物车空
+       unreachable 当前门店不送这个楼栋（feeAt 为 null，不是运费 0）
+       paused      商家暂停接单
+       closed      本日未到营业时间
+       gap         未达起送额
+     不能提交时 total 一律为 null。不配送连 fee 也是 null——
+     没有配送条件就没有报价；暂停/休息仍保留 quote，只是按钮不可用。 */
   function cartTotals(s) {
     var shop = shopOf(s.cart.shopId);
-    var f = feeAt(shop.id, s.area) || { fee: 0, eta: 0 };
+    var state = shopState(shop.id, s);
+    var f = feeAt(shop.id, s.area);
     var its = s.cart.items.map(function (c) {
       var m = dishOf(c.id, s) || { name: c.id, spec: '', price: 0 };
       return { id: c.id, name: m.name, spec: m.spec, qty: c.qty, price: m.price, sum: m.price * c.qty };
     });
     var subtotal = its.reduce(function (a, b) { return a + b.sum; }, 0);
+    var gap = f ? Math.max(0, shop.min - subtotal) : null;
+    /* quote：运费与优惠都算得出来时的金额；total：只有真能提交时才有。
+       两者分开，是为了让「暂停接单」能显示金额但按钮不可用，
+       而「不配送」连金额都不显示（没有运费就没有报价）。 */
+    var quote = f ? subtotal + FEE.packing + f.fee - FEE.coupon : null;
+    var block = !its.length ? 'empty'
+      : !f ? 'unreachable'
+      : state === 'paused' ? 'paused'
+      : state === 'closed' ? 'closed'
+      : gap > 0 ? 'gap'
+      : null;
     return {
       items: its,
       shop: shop,
-      fee: f.fee,
-      eta: f.eta,
+      state: state,
+      fee: f ? f.fee : null,
+      eta: f ? f.eta : null,
       subtotal: subtotal,
       packing: FEE.packing,
-      delivery: f.fee,
+      delivery: f ? f.fee : null,
       coupon: FEE.coupon,
-      total: subtotal + FEE.packing + f.fee - FEE.coupon,
+      quote: quote,
+      total: block ? null : quote,
       count: its.reduce(function (a, b) { return a + b.qty; }, 0),
-      gap: Math.max(0, shop.min - subtotal)
+      gap: gap,
+      deliverable: !!f,
+      block: block,
+      canOrder: !block
     };
   }
-  /* 当前楼栋能送的店：open 与休息分开，排序在这里发生 */
+  /* 当前楼栋能送的店：open 与休息分开，排序在这里发生。
+     state 决定一切：暂停接单的店不进可送列表，但仍在「休息」分区里可见，
+     不是被删掉——删店会让人以为数据丢了。 */
   function shopsAt(s, opt) {
     opt = opt || {};
     var list = SHOPS.map(function (sh) {
       var f = feeAt(sh.id, s.area);
       if (!f) return null;
+      var state = shopState(sh.id, s);
       var rep = sh.dishes.filter(function (d) { return d.rep; })[0] || sh.dishes[0];
       return {
         id: sh.id, name: sh.name, sub: sh.sub, kind: sh.kind, tags: sh.tags,
-        photo: sh.photo, sales: sh.sales, dineIn: sh.dineIn, kitchen: sh.kitchen,
-        open: sh.open, opensAt: sh.opensAt, min: sh.min, prep: sh.prep, note: sh.note,
+        photo: sh.photo, min: sh.min, prep: sh.prep, note: sh.note, opensAt: sh.opensAt,
         fee: f.fee, eta: f.eta, rep: rep,
+        state: state, open: state === 'open',
+        stateLabel: state === 'paused' ? '暂停接单' : state === 'closed' ? '休息中' : '',
         /* 推荐橱窗：只取有图的菜，最多 5 个，顺序沿用菜单顺序 */
         rec: sh.dishes.filter(function (d) { return d.img; }).slice(0, 5)
           .map(function (d) { return dishOf(d.id, s); }),
@@ -301,6 +347,7 @@
   function migrate(r) {
     if (!r.cart) r.cart = { shopId: 'xiang', items: (r.order.cart || []).slice() };
     if (!r.soldOut) r.soldOut = {};
+    if (!r.paused) r.paused = {};
     if (!r.area) r.area = 'a7';
     if (r.order.deliveryFee == null) r.order.deliveryFee = 300;
     rebuildMenu(r);
@@ -346,6 +393,7 @@
     get: get, reset: reset, goto: goto, next: next, prev: prev, patch: patch,
     build: build, totals: totals, lineItems: lineItems, cartTotals: cartTotals,
     shopsAt: shopsAt, feeAt: feeAt, shopOf: shopOf, areaOf: areaOf, dishOf: dishOf,
+    shopState: shopState, isOpen: isOpen,
     studentState: studentState, studentTimeline: studentTimeline, riderTask: riderTask,
     on: function (f) { subs.push(f); },
     setArea: function (id) { patch(function (s) { s.area = id; }); },
@@ -369,12 +417,22 @@
     leave: function () { patch(function (s) { s.order.status = 'seg2Picked'; s.order.seg2.pickedOff = 28; }); },
     deliver: function () { patch(function (s) { s.order.status = 'delivered'; s.order.seg2.deliveredOff = 36; }); },
     receive: function () { patch(function (s) { s.order.status = 'received'; s.order.receivedOff = 38; }); },
-    setOpen: function (v) { patch(function (s) { s.open = v; }); },
+    setOpen: function (v) { Store.setShopOpen('xiang', v); },
+    /* 商家营业开关：只改这家店的接单状态，不动购物车、不删店、不动演示数据 */
+    setShopOpen: function (shopId, v) {
+      patch(function (s) {
+        if (!s.paused) s.paused = {};
+        if (v) delete s.paused[shopId]; else s.paused[shopId] = true;
+      });
+    },
     soldOut: function (id, v) {
       patch(function (s) { s.soldOut[id] = !!v; rebuildMenu(s); });
     },
-    /* 购物车：只装一家店，换店先清空 */
+    /* 购物车：只装一家店，换店先清空。
+       暂停接单 / 休息中的店不接受加购——页面上没有按钮，这里再拦一次，
+       保证无论从哪儿调用都改不了不可售状态。 */
     cart: function (shopId, id, delta) {
+      if (shopState(shopId, get()) !== 'open') return false;
       var switched = false;
       patch(function (s) {
         if (s.cart.shopId !== shopId) {
@@ -393,17 +451,22 @@
     clearCart: function (shopId) {
       patch(function (s) { s.cart = { shopId: shopId, items: [] }; });
     },
+    /* 模拟支付：唯一的提交口。不可结算时直接拒绝，不写任何订单。
+       页面上的按钮只是入口，真正的判据在这里，从任何路由进来都拦得住。 */
     pay: function () {
       var s = get();
       var ct = cartTotals(s);
+      if (!ct.canOrder) return { ok: false, block: ct.block };
       var n = build(0, { scenario: s.scenario });
       n.area = s.area;
+      n.paused = Object.assign({}, s.paused);
       n.cart = { shopId: s.cart.shopId, items: s.cart.items.slice() };
       n.order.cart = s.cart.items.slice();
       n.order.shopId = s.cart.shopId;
       n.order.deliveryFee = ct.delivery;
       n.pay = { state: 'paid', no: 'HF' + Date.now().toString().slice(-10) };
       write(n);
+      return { ok: true };
     },
     refund: function (itemId, qty, reason) {
       patch(function (s) {

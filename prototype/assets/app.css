@@ -147,6 +147,13 @@ body.app-body{
   padding:14px 16px;margin:14px 0;
   background:var(--ox-soft);border:1px solid rgba(122,30,22,.2);border-radius:12px;
 }
+/* 门店维度的停单提示：不配送 / 暂停接单 / 休息，学生端与商家端共用 */
+.closedbar{
+  display:flex;align-items:center;gap:8px;padding:10px 12px;margin:10px 0;
+  background:var(--ox-soft);border:1px solid rgba(122,30,22,.18);border-radius:10px;
+  color:var(--ox);font-size:12px;font-weight:600;line-height:1.45;
+}
+.closedbar svg{flex:none}
 .errbox svg{width:17px;height:17px;color:var(--ox);flex:none;margin-top:1px}
 .errbox b{display:block;font-size:13px;color:var(--ox);font-weight:650}
 .errbox p{font-size:11.5px;color:#6E2A22;margin-top:3px;line-height:1.5}
