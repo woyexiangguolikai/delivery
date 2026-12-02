@@ -1,1 +1,4 @@
 .design-gate/
+.tmp-gen/
+.workbuddy/
+WorkBuddy-test-*/

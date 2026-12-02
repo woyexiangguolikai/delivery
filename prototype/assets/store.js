@@ -24,6 +24,7 @@
   var SHOPS = [
     {
       id: 'xiang', name: '湘味小炒', sub: '云栖店', kind: '米饭 · 现炒',
+      photo: 'xiang.jpg', sales: 1286, dineIn: true, kitchen: true,
       tags: ['米饭', '汤粥'], open: true, min: 1500, prep: 8,
       note: '一份现炒，米饭另点',
       /* 时效与起送刻意交叉：湘味更快但起送高，麦香更便宜但慢一点，
@@ -39,18 +40,20 @@
     },
     {
       id: 'mai', name: '麦香早餐', sub: '南门档口', kind: '早餐 · 粥品',
+      photo: 'mai.jpg', sales: 2104, dineIn: false, kitchen: true,
       tags: ['早餐', '面食', '汤粥'], open: true, min: 800, prep: 4,
       note: '早上现蒸，可单点',
       delivery: { a7: { fee: 200, eta: 15 }, a3: { fee: 300, eta: 19 }, a5: { fee: 200, eta: 17 }, a9: { fee: 400, eta: 24 }, a11: { fee: 400, eta: 28 } },
       dishes: [
         { id: 'bao', name: '鲜肉包', cat: '招牌', kind: '早餐', price: 300, spec: '2 个装', img: 'bao.jpg', stock: 40, rep: true },
         { id: 'congee', name: '皮蛋瘦肉粥', cat: '粥品', kind: '汤粥', price: 600, spec: '', img: 'congee.jpg', stock: 25 },
-        { id: 'soy', name: '现磨豆浆', cat: '饮品', kind: '早餐', price: 300, spec: '无糖', img: '', stock: 50 },
-        { id: 'egg', name: '茶叶蛋', cat: '小食', kind: '早餐', price: 200, spec: '', img: '', stock: 30 }
+        { id: 'soy', name: '现磨豆浆', cat: '饮品', kind: '早餐', price: 300, spec: '无糖', img: 'soy.jpg', stock: 50 },
+        { id: 'egg', name: '茶叶蛋', cat: '小食', kind: '早餐', price: 200, spec: '', img: 'egg.jpg', stock: 30 }
       ]
     },
     {
       id: 'chuan', name: '川味小面', sub: '三食堂', kind: '面食 · 汤面',
+      photo: null, sales: 764, dineIn: true, kitchen: false,
       tags: ['面食'], open: false, min: 1200, prep: 6, opensAt: '10:30',
       note: '现煮，辣度可选',
       delivery: { a7: { fee: 300, eta: 19 }, a3: null, a5: { fee: 300, eta: 21 }, a9: null, a11: null },
@@ -212,8 +215,12 @@
       var rep = sh.dishes.filter(function (d) { return d.rep; })[0] || sh.dishes[0];
       return {
         id: sh.id, name: sh.name, sub: sh.sub, kind: sh.kind, tags: sh.tags,
+        photo: sh.photo, sales: sh.sales, dineIn: sh.dineIn, kitchen: sh.kitchen,
         open: sh.open, opensAt: sh.opensAt, min: sh.min, prep: sh.prep, note: sh.note,
         fee: f.fee, eta: f.eta, rep: rep,
+        /* 推荐橱窗：只取有图的菜，最多 5 个，顺序沿用菜单顺序 */
+        rec: sh.dishes.filter(function (d) { return d.img; }).slice(0, 5)
+          .map(function (d) { return dishOf(d.id, s); }),
         dishes: sh.dishes.map(function (d) { return dishOf(d.id, s); })
       };
     }).filter(Boolean);
@@ -224,7 +231,11 @@
         var nameHit = sh.name.indexOf(q) >= 0 || sh.sub.indexOf(q) >= 0;
         var hit = sh.dishes.filter(function (d) { return d.name.indexOf(q) >= 0; })[0];
         if (!nameHit && !hit) return null;
-        return Object.assign({}, sh, { hitDish: hit || null, rep: hit || sh.rep });
+        /* 搜到菜名时，把命中的那道菜挪到橱窗第一位，别让人翻着找 */
+        var rec = hit
+          ? [dishOf(hit.id, s)].concat(sh.rec.filter(function (d) { return d.id !== hit.id; })).slice(0, 5)
+          : sh.rec;
+        return Object.assign({}, sh, { hitDish: hit || null, rep: hit || sh.rep, rec: rec });
       }).filter(Boolean);
     }
     if (opt.cat && opt.cat !== '全部') {

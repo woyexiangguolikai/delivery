@@ -73,7 +73,7 @@
 `shots/` 目录：
 
 - `home-360.png`、`home-390.png`（#3 首页，两种宽度首屏即可见餐品与价格）
-- `shop-mai-390.png`、`search-beef-390.png`、`home-11-390.png`、`shop-closed-390.png`、`sort-min-390.png`（#3 状态取证）
+- `shop-mai-390.png`、`search-beef-390.png`、`home-11-390.png`、`shop-closed-390.png`、`sort-min-390.png`、`win-scrolled-390.png`（#3 状态取证）
 - `student-order.png`、`student-refund.png`
 - `merchant-desk.png`、`merchant-bill.png`
 - `rider-seg2.png`、`rider-taken.png`

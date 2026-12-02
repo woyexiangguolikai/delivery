@@ -42,31 +42,59 @@
   .resbar .sort svg{width:12px;height:12px;color:var(--ink-3)}
   .resbar .sort:active{background:var(--inset)}
 
+  /* 门店卡：左边门店图，右边信息，下面一条虚线隔开推荐橱窗 */
   .shop{background:var(--bg);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);
     margin-bottom:10px;overflow:hidden;cursor:pointer}
-  .shop .hd{display:flex;align-items:baseline;gap:7px;padding:11px 13px 0}
-  .shop .hd b{font-size:14.5px;font-weight:700;letter-spacing:-.01em}
-  .shop .hd .sub{font-size:11px;color:var(--ink-3)}
-  .shop .hd .eta{margin-left:auto;display:inline-flex;align-items:center;gap:4px;
-    font-size:11.5px;font-weight:650;color:var(--ink-2);white-space:nowrap}
-  .shop .hd .eta svg{width:12.5px;height:12.5px;color:var(--ink-3)}
-  .shop .bd{display:flex;align-items:center;gap:11px;padding:9px 13px 9px;cursor:pointer}
-  .shop .bd:active{background:var(--inset)}
-  .shop .pic{width:66px;height:66px;border-radius:9px;object-fit:cover;flex:none;
-    background:var(--inset);display:block}
-  .shop .pic.ph{display:grid;place-items:center;font-size:19px;font-weight:700;color:var(--ink-3)}
-  .shop .info{flex:1;min-width:0}
-  .shop .dn{font-size:13.5px;font-weight:650;line-height:1.3}
-  .shop .dn em{font-style:normal;font-weight:500;font-size:11px;color:var(--ink-3);margin-left:5px}
-  .shop .dp{font-family:var(--mono);font-size:15px;font-weight:600;margin-top:4px;letter-spacing:-.01em}
-  .shop .add{position:relative;width:34px;height:34px;border-radius:50%;background:var(--accent);color:var(--on-accent);
-    display:grid;place-items:center;flex:none;box-shadow:var(--glow);transition:transform .14s}
-  .shop .add::after{content:"";position:absolute;inset:-5px;border-radius:50%}
-  .shop .add svg{width:17px;height:17px}
-  .shop .add:active{transform:scale(.9)}
-  .shop .ft{display:flex;align-items:center;gap:6px;padding:0 13px 11px;font-size:11px;color:var(--ink-3)}
-  .shop .ft .fee{color:var(--ink-2);font-weight:650;font-family:var(--mono)}
-  .shop .ft .dot2{color:var(--border-2)}
+  .sv-top{display:flex;gap:11px;padding:12px 13px 0}
+  .sv-photo{width:78px;height:78px;flex:none;border-radius:10px;overflow:hidden;background:var(--inset);display:block}
+  .sv-photo img{width:100%;height:100%;object-fit:cover;display:block}
+  .sv-photo.ph{display:grid;place-items:center;font-size:20px;font-weight:700;color:var(--ink-3)}
+  .sv-info{flex:1;min-width:0}
+  .sv-name{display:flex;align-items:baseline;gap:6px}
+  .sv-name b{min-width:0;flex:0 1 auto;font-size:14.5px;font-weight:700;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sv-name .sub{font-size:11.5px;color:var(--ink-3);white-space:nowrap;flex:none}
+  .sv-line{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px}
+  .sv-sales{font-family:var(--mono);font-size:11.5px;color:var(--ink-3)}
+  .sv-tag{font-size:11.5px;line-height:1.55;padding:0 5px;border-radius:5px;
+    border:1px solid var(--border-2);color:var(--ink-3);white-space:nowrap}
+  .sv-tag--jade{color:var(--jade);border-color:rgba(44,107,74,.26);background:rgba(44,107,74,.06)}
+  .sv-fee{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px;
+    font-size:11.5px;color:var(--ink-3)}
+  .sv-fee b{font-family:var(--mono);font-weight:650;color:var(--ink-2)}
+  .sv-fee .dot2{color:var(--border-2)}
+
+  .sv-win{position:relative;margin-top:11px;padding-bottom:12px;border-top:1px dashed var(--border)}
+  .sv-win::before{content:"";position:absolute;top:0;left:0;bottom:12px;width:24px;pointer-events:none;z-index:1;
+    background:linear-gradient(to right,var(--bg) 12%,rgba(253,249,244,0));opacity:0;transition:opacity .18s ease}
+  .sv-win.is-scrolled::before{opacity:1}
+  .sv-win::after{content:"";position:absolute;top:0;right:0;bottom:12px;width:24px;pointer-events:none;z-index:1;
+    background:linear-gradient(to left,var(--bg) 12%,rgba(253,249,244,0));transition:opacity .18s ease}
+  .sv-win.is-end::after{opacity:0}
+  .sv-win-hd{display:flex;align-items:baseline;gap:6px;padding:10px 13px 8px;font-size:11.5px;color:var(--ink-3)}
+  .sv-win-hd b{font-size:11.5px;font-weight:700;color:var(--ink-2);letter-spacing:.06em}
+  .sv-win-hd .swipe{margin-left:auto;display:inline-flex;align-items:center;gap:2px;color:var(--ink-3)}
+  .sv-win-hd .swipe svg{width:11px;height:11px;color:var(--ink-3)}
+  .sv-track{display:flex;gap:9px;overflow-x:auto;overflow-y:hidden;padding:0 13px;
+    -webkit-overflow-scrolling:touch;scrollbar-width:none;scroll-snap-type:x proximity;scroll-padding-left:13px;scroll-padding-right:13px;overscroll-behavior-x:contain;cursor:grab;user-select:none;-webkit-user-select:none}
+  .sv-track::-webkit-scrollbar{display:none}
+  .sv-track.is-drag{cursor:grabbing}
+  .sv-item{position:relative;flex:none;width:84px;padding:0;background:none;border:0;text-align:left;
+    font:inherit;color:inherit;scroll-snap-align:start}
+  .sv-item:active{opacity:.86}
+  .sv-item .sv-pic{width:84px;height:58px;border-radius:9px;object-fit:cover;display:block;background:var(--inset);-webkit-user-drag:none}
+  .sv-item .sv-pic.ph{display:grid;place-items:center;font-size:17px;font-weight:700;color:var(--ink-3)}
+  .sv-item .sv-n{display:block;font-size:11.5px;line-height:1.35;margin-top:5px;color:var(--ink-2);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sv-item .sv-p{display:block;font-family:var(--mono);font-size:12.5px;font-weight:650;margin-top:2px}
+  .sv-add{position:absolute;right:4px;top:34px;width:22px;height:22px;border-radius:50%;
+    background:var(--accent);color:var(--on-accent);display:grid;place-items:center;
+    box-shadow:0 3px 10px -4px rgba(var(--ink-rgb),.6);transition:transform .14s}
+  .sv-add::after{content:"";position:absolute;inset:-11px;border-radius:50%}
+  .sv-add svg{width:12px;height:12px}
+  .sv-add:active{transform:scale(.9)}
+  .sv-off{position:relative;position:absolute;right:4px;top:34px;height:20px;padding:0 6px;border-radius:10px;
+    background:rgba(36,22,16,.62);color:var(--on-ink);font-size:11.5px;font-weight:600;
+    display:grid;place-items:center}
 
   .rest-head{display:flex;align-items:center;gap:8px;margin:15px 0 8px;font-size:11.5px;color:var(--ink-3)}
   .rest-head .ln{flex:1;height:1px;background:var(--border)}
@@ -321,24 +349,110 @@ function renderList() {
     html += '<p class="small muted" style="margin:14px 2px 0;line-height:1.7">价格为菜品单价，配送费另计。可送店铺与送达时间按当前楼栋计算。</p>';
   }
   box.innerHTML = html;
+  UI.$$('.sv-track').forEach(guardTrack);
 }
 
+/* 滑动和点击会打架：在橱窗上横向拖动，手指松开时浏览器常补一个 click，
+   于是「想看看右边」变成「直接跳进店里」。拖动超过阈值就把随后的 click 吞掉。 */
+function guardTrack(el) {
+  var sx = 0, sy = 0, moved = false, timer = 0;
+  el.addEventListener('touchstart', function (e) {
+    var t = e.touches[0]; sx = t.clientX; sy = t.clientY; moved = false; delete el.dataset.drag;
+  }, { passive: true });
+  el.addEventListener('touchmove', function (e) {
+    var t = e.touches[0], dx = Math.abs(t.clientX - sx), dy = Math.abs(t.clientY - sy);
+    if ((dx > 8 && dx > dy) || dy > 14) moved = true;
+    /* 一开始拖就先落标记：松手后那次 click 可能落在别处，等不到 touchend */
+    if (moved) el.dataset.drag = '1';
+  }, { passive: true });
+  el.addEventListener('touchend', function () {
+    if (!moved) return;
+    el.dataset.drag = '1';
+    clearTimeout(timer);
+    timer = setTimeout(function () { delete el.dataset.drag; }, 400);
+  }, { passive: true });
+  el.addEventListener('click', function (e) {
+    if (el.dataset.drag === '1') { e.preventDefault(); e.stopPropagation(); }
+  }, true);
+
+  /* 桌面验收时没有手指：鼠标按住拖动也能横向滚，且同样不触发跳转。
+     只在真的开始拖之后才捕获指针——按下就捕获会把普通点击也改成打在轨道上。 */
+  var down = false, dragging = false, startX = 0, startLeft = 0, pid = 0;
+  el.addEventListener('pointerdown', function (e) {
+    if (e.pointerType !== 'mouse' || e.button !== 0) return;
+    /* 从「+」上开始拖也要能滚：拖动已经超过阈值，就不该再把这次当成加购 */
+    down = true; dragging = false; startX = e.clientX; startLeft = el.scrollLeft; pid = e.pointerId;
+  });
+  el.addEventListener('pointermove', function (e) {
+    if (!down) return;
+    var dx = e.clientX - startX;
+    if (!dragging && Math.abs(dx) > 6) {
+      dragging = true;
+      el.classList.add('is-drag');
+      el.dataset.drag = '1';
+      try { el.setPointerCapture(pid); } catch (_) {}
+    }
+    if (dragging) { el.scrollLeft = startLeft - dx; e.preventDefault(); }
+  });
+  el.addEventListener('pointerup', function () {
+    if (!down) return;
+    down = false;
+    if (!dragging) return;
+    dragging = false;
+    el.classList.remove('is-drag');
+    clearTimeout(timer);
+    timer = setTimeout(function () { delete el.dataset.drag; }, 400);
+  });
+  el.addEventListener('scroll', function () {
+    var w = el.closest('.sv-win');
+    if (!w) return;
+    w.classList.toggle('is-scrolled', el.scrollLeft > 2);
+    w.classList.toggle('is-end', el.scrollLeft + el.clientWidth >= el.scrollWidth - 2);
+  }, { passive: true });
+  el.addEventListener('dragstart', function (e) { e.preventDefault(); });
+}
+
+function shopPhoto(sh, cls) {
+  if (sh.photo) return '<span class="' + cls + '"><img src="../assets/store/' + sh.photo +
+    '" alt="' + UI.esc(sh.name) + ' 门店" loading="lazy"></span>';
+  return '<span class="' + cls + ' ph">' + UI.esc(sh.name.slice(0, 1)) + '</span>';
+}
+function comma(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+
 function shopCard(sh) {
-  var d = sh.rep;
-  /* 点卡片任意处进店；点代表菜这一行则直接定位到那道菜 */
+  var tags = '<span class="sv-tag">' + (sh.dineIn ? '可堂食' : '仅外卖') + '</span>' +
+    (sh.kitchen ? '<span class="sv-tag sv-tag--jade">明厨亮灶</span>' : '');
+  /* 点卡片任意处进店；点橱窗里的某道菜，进店并定位到那道菜 */
   return '<article class="shop" onclick="openShop(\'' + sh.id + '\')">' +
-    '<div class="hd"><b>' + sh.name + '</b><span class="sub">' + sh.sub + '</span>' +
-      '<span class="eta">' + UI.ic('clock', 12.5) + sh.eta + ' 分钟</span></div>' +
-    '<div class="bd" onclick="event.stopPropagation();openShop(\'' + sh.id + '\',\'' + d.id + '\')">' +
-      thumb(d, 'pic') +
-      '<div class="info"><div class="dn">' + d.name + (d.spec ? '<em>' + d.spec + '</em>' : '') + '</div>' +
-        '<div class="dp">' + UI.money(d.price) + '</div></div>' +
-      '<button class="add" aria-label="加入 ' + d.name + '" onclick="event.stopPropagation();quickAdd(\'' + sh.id + '\',\'' + d.id + '\')">' + UI.ic('plus', 17) + '</button>' +
+    '<div class="sv-top">' +
+      shopPhoto(sh, 'sv-photo') +
+      '<div class="sv-info">' +
+        '<div class="sv-name"><b>' + sh.name + '</b><span class="sub">' + sh.sub + '</span></div>' +
+        '<div class="sv-line"><span class="sv-sales">月售 ' + comma(sh.sales) + '</span>' + tags + '</div>' +
+        '<div class="sv-fee">起送 <b>¥' + (sh.min / 100).toFixed(0) + '</b><span class="dot2">·</span>' +
+          '配送 <b>¥' + (sh.fee / 100).toFixed(0) + '</b><span class="dot2">·</span>约 <b>' + sh.eta + '</b> 分钟</div>' +
+      '</div>' +
     '</div>' +
-    '<div class="ft">起送 <span class="fee">¥' + (sh.min / 100).toFixed(0) + '</span>' +
-      '<span class="dot2">·</span>配送 <span class="fee">¥' + (sh.fee / 100).toFixed(0) + '</span>' +
-      '<span class="dot2">·</span>' + sh.note + '</div>' +
+    '<div class="sv-win">' +
+      '<div class="sv-win-hd"><b>推荐</b><span>' + sh.rec.length + ' 款</span>' +
+        '<span class="swipe">左滑看更多' + UI.ic('chev', 11) + '</span></div>' +
+      '<div class="sv-track">' + sh.rec.map(function (d) { return winItem(sh, d); }).join('') + '</div>' +
+    '</div>' +
   '</article>';
+}
+
+function winItem(sh, d) {
+  return '<div class="sv-item" role="button" tabindex="0" onclick="event.stopPropagation();openShop(\'' +
+      sh.id + '\',\'' + d.id + '\')">' +
+    (d.img ? '<img class="sv-pic" src="../assets/food/' + d.img + '" alt="' + UI.esc(d.name) + '" loading="lazy">'
+           : '<span class="sv-pic ph">' + UI.esc(d.name.slice(0, 1)) + '</span>') +
+    '<span class="sv-n">' + d.name + '</span>' +
+    '<span class="sv-p">' + UI.money(d.price) + '</span>' +
+    (d.soldOut
+      ? '<span class="sv-off">售罄</span>'
+      : '<button class="sv-add" aria-label="加入 ' + d.name + '" onclick="event.stopPropagation();quickAdd(\'' +
+        sh.id + '\',\'' + d.id + '\')">' + UI.ic('plus', 12) + '</button>') +
+  '</div>';
 }
 function restCard(sh) {
   var line = sh.hitDish
