@@ -1,33 +1,111 @@
 /* 演示状态机：四端共用一份订单、一份账。
    所有金额用「分」存储，显示时统一走 money()。
-   状态由 build(step) 纯函数生成，保证任何一端看到的是同一笔单。 */
+   店铺与菜单是静态目录（SHOPS），只有售罄、购物车、订单状态进 state。
+   配送费与预计送达按楼栋计算：feeAt(shop, area) 是唯一出口。 */
 (function (global) {
   var KEY = 'dshProtoV2';
   var RIDERS = {
     A: { id: 'A', name: '李佳', type: 'part', tag: '兼职' },
     B: { id: 'B', name: '王明远', type: 'full', tag: '全职' }
   };
-  var MENU = [
-    { id: 'beef', cat: '招牌', name: '小炒黄牛肉', spec: '中辣', price: 2600, soldOut: false, stock: 12 },
-    { id: 'pork', cat: '招牌', name: '农家小炒肉', spec: '微辣', price: 2400, soldOut: false, stock: 6 },
-    { id: 'rice', cat: '主食', name: '米饭', spec: '', price: 200, soldOut: false, stock: 88 },
-    { id: 'soup', cat: '汤', name: '紫菜蛋花汤', spec: '', price: 600, soldOut: false, stock: 20 },
-    { id: 'veg', cat: '素菜', name: '手撕包菜', spec: '', price: 1200, soldOut: true, stock: 0 }
+  var FEE = { packing: 200, coupon: 500, rate: 0.18 };
+
+  /* ---------- 楼栋：配送条件各不相同 ---------- */
+  var AREAS = [
+    { id: 'a7', name: '7 号楼 2 单元', short: '7 号楼', point: '门口交接', dist: '240 m' },
+    { id: 'a3', name: '3 号楼 1 单元', short: '3 号楼', point: '自提柜 A-03', dist: '410 m' },
+    { id: 'a5', name: '5 号楼 2 单元', short: '5 号楼', point: '门口交接', dist: '520 m' },
+    { id: 'a9', name: '9 号楼 2 单元', short: '9 号楼', point: '自提柜 B-11', dist: '760 m' },
+    { id: 'a11', name: '11 号楼 3 单元', short: '11 号楼', point: '送货上门', dist: '1.1 km' },
+    { id: 'a1', name: '1 号楼 1 单元', short: '1 号楼', point: '门口交接', dist: '1.4 km' }
   ];
-  var FEE = { packing: 200, delivery: 300, coupon: 500, rate: 0.18 };
+
+  /* ---------- 店铺与各自菜单 ---------- */
+  var SHOPS = [
+    {
+      id: 'xiang', name: '湘味小炒', sub: '云栖店', kind: '米饭 · 现炒',
+      tags: ['米饭', '汤粥'], open: true, min: 1500, prep: 8,
+      note: '一份现炒，米饭另点',
+      /* 时效与起送刻意交叉：湘味更快但起送高，麦香更便宜但慢一点，
+         这样「送达最快 / 起送最低」两个排序才有可见差别，不是装饰按钮 */
+      delivery: { a7: { fee: 300, eta: 13 }, a3: { fee: 400, eta: 17 }, a5: { fee: 300, eta: 15 }, a9: { fee: 500, eta: 22 }, a11: null },
+      dishes: [
+        { id: 'beef', name: '小炒黄牛肉', cat: '招牌', kind: '米饭', price: 2600, spec: '中辣', img: 'beef.jpg', stock: 12, rep: true },
+        { id: 'pork', name: '农家小炒肉', cat: '招牌', kind: '米饭', price: 2400, spec: '微辣', img: 'pork.jpg', stock: 6 },
+        { id: 'cabbage', name: '手撕包菜', cat: '素菜', kind: '米饭', price: 1200, spec: '', img: 'cabbage.jpg', stock: 9 },
+        { id: 'soup', name: '紫菜蛋花汤', cat: '汤', kind: '汤粥', price: 600, spec: '', img: 'soup.jpg', stock: 20 },
+        { id: 'rice', name: '米饭', cat: '主食', kind: '米饭', price: 200, spec: '', img: '', stock: 88 }
+      ]
+    },
+    {
+      id: 'mai', name: '麦香早餐', sub: '南门档口', kind: '早餐 · 粥品',
+      tags: ['早餐', '面食', '汤粥'], open: true, min: 800, prep: 4,
+      note: '早上现蒸，可单点',
+      delivery: { a7: { fee: 200, eta: 15 }, a3: { fee: 300, eta: 19 }, a5: { fee: 200, eta: 17 }, a9: { fee: 400, eta: 24 }, a11: { fee: 400, eta: 28 } },
+      dishes: [
+        { id: 'bao', name: '鲜肉包', cat: '招牌', kind: '早餐', price: 300, spec: '2 个装', img: 'bao.jpg', stock: 40, rep: true },
+        { id: 'congee', name: '皮蛋瘦肉粥', cat: '粥品', kind: '汤粥', price: 600, spec: '', img: 'congee.jpg', stock: 25 },
+        { id: 'soy', name: '现磨豆浆', cat: '饮品', kind: '早餐', price: 300, spec: '无糖', img: '', stock: 50 },
+        { id: 'egg', name: '茶叶蛋', cat: '小食', kind: '早餐', price: 200, spec: '', img: '', stock: 30 }
+      ]
+    },
+    {
+      id: 'chuan', name: '川味小面', sub: '三食堂', kind: '面食 · 汤面',
+      tags: ['面食'], open: false, min: 1200, prep: 6, opensAt: '10:30',
+      note: '现煮，辣度可选',
+      delivery: { a7: { fee: 300, eta: 19 }, a3: null, a5: { fee: 300, eta: 21 }, a9: null, a11: null },
+      dishes: [
+        { id: 'noodles', name: '红烧牛肉面', cat: '招牌', kind: '面食', price: 1800, spec: '微辣', img: 'noodles.jpg', stock: 15, rep: true },
+        { id: 'suantai', name: '酸辣粉', cat: '面食', kind: '面食', price: 1400, spec: '中辣', img: '', stock: 20 },
+        { id: 'cucumber', name: '凉拌黄瓜', cat: '小食', kind: '小食', price: 800, spec: '', img: '', stock: 10 }
+      ]
+    }
+  ];
+  var CATS = ['米饭', '面食', '早餐', '汤粥'];
+
+  /* 全局菜品索引：订单与购物车都靠它解析 */
+  var DISH = {};
+  SHOPS.forEach(function (sh) {
+    sh.dishes.forEach(function (d) {
+      DISH[d.id] = Object.assign({}, d, { shopId: sh.id, shopName: sh.name });
+    });
+  });
+
+  function areaOf(id) { return AREAS.filter(function (a) { return a.id === id; })[0] || AREAS[0]; }
+  function shopOf(id) { return SHOPS.filter(function (s) { return s.id === id; })[0] || SHOPS[0]; }
+  /* 配送条件的唯一出口：没配就是送不到 */
+  function feeAt(shopId, areaId) {
+    var sh = shopOf(shopId);
+    return sh.delivery[areaId] || null;
+  }
+  function dishOf(id, s) {
+    var d = DISH[id];
+    if (!d) return null;
+    return Object.assign({}, d, { soldOut: !!(s && s.soldOut && s.soldOut[id]) });
+  }
+
+  function md() {
+    var d = new Date();
+    return String(d.getMonth() + 1) + String(d.getDate());
+  }
 
   function seed(opt) {
     opt = opt || {};
-    return {
+    var s = {
       v: Date.now(),
       step: 0,
       t0: Date.now(),
       open: true,
+      area: 'a7',
       scenario: opt.scenario || 'none',
+      soldOut: {},
+      cart: { shopId: 'xiang', items: [{ id: 'beef', qty: 1 }, { id: 'rice', qty: 2 }, { id: 'soup', qty: 1 }] },
       order: {
         no: 'A7-' + md() + '-0186',
+        shopId: 'xiang',
         status: 'paid',
         cart: [{ id: 'beef', qty: 1 }, { id: 'rice', qty: 2 }, { id: 'soup', qty: 1 }],
+        deliveryFee: 300,
         note: '少放辣，餐具 1 份。到了打我电话，别按门铃。',
         addr: { building: '7 号楼 2 单元 201', point: '门口交接', name: '周予安', phone: '138****6621' },
         seg1: { rider: null, claimedOff: null, pickedOff: null, stationOff: null },
@@ -39,14 +117,15 @@
       },
       refund: { state: 'none', itemId: null, qty: 0, amount: 0, reason: null, off: null },
       pay: { state: 'paid', no: 'HF' + Date.now().toString().slice(-10) },
-      menu: MENU.map(function (m) { return Object.assign({}, m); }),
+      menu: [],
       notices: []
     };
+    if (opt.scenario === 'soldout') s.soldOut = { beef: true };
+    rebuildMenu(s);
+    return s;
   }
-
-  function md() {
-    var d = new Date();
-    return String(d.getMonth() + 1) + String(d.getDate());
+  function rebuildMenu(s) {
+    s.menu = SHOPS[0].dishes.map(function (d) { return dishOf(d.id, s); });
   }
 
   /* ---------- 单步动作 ---------- */
@@ -68,20 +147,16 @@
     var s = seed(opt);
     for (var i = 1; i <= step; i++) apply(s, i);
     s.step = step;
-    if (opt && opt.scenario === 'soldout') {
-      s.menu.forEach(function (m) { if (m.id === 'beef') { m.soldOut = true; m.stock = 0; } });
-    }
     if (opt && opt.scenario === 'refund' && step >= 8) {
       s.refund = { state: 'processing', itemId: 'rice', qty: 1, amount: 200, reason: '少送', off: 39 };
     }
-    if (opt && opt.scenario === 'emptybill') { s.emptyBill = true; }
     return s;
   }
 
   /* ---------- 计算 ---------- */
   function lineItems(s) {
-    return s.order.cart.map(function (c) {
-      var m = s.menu.filter(function (x) { return x.id === c.id; })[0];
+    return (s.order.cart || []).map(function (c) {
+      var m = dishOf(c.id, s) || { name: c.id, spec: '', price: 0 };
       return { id: c.id, name: m.name, spec: m.spec, qty: c.qty, price: m.price, sum: m.price * c.qty };
     });
   }
@@ -89,21 +164,83 @@
     var its = lineItems(s);
     var subtotal = its.reduce(function (a, b) { return a + b.sum; }, 0);
     var commission = Math.round((subtotal + FEE.packing) * FEE.rate);
+    var delivery = s.order.deliveryFee != null ? s.order.deliveryFee : 300;
     var refunded = s.refund.state === 'done' ? s.refund.amount : 0;
     return {
       items: its,
       subtotal: subtotal,
       packing: FEE.packing,
-      delivery: FEE.delivery,
+      delivery: delivery,
       coupon: FEE.coupon,
-      total: subtotal + FEE.packing + FEE.delivery - FEE.coupon,
+      total: subtotal + FEE.packing + delivery - FEE.coupon,
       commission: commission,
-      merchant: subtotal + FEE.packing - commission - (s.refund.state === 'done' ? s.refund.amount : 0),
+      merchant: subtotal + FEE.packing - commission - refunded,
       platform: commission - FEE.coupon,
       refunded: refunded,
-      refundable: subtotal + FEE.packing - (s.refund.state === 'done' ? s.refund.amount : 0)
+      refundable: subtotal + FEE.packing - refunded
     };
   }
+  /* 购物车：按当前楼栋与店铺重算，和店铺页、首页共用同一口径 */
+  function cartTotals(s) {
+    var shop = shopOf(s.cart.shopId);
+    var f = feeAt(shop.id, s.area) || { fee: 0, eta: 0 };
+    var its = s.cart.items.map(function (c) {
+      var m = dishOf(c.id, s) || { name: c.id, spec: '', price: 0 };
+      return { id: c.id, name: m.name, spec: m.spec, qty: c.qty, price: m.price, sum: m.price * c.qty };
+    });
+    var subtotal = its.reduce(function (a, b) { return a + b.sum; }, 0);
+    return {
+      items: its,
+      shop: shop,
+      fee: f.fee,
+      eta: f.eta,
+      subtotal: subtotal,
+      packing: FEE.packing,
+      delivery: f.fee,
+      coupon: FEE.coupon,
+      total: subtotal + FEE.packing + f.fee - FEE.coupon,
+      count: its.reduce(function (a, b) { return a + b.qty; }, 0),
+      gap: Math.max(0, shop.min - subtotal)
+    };
+  }
+  /* 当前楼栋能送的店：open 与休息分开，排序在这里发生 */
+  function shopsAt(s, opt) {
+    opt = opt || {};
+    var list = SHOPS.map(function (sh) {
+      var f = feeAt(sh.id, s.area);
+      if (!f) return null;
+      var rep = sh.dishes.filter(function (d) { return d.rep; })[0] || sh.dishes[0];
+      return {
+        id: sh.id, name: sh.name, sub: sh.sub, kind: sh.kind, tags: sh.tags,
+        open: sh.open, opensAt: sh.opensAt, min: sh.min, prep: sh.prep, note: sh.note,
+        fee: f.fee, eta: f.eta, rep: rep,
+        dishes: sh.dishes.map(function (d) { return dishOf(d.id, s); })
+      };
+    }).filter(Boolean);
+
+    var q = (opt.q || '').trim();
+    if (q) {
+      list = list.map(function (sh) {
+        var nameHit = sh.name.indexOf(q) >= 0 || sh.sub.indexOf(q) >= 0;
+        var hit = sh.dishes.filter(function (d) { return d.name.indexOf(q) >= 0; })[0];
+        if (!nameHit && !hit) return null;
+        return Object.assign({}, sh, { hitDish: hit || null, rep: hit || sh.rep });
+      }).filter(Boolean);
+    }
+    if (opt.cat && opt.cat !== '全部') {
+      list = list.filter(function (sh) { return sh.tags.indexOf(opt.cat) >= 0; });
+    }
+    var open = list.filter(function (sh) { return sh.open; });
+    var rest = list.filter(function (sh) { return !sh.open; });
+    var sort = opt.sort || 'eta';
+    var cmp = sort === 'min'
+      ? function (a, b) { return a.min - b.min || a.eta - b.eta; }
+      : function (a, b) { return a.eta - b.eta || a.min - b.min; };
+    open.sort(cmp);
+    rest.sort(cmp);
+    return { open: open, rest: rest, all: open.concat(rest) };
+  }
+
   function studentState(s) {
     var st = s.order.status;
     if (st === 'paid') return { label: '等待商家接单', key: 'wait' };
@@ -115,7 +252,6 @@
     if (st === 'rejected') return { label: '商家已拒单', key: 'reject' };
     return { label: '—', key: 'none' };
   }
-  /* 学生可见的时间线：只有接单、出餐、开始配送，运输期间不再新增节点 */
   function studentTimeline(s) {
     var o = s.order, out = [];
     out.push({ t: o.createdOff || -1, label: '订单已提交', done: true });
@@ -151,58 +287,68 @@
     try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (e) {}
     subs.forEach(function (f) { f(s); });
   }
+  function migrate(r) {
+    if (!r.cart) r.cart = { shopId: 'xiang', items: (r.order.cart || []).slice() };
+    if (!r.soldOut) r.soldOut = {};
+    if (!r.area) r.area = 'a7';
+    if (r.order.deliveryFee == null) r.order.deliveryFee = 300;
+    rebuildMenu(r);
+    return r;
+  }
   function get() {
     if (!cur) {
       var q = null;
       try { q = new URLSearchParams(location.search); } catch (e) {}
       if (q && q.has('step')) {
         cur = build(parseInt(q.get('step'), 10) || 0, { scenario: q.get('scenario') || 'none' });
+        if (q.get('area')) cur.area = q.get('area');
         write(cur);
         return cur;
       }
       var r = read();
-      cur = r || build(0, {});
+      cur = r ? migrate(r) : build(0, {});
       if (!r) write(cur);
     }
     return cur;
   }
   function reset(opt) { write(build(0, opt || {})); }
-  function goto(step, opt) {
+  function goto(step) {
     var s = get();
-    write(build(Math.max(0, Math.min(9, step)), { scenario: s.scenario, soldout: s.scenario === 'soldout' }));
+    var n = build(Math.max(0, Math.min(9, step)), { scenario: s.scenario });
+    n.area = s.area;
+    write(n);
   }
   function next() { goto(get().step + 1); }
   function prev() { goto(get().step - 1); }
+  function patch(fn) { var s = get(); fn(s); write(s); }
 
-  function patch(fn) {
-    var s = get();
-    fn(s);
-    write(s);
-  }
-
-  /* 轮询：多标签/iframe 下保持同步 */
   var lastV = 0;
   setInterval(function () {
     var r = read();
     if (r && r.v !== lastV && r.v !== (cur && cur.v)) {
-      lastV = r.v; cur = r; subs.forEach(function (f) { f(r); });
+      lastV = r.v; cur = migrate(r); subs.forEach(function (f) { f(cur); });
     } else if (r) { lastV = r.v; }
   }, 500);
 
   global.Store = {
-    KEY: KEY, RIDERS: RIDERS, FEE: FEE,
+    KEY: KEY, RIDERS: RIDERS, FEE: FEE, SHOPS: SHOPS, AREAS: AREAS, CATS: CATS,
     get: get, reset: reset, goto: goto, next: next, prev: prev, patch: patch,
-    build: build, totals: totals, lineItems: lineItems,
+    build: build, totals: totals, lineItems: lineItems, cartTotals: cartTotals,
+    shopsAt: shopsAt, feeAt: feeAt, shopOf: shopOf, areaOf: areaOf, dishOf: dishOf,
     studentState: studentState, studentTimeline: studentTimeline, riderTask: riderTask,
     on: function (f) { subs.push(f); },
+    setArea: function (id) { patch(function (s) { s.area = id; }); },
     setScenario: function (sc) {
       var s = get();
-      var n = build(s.step, { scenario: sc });
-      write(n);
+      write(build(s.step, { scenario: sc }));
     },
-    /* 具体业务动作 */
     accept: function () { patch(function (s) { s.order.status = 'accepted'; s.order.acceptedOff = 1; }); },
-    reject: function (reason) { patch(function (s) { s.order.status = 'rejected'; s.order.rejectReason = reason; s.refund = { state: 'done', itemId: null, qty: 0, amount: totals(s).total, reason: '拒单', off: 1 }; }); },
+    reject: function (reason) {
+      patch(function (s) {
+        s.order.status = 'rejected'; s.order.rejectReason = reason;
+        s.refund = { state: 'done', itemId: null, qty: 0, amount: totals(s).total, reason: '拒单', off: 1 };
+      });
+    },
     cook: function () { patch(function (s) { s.order.status = 'ready'; s.order.cookedOff = 11; }); },
     print: function (ok) { patch(function (s) { s.order.print = ok ? 'ok' : 'fail'; }); },
     claimSeg1: function () { patch(function (s) { s.order.status = 'seg1Claimed'; s.order.seg1.rider = 'A'; s.order.seg1.claimedOff = 12; }); },
@@ -213,21 +359,38 @@
     deliver: function () { patch(function (s) { s.order.status = 'delivered'; s.order.seg2.deliveredOff = 36; }); },
     receive: function () { patch(function (s) { s.order.status = 'received'; s.order.receivedOff = 38; }); },
     setOpen: function (v) { patch(function (s) { s.open = v; }); },
-    soldOut: function (id, v) { patch(function (s) { s.menu.forEach(function (m) { if (m.id === id) { m.soldOut = v; m.stock = v ? 0 : 10; } }); }); },
-    cart: function (id, delta) {
+    soldOut: function (id, v) {
+      patch(function (s) { s.soldOut[id] = !!v; rebuildMenu(s); });
+    },
+    /* 购物车：只装一家店，换店先清空 */
+    cart: function (shopId, id, delta) {
+      var switched = false;
       patch(function (s) {
-        var it = s.order.cart.filter(function (c) { return c.id === id; })[0];
-        var m = s.menu.filter(function (x) { return x.id === id; })[0];
-        if (m.soldOut) return;
-        if (!it) { if (delta > 0) s.order.cart.push({ id: id, qty: delta }); return; }
+        if (s.cart.shopId !== shopId) {
+          if (s.cart.items.length) switched = true;
+          s.cart = { shopId: shopId, items: [] };
+        }
+        var it = s.cart.items.filter(function (c) { return c.id === id; })[0];
+        var d = dishOf(id, s);
+        if (d && d.soldOut) return;
+        if (!it) { if (delta > 0) s.cart.items.push({ id: id, qty: delta }); return; }
         it.qty += delta;
-        if (it.qty <= 0) s.order.cart = s.order.cart.filter(function (c) { return c.id !== id; });
+        if (it.qty <= 0) s.cart.items = s.cart.items.filter(function (c) { return c.id !== id; });
       });
+      return switched;
+    },
+    clearCart: function (shopId) {
+      patch(function (s) { s.cart = { shopId: shopId, items: [] }; });
     },
     pay: function () {
       var s = get();
+      var ct = cartTotals(s);
       var n = build(0, { scenario: s.scenario });
-      n.order.cart = s.order.cart;
+      n.area = s.area;
+      n.cart = { shopId: s.cart.shopId, items: s.cart.items.slice() };
+      n.order.cart = s.cart.items.slice();
+      n.order.shopId = s.cart.shopId;
+      n.order.deliveryFee = ct.delivery;
       n.pay = { state: 'paid', no: 'HF' + Date.now().toString().slice(-10) };
       write(n);
     },
