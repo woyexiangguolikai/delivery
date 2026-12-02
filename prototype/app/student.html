@@ -59,8 +59,9 @@
   .shop .dn{font-size:13.5px;font-weight:650;line-height:1.3}
   .shop .dn em{font-style:normal;font-weight:500;font-size:11px;color:var(--ink-3);margin-left:5px}
   .shop .dp{font-family:var(--mono);font-size:15px;font-weight:600;margin-top:4px;letter-spacing:-.01em}
-  .shop .add{width:34px;height:34px;border-radius:50%;background:var(--accent);color:var(--on-accent);
+  .shop .add{position:relative;width:34px;height:34px;border-radius:50%;background:var(--accent);color:var(--on-accent);
     display:grid;place-items:center;flex:none;box-shadow:var(--glow);transition:transform .14s}
+  .shop .add::after{content:"";position:absolute;inset:-5px;border-radius:50%}
   .shop .add svg{width:17px;height:17px}
   .shop .add:active{transform:scale(.9)}
   .shop .ft{display:flex;align-items:center;gap:6px;padding:0 13px 11px;font-size:11px;color:var(--ink-3)}
@@ -102,8 +103,9 @@
   .dish .sp{font-size:11px;color:var(--ink-3);margin-top:2px}
   .dish .pr{font-family:var(--mono);font-size:14px;font-weight:600;margin-top:5px}
   .dish .act{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:6px}
-  .addbtn{width:30px;height:30px;border-radius:50%;background:var(--accent);color:var(--on-accent);
+  .addbtn{position:relative;width:30px;height:30px;border-radius:50%;background:var(--accent);color:var(--on-accent);
     display:grid;place-items:center;flex:none;transition:transform .14s}
+  .addbtn::after{content:"";position:absolute;inset:-7px;border-radius:50%}
   .addbtn svg{width:15px;height:15px}
   .addbtn:active{transform:scale(.9)}
   .dish.flash{animation:flash 1.6s ease}
