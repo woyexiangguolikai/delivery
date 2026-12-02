@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#F1E4D7">
+<title>学生端 · 云栖外卖</title>
+<link rel="stylesheet" href="../assets/tokens.css">
+<link rel="stylesheet" href="../assets/app.css">
+<style>
+  :root{--map-ground:#F3E7D9;--map-block:#E8D5C1;--map-road:#FCF6EF;--map-edge:rgba(36,22,16,.075);}
+  .greet{padding:6px 0 2px}
+  .greet h1{font-size:24px;font-weight:800;letter-spacing:-.03em;line-height:1.2}
+  .greet p{font-size:12px;color:var(--ink-3);margin-top:4px}
+
+  .addr{display:flex;align-items:center;gap:10px;padding:13px 14px;margin-top:14px;
+    background:var(--bg);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow)}
+  .addr svg{width:18px;height:18px;color:var(--accent);flex:none}
+  .addr .g{flex:1;min-width:0}
+  .addr b{display:block;font-size:14px;font-weight:650}
+  .addr span{display:block;font-size:11.5px;color:var(--ink-3);margin-top:2px}
+  .addr .chg{font-size:11.5px;font-weight:650;color:var(--accent-deep);flex:none}
+
+  .chips{display:flex;gap:7px;overflow-x:auto;margin:0 -18px;padding:0 18px 2px;scrollbar-width:none}
+  .chips::-webkit-scrollbar{display:none}
+  .chips button{flex:none;height:32px;padding:0 12px;border-radius:9px;font-size:12px;font-weight:600;
+    color:var(--ink-2);border:1px solid var(--border);background:var(--bg)}
+  .chips button.on{background:var(--ink-1);color:var(--on-ink);border-color:var(--ink-1)}
+
+  .shopcard{display:flex;gap:12px;padding:14px;margin-top:10px;
+    background:var(--bg);border:1px solid var(--border);border-radius:16px;box-shadow:var(--shadow);width:100%;text-align:left;font:inherit;color:inherit}
+  .shopcard:active{transform:scale(.995)}
+  .shopcard .mk{width:52px;height:52px;border-radius:13px;flex:none;display:grid;place-items:center;
+    background:var(--accent-soft);color:var(--accent-deep);font-size:19px;font-weight:800;letter-spacing:-.02em}
+  .shopcard .g{flex:1;min-width:0}
+  .shopcard b{font-size:15px;font-weight:700}
+  .shopcard .m{font-size:11.5px;color:var(--ink-3);margin-top:3px;display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+  .shopcard .tag2{font-size:11px;font-weight:650;color:var(--accent-deep);background:var(--accent-soft);border-radius:5px;padding:1px 5px}
+  .shopcard .rt{text-align:right;flex:none}
+  .shopcard .rt .v{display:block;font-family:var(--mono);font-size:12px;color:var(--ink-2)}
+  .shopcard .rt .d{display:block;font-size:11px;color:var(--ink-3);margin-top:4px}
+
+  .hero-shop{background:var(--night);color:var(--n-ink-1);padding:16px 18px 18px;margin:0 -18px;border-radius:0 0 22px 22px}
+  .hero-shop h1{font-size:21px;font-weight:800;letter-spacing:-.02em}
+  .hero-shop .m{display:flex;gap:9px;font-size:11.5px;color:var(--n-ink-2);margin-top:7px;flex-wrap:wrap}
+  .hero-shop .m .dotsep{color:rgba(var(--light-rgb),.3)}
+
+  .cat{position:sticky;top:0;z-index:5;background:var(--paper);display:flex;gap:6px;overflow-x:auto;
+    padding:10px 0 8px;margin:0 -18px;padding-left:18px;padding-right:18px;scrollbar-width:none}
+  .cat::-webkit-scrollbar{display:none}
+  .cat button{flex:none;height:28px;padding:0 11px;border-radius:8px;font-size:12px;font-weight:600;color:var(--ink-3);background:var(--inset)}
+  .cat button.on{background:var(--bg);color:var(--ink-1);box-shadow:var(--shadow)}
+
+  .dish{display:flex;gap:12px;padding:13px 0;border-bottom:1px solid var(--border)}
+  .dish .ph{width:56px;height:56px;border-radius:10px;flex:none;display:grid;place-items:center;
+    background:var(--inset);color:var(--ink-3);font-size:16px;font-weight:700}
+  .dish .g{flex:1;min-width:0}
+  .dish b{font-size:14px;font-weight:650}
+  .dish .sp{font-size:11.5px;color:var(--ink-3);margin-top:2px}
+  .dish .pr{font-family:var(--mono);font-size:14px;font-weight:600;margin-top:6px}
+  .dish .pr small{font-size:11px;color:var(--ink-3);font-family:var(--font);margin-left:4px}
+  .dish .act{display:flex;flex-direction:column;align-items:flex-end;justify-content:space-between;gap:6px}
+  .soldout{font-size:11.5px;color:var(--ink-3);border:1px solid var(--border-2);border-radius:6px;padding:2px 7px}
+
+  .cartbar{position:absolute;left:0;right:0;bottom:0;z-index:45;
+    padding:9px 18px calc(env(safe-area-inset-bottom) + 11px);
+    background:var(--bg);border-top:1px solid var(--border);
+    display:flex;align-items:center;gap:12px;box-shadow:0 -10px 26px -22px rgba(var(--ink-rgb),.5)}
+  .cartbar .g{flex:1;min-width:0}
+  .cartbar .v{font-family:var(--mono);font-size:19px;font-weight:600;letter-spacing:-.02em}
+  .cartbar .s{font-size:11px;color:var(--ink-3);margin-top:2px}
+
+  .bill{padding:0 16px}
+  .bill .l{display:flex;justify-content:space-between;padding:9px 0;font-size:13px;color:var(--ink-2)}
+  .bill .l b{font-family:var(--mono);font-weight:500;color:var(--ink-1)}
+  .bill .l.disc b{color:var(--jade)}
+  .total{display:flex;align-items:flex-end;justify-content:space-between;padding:13px 16px 15px}
+  .total .lb{font-size:11.5px;color:var(--ink-3);padding-bottom:4px}
+  .total .vl{font-family:var(--mono);font-size:27px;font-weight:600;letter-spacing:-.03em;line-height:1}
+  .total .vl small{font-size:14px;font-weight:500;margin-right:1px}
+
+  .rc{position:relative;background:var(--bg);border:1px solid var(--border);border-radius:0 0 16px 16px;box-shadow:var(--shadow)}
+  .rc::before{content:"";position:absolute;left:-1px;right:-1px;top:-9px;height:18px;z-index:1;
+    background-image:radial-gradient(circle at 6px 9px, var(--night) 5.6px, transparent 6.1px);
+    background-size:12px 18px;background-repeat:repeat-x;pointer-events:none}
+
+  .map{position:relative;margin-top:12px;height:126px;border-radius:12px;overflow:hidden;
+    border:1px solid rgba(var(--light-rgb),.14);background:var(--map-ground)}
+  .map svg{width:100%;height:100%}
+  /* 360×780 这类屏幕：把图压短，保证实付金额在第一屏内 */
+  @media (max-height:820px){
+    .map{height:104px}
+    .hero-shop{padding:13px 18px 15px}
+  }
+  .mp{position:absolute;white-space:nowrap;font-size:11.5px;font-weight:650;color:var(--ink-1);
+    background:rgba(253,249,244,.95);border:1px solid var(--border);border-radius:99px;padding:2px 7px}
+  .mp--shop{left:2.5%;bottom:7%}
+  .mp--dest{right:2.5%;top:5%}
+
+  .tl{position:relative;padding-left:18px}
+  .tl::before{content:"";position:absolute;left:3px;top:6px;bottom:12px;width:1px;background:var(--border-2)}
+  .tl .e{position:relative;padding:5px 0}
+  .tl .e i{position:absolute;left:-18px;top:9px;width:7px;height:7px;border-radius:50%;background:var(--border-2)}
+  .tl .e.on i{background:var(--jade)}
+  .tl .e.cur i{background:var(--accent)}
+  .tl .e b{font-size:12.5px;font-weight:600}
+  .tl .e span{font-family:var(--mono);font-size:11px;color:var(--ink-3);margin-left:7px}
+
+  .seg2{display:inline-flex;border:1px solid var(--border);border-radius:9px;overflow:hidden;margin:0 0 12px}
+  .seg2 button{height:32px;padding:0 14px;font-size:12px;font-weight:600;color:var(--ink-3)}
+  .seg2 button + button{border-left:1px solid var(--border)}
+  .seg2 button.on{background:var(--ink-1);color:var(--on-ink)}
+  .msgcard{padding:13px 15px;margin-top:9px;background:var(--bg);border:1px solid var(--border);border-radius:13px}
+  .msgcard b{font-size:13px;font-weight:650}
+  .msgcard p{font-size:12px;color:var(--ink-2);margin-top:4px;line-height:1.55}
+  .msgcard time{font-family:var(--mono);font-size:11px;color:var(--ink-3);float:right}
+</style>
+</head>
+<body class="app-body">
+<div class="app" id="app">
+  <div id="sb"></div>
+  <header id="bar"></header>
+  <main class="page" id="page"></main>
+  <nav class="tabbar" id="tabs"></nav>
+  <div id="bottom"></div>
+  <div class="scrim" id="scrim" onclick="UI.closeSheet()"></div>
+  <div class="sheet" id="sheet"></div>
+</div>
+<script src="../assets/store.js"></script>
+<script src="../assets/ui.js"></script>
+<script>
+var S, T;
+var local = { bldg: '7 号楼 2 单元 201', cat: '招牌', payState: null, refundQty: {} };
+
+function route() {
+  var h = (location.hash || '#/home').slice(2).split('/');
+  return h[0] || 'home';
+}
+function go(p) { location.hash = '#/' + p; }
+
+function render() {
+  S = Store.get(); T = Store.totals(S);
+  var r = route();
+  var tabs = [['home', '首页', 'home'], ['orders', '订单', 'list'], ['msg', '消息', 'msg']];
+  UI.$('#sb').innerHTML = UI.statusHTML();
+  UI.$('#tabs').innerHTML = tabs.map(function (t) {
+    return '<a href="#/' + t[0] + '" class="' + (r === t[0] || (r === 'order' && t[0] === 'orders') || (r === 'shop' && t[0] === 'home') ? 'on' : '') + '">' +
+      '<span class="wrap">' + UI.ic(t[2], 21) + t[1] + '</span></a>';
+  }).join('');
+  var showTabs = ['home', 'orders', 'msg'].indexOf(r) >= 0;
+  UI.$('#tabs').style.display = showTabs ? '' : 'none';
+
+  ({ home: vHome, shop: vShop, cart: vCart, pay: vPay, orders: vOrders, order: vOrder, refund: vRefund, msg: vMsg }[r] || vHome)();
+}
+
+/* ---------------- 首页 ---------------- */
+function vHome() {
+  UI.$('#bar').innerHTML = '';
+  var bldgs = ['7 号楼 2 单元', '3 号楼 1 单元', '5 号楼 2 单元', '9 号楼 2 单元', '11 号楼 3 单元'];
+  var shops = [
+    { id: 'xiang', n: '湘味小炒', c: '湘', t: '现炒', min: 1500, fee: 300, d: 22, open: true },
+    { id: 'mai', n: '麦香早餐', c: '麦', t: '早餐', min: 800, fee: 200, d: 15, open: true },
+    { id: 'chuan', n: '川味小面', c: '川', t: '面食', min: 1200, fee: 300, d: 19, open: false }
+  ];
+  UI.$('#page').innerHTML =
+    '<div class="greet"><h1>中午吃什么</h1><p>云栖校区 · 现在可送 3 家</p></div>' +
+    '<div class="addr">' + UI.ic('pin', 18) +
+      '<div class="g"><b>' + local.bldg + '</b><span>门口交接 · 预计 30 分钟送到</span></div>' +
+      '<button class="chg" onclick="pickBldg()">切换</button></div>' +
+    '<div class="sec-t"><h2>可送店铺</h2><span>按送达时间排序</span></div>' +
+    shops.map(function (s) {
+      return '<button class="shopcard" ' + (s.open ? 'onclick="go(\'shop\')"' : 'disabled') + '>' +
+        '<span class="mk">' + s.c + '</span>' +
+        '<span class="g"><b>' + s.n + '</b>' +
+          '<span class="m">' + (s.open ? '<span class="tag2">' + s.t + '</span>' : '<span class="tag tag--ox">休息中</span>') +
+          '<span>起送 ¥' + (s.min / 100).toFixed(0) + '</span><span>配送 ¥' + (s.fee / 100).toFixed(0) + '</span></span></span>' +
+        '<span class="rt"><span class="v">' + s.d + ' 分钟</span><span class="d">' + (s.open ? '可下单' : '10:30 开门') + '</span></span>' +
+      '</button>';
+    }).join('') +
+    '<p class="small muted" style="margin:18px 0 0;line-height:1.7">演示数据。学校、楼栋与交付点均为虚构，实际可送范围以站长配置为准。</p>';
+  UI.$('#bottom').innerHTML = '';
+}
+
+function pickBldg() {
+  var list = ['7 号楼 2 单元', '3 号楼 1 单元', '5 号楼 2 单元', '9 号楼 2 单元', '11 号楼 3 单元'];
+  UI.$('#sheet').innerHTML = '<div class="grab"></div><h3>送到哪一栋</h3><p class="lead">切换楼栋会重新计算可送店铺和配送费。</p>' +
+    list.map(function (b) {
+      return '<button class="opt ' + (local.bldg.indexOf(b) === 0 ? 'on' : '') + '" onclick="setBldg(\'' + b + '\')"><span class="rd"></span><span class="oi"><b>' + b + '</b><i>门口交接</i></span></button>';
+    }).join('');
+  UI.openSheet('sheet');
+}
+function setBldg(b) { local.bldg = b; UI.closeSheet(); render(); UI.toast('已切换到 ' + b); }
+
+/* ---------------- 店铺 ---------------- */
+function vShop() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--left">' +
+    '<button class="icon-btn" onclick="go(\'home\')" aria-label="返回">' + UI.ic('back', 21) + '</button>' +
+    '<h1>湘味小炒</h1><button class="icon-btn" aria-label="搜索">' + UI.ic('search', 19) + '</button></div>';
+  var cats = ['招牌', '主食', '汤', '素菜'];
+  var list = S.menu.filter(function (m) { return m.cat === local.cat; });
+  var inCart = function (id) { var c = S.order.cart.filter(function (x) { return x.id === id; })[0]; return c ? c.qty : 0; };
+  UI.$('#page').innerHTML =
+    '<div class="hero-shop"><h1>湘味小炒 · 云栖店</h1><div class="m"><span>起送 ¥15</span><span class="dotsep">·</span><span>配送 ¥3</span><span class="dotsep">·</span><span>约 22 分钟</span></div></div>' +
+    '<div class="cat">' + cats.map(function (c) {
+      return '<button class="' + (c === local.cat ? 'on' : '') + '" onclick="local.cat=\'' + c + '\';render()">' + c + '</button>';
+    }).join('') + '</div>' +
+    '<div>' + list.map(function (m) {
+      var q = inCart(m.id);
+      return '<div class="dish"><div class="ph">' + m.name.slice(0, 1) + '</div>' +
+        '<div class="g"><b>' + m.name + '</b><div class="sp">' + (m.spec || '标准份') + ' · 库存 ' + m.stock + '</div>' +
+        '<div class="pr">' + UI.money(m.price) + '<small>' + (m.soldOut ? '今日售罄' : '约 8 分钟出餐') + '</small></div></div>' +
+        '<div class="act">' + (m.soldOut
+          ? '<span class="soldout">售罄</span>'
+          : (q ? '<span class="step"><button onclick="Store.cart(\'' + m.id + '\',-1)">−</button><span>' + q + '</span><button onclick="Store.cart(\'' + m.id + '\',1)">+</button></span>'
+               : '<button class="btn btn--sm btn--signal" onclick="Store.cart(\'' + m.id + '\',1)">加入</button>')) +
+        '</div></div>';
+    }).join('') + '</div>';
+  var count = S.order.cart.reduce(function (a, b) { return a + b.qty; }, 0);
+  var sub = T.subtotal;
+  var gap = 1500 - sub;
+  UI.$('#bottom').innerHTML = '<div class="cartbar">' +
+    '<div class="g"><div class="v">' + UI.money(sub) + '</div><div class="s">' + (gap > 0 ? '还差 ' + UI.money(gap) + ' 起送' : '已满足起送 · ' + count + ' 件') + '</div></div>' +
+    (gap > 0
+      ? '<button class="btn btn--ghost" disabled style="opacity:.5">差 ' + UI.money(gap) + '</button>'
+      : '<button class="btn btn--signal" onclick="go(\'cart\')">去结算</button>') +
+    '</div>';
+}
+
+/* ---------------- 结算 ---------------- */
+function vCart() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--left">' +
+    '<button class="icon-btn" onclick="go(\'shop\')" aria-label="返回">' + UI.ic('back', 21) + '</button><h1>确认订单</h1><span></span></div>';
+  UI.$('#tabs').style.display = 'none';
+  var soldOutInCart = T.items.filter(function (i) {
+    var m = S.menu.filter(function (x) { return x.id === i.id; })[0];
+    return m && m.soldOut;
+  });
+  UI.$('#page').innerHTML =
+    (soldOutInCart.length
+      ? '<div class="errbox" style="margin-top:6px">' + UI.ic('alert', 17) +
+        '<div><b>' + soldOutInCart.map(function (i) { return i.name; }).join('、') + ' 已售罄</b>' +
+        '<p>这一件不能再提交。移除后金额会变成 ' + UI.money(T.total - soldOutInCart.reduce(function (a, i) { return a + i.sum; }, 0)) + '，由你确认后再付。</p></div></div>'
+      : '') +
+    '<button class="card pad" style="width:100%;text-align:left;margin-top:4px" onclick="pickBldg()">' +
+      '<div style="display:flex;align-items:center;gap:10px">' + UI.ic('pin', 18) +
+      '<div style="flex:1"><b style="font-size:14px">' + local.bldg + '</b>' +
+      '<div class="small muted" style="margin-top:2px">周予安 · 138****6621 · 门口交接</div></div>' +
+      UI.ic('chev', 16) + '</div></button>' +
+    '<div class="sec-t"><h2>餐品</h2><span>湘味小炒</span></div>' +
+    '<div class="card" style="padding:0 16px">' + T.items.map(function (i) {
+      var m = S.menu.filter(function (x) { return x.id === i.id; })[0];
+      var out = m && m.soldOut;
+      return '<div style="display:flex;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid var(--border)">' +
+        '<div style="flex:1"><b style="font-size:13.5px">' + i.name + '</b>' +
+        (i.spec ? '<span class="small muted" style="margin-left:6px">' + i.spec + '</span>' : '') +
+        (out ? '<div style="margin-top:3px"><span class="tag tag--ox">已售罄</span></div>' : '') + '</div>' +
+        (out ? '<button style="font-size:11.5px;font-weight:650;color:var(--ox);border-bottom:1px solid rgba(122,30,22,.35)" onclick="Store.cart(\'' + i.id + '\',-' + i.qty + ')">移除</button>'
+             : '<span class="step"><button onclick="Store.cart(\'' + i.id + '\',-1)">−</button><span>' + i.qty + '</span><button onclick="Store.cart(\'' + i.id + '\',1)">+</button></span>') +
+        '<span class="mono" style="width:56px;text-align:right;font-size:13px">' + UI.money(i.sum) + '</span></div>';
+    }).join('') + '</div>' +
+    '<div class="sec-t"><h2>费用</h2><span>演示费率</span></div>' +
+    '<div class="card pad" style="padding-top:4px;padding-bottom:4px"><div class="bill">' +
+      '<div class="l"><span>商品</span><b>' + UI.num(T.subtotal) + '</b></div>' +
+      '<div class="l"><span>包装费</span><b>' + UI.num(T.packing) + '</b></div>' +
+      '<div class="l"><span>配送费</span><b>' + UI.num(T.delivery) + '</b></div>' +
+      '<div class="l disc"><span>首单券</span><b>−' + UI.num(T.coupon) + '</b></div>' +
+    '</div></div>' +
+    '<div class="card" style="margin-top:10px"><div class="row"><div class="grow"><div class="t">备注</div>' +
+      '<div class="s">' + UI.esc(S.order.note) + '</div></div>' + UI.ic('chev', 16) + '</div></div>' +
+    '<p class="small muted" style="margin:16px 0 0;line-height:1.7">优惠由平台出资，演示用。提交前会再校验营业状态、库存和送达范围。</p>';
+  UI.$('#bottom').innerHTML = '<div class="bar"><div class="bar-info"><div class="l">' + (soldOutInCart.length ? '需先移除售罄商品' : '实付') + '</div>' +
+    '<div class="v">' + UI.money(T.total) + '</div></div>' +
+    (soldOutInCart.length
+      ? '<button class="btn btn--ghost" style="flex:0 0 140px;opacity:.5" disabled>无法提交</button>'
+      : '<button class="btn btn--signal" style="flex:0 0 140px" onclick="go(\'pay\')">去支付</button>') + '</div>';
+}
+
+/* ---------------- 支付 ---------------- */
+function vPay() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--left">' +
+    '<button class="icon-btn" onclick="go(\'cart\')" aria-label="返回">' + UI.ic('back', 21) + '</button><h1>支付</h1><span></span></div>';
+  UI.$('#tabs').style.display = 'none';
+  if (!local.payState) local.payState = 'ready';
+  if (local.payState === 'ready') {
+    UI.$('#page').innerHTML = '<div class="center" style="padding:26px 4px 0">' +
+      '<div class="small muted">实付金额</div>' +
+      '<div class="mono" style="font-size:34px;font-weight:600;letter-spacing:-.03em;margin-top:6px">' + UI.money(T.total) + '</div>' +
+      '<div class="small muted" style="margin-top:8px">模拟支付，不产生真实扣款</div></div>' +
+      '<div class="card" style="margin-top:22px"><div class="row"><div class="grow"><div class="t">汇付 · 模拟收银台</div>' +
+      '<div class="s">订单 ' + S.order.no + '</div></div><span class="tag tag--jade">演示</span></div></div>' +
+      '<p class="small muted" style="margin:16px 0;line-height:1.7">点击支付后会先显示查询中，用于演示「支付结果不明确时先查单」。重复点击只会对应一笔有效收款。</p>';
+    UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--signal" onclick="doPay()">确认支付 ' + UI.money(T.total) + '</button></div>';
+  } else if (local.payState === 'query') {
+    UI.$('#page').innerHTML = '<div class="center" style="padding:40px 4px">' +
+      '<div class="mono" style="font-size:13px;color:var(--ink-3)">正在向渠道查询结果…</div>' +
+      '<div class="small muted" style="margin-top:10px">不重复扣款，先查单再决定</div></div>';
+    UI.$('#bottom').innerHTML = '';
+  } else {
+    var st = Store.studentState(S);
+    UI.$('#page').innerHTML = '<div class="center" style="padding:30px 4px 0">' +
+      UI.ic('check', 40) + '<div style="font-size:22px;font-weight:800;margin-top:12px">支付成功</div>' +
+      '<div class="small muted" style="margin-top:6px">商家已收到新单，正在等待接单</div></div>' +
+      '<div class="card" style="margin-top:24px"><div class="row"><div class="grow"><div class="t">' + S.order.no + '</div>' +
+      '<div class="s">汇付流水 ' + S.pay.no + '</div></div><span class="tag tag--jade">已支付</span></div></div>';
+    UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="go(\'home\')">回首页</button>' +
+      '<button class="btn btn--ink" onclick="go(\'order\')">查看订单</button></div>';
+  }
+}
+function doPay() {
+  local.payState = 'query';
+  vPay();
+  setTimeout(function () {
+    Store.pay();
+    local.payState = 'done';
+    render();
+  }, 1400);
+}
+
+/* ---------------- 订单列表 ---------------- */
+function vOrders() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>我的订单</h1><span></span></div>';
+  var st = Store.studentState(S), o = S.order;
+  var isActive = ['delivered', 'received', 'rejected'].indexOf(o.status) < 0;
+  var card = '<button class="card" style="width:100%;text-align:left;padding:14px 16px;margin-top:10px" onclick="go(\'order\')">' +
+    '<div style="display:flex;align-items:center;gap:8px"><b style="font-size:14px">湘味小炒</b>' +
+    '<span class="tag ' + (st.key === 'ship' ? 'tag--signal' : st.key === 'done' || st.key === 'got' ? 'tag--jade' : '') + '">' + st.label + '</span>' +
+    '<span class="mono small muted" style="margin-left:auto">' + UI.hhmm(0) + '</span></div>' +
+    '<div class="small muted" style="margin-top:7px">' + T.items.map(function (i) { return i.name + ' ×' + i.qty; }).join('、') + '</div>' +
+    '<div style="display:flex;align-items:flex-end;justify-content:space-between;margin-top:9px">' +
+    '<span class="small muted">' + o.no + '</span>' +
+    '<span class="mono" style="font-size:15px;font-weight:600">' + UI.money(T.total) + '</span></div></button>';
+  UI.$('#page').innerHTML = '<div style="padding-top:6px">' +
+    '<div class="seg2" style="margin-top:6px"><button class="on">进行中</button><button onclick="UI.toast(\'演示只保留当前这一单\')">已完成</button></div>' +
+    (isActive ? card : card) +
+    '<div class="empty" style="padding-top:34px">' + UI.ic('receipt', 30) + '<b>更早的订单在演示里省略</b>' +
+    '<p>原型只保留当前这一笔，用来跨端联动；真实环境按分页加载。</p></div></div>';
+  UI.$('#bottom').innerHTML = '';
+}
+
+/* ---------------- 订单详情 ---------------- */
+/* 学生可见的时间线：接单、出餐、开始配送，运输期间不再新增节点。
+   两行排布，避免五个事件挤成一堵墙。 */
+function tlLine(events) {
+  var f = function (e) { return UI.hhmm(e.t) + ' ' + e.label; };
+  var l1 = events.slice(0, 2).map(f).join(' · ');
+  var l2 = events.slice(2).map(f).join(' · ');
+  return (l1 || '') + (l2 ? '<br>' + l2 : '');
+}
+
+function vOrder() {
+  var st = Store.studentState(S), o = S.order;
+  UI.$('#bar').innerHTML = '<div class="appbar"><button class="icon-btn" onclick="go(\'orders\')" aria-label="返回" style="color:var(--n-ink-1)">' + UI.ic('back', 21) + '</button>' +
+    '<h1 style="color:var(--n-ink-1)">订单详情</h1><button class="icon-btn" style="color:var(--n-ink-1)" onclick="UI.toast(\'演示：更多操作\')">' + UI.ic('more', 18) + '</button></div>';
+  UI.$('#bar').style.background = 'var(--night)';
+  UI.$('#page').style.padding = '0 0 96px';
+  UI.$('#tabs').style.display = 'none';
+
+  var inShip = st.key === 'ship';
+  var isDone = st.key === 'done' || st.key === 'got';
+  var subMap = {
+    wait: '商家还没接单，超时会自动提醒',
+    cook: '餐品正在制作，出餐后交给骑手',
+    ready: '已出餐，等待骑手取餐',
+    reject: '商家已拒单，退款将原路退回'
+  };
+  var subtitle = isDone
+    ? (st.key === 'got' ? '已取餐，订单完成' : '已送达，请及时取餐')
+    : (inShip ? '预计 ' + UI.hhmm(o.seg2.deliveredOff || 44) + ' 送达' : (subMap[st.key] || st.label));
+
+  var mapHTML = inShip ? (
+    '<div class="map"><svg viewBox="0 0 340 132" preserveAspectRatio="xMidYMid slice" aria-hidden="true">' +
+    '<rect width="340" height="132" fill="var(--map-ground)"/>' +
+    '<g fill="var(--map-block)" stroke="var(--map-edge)" stroke-width="1">' +
+    '<rect x="10" y="8" width="86" height="44" rx="5"/><rect x="110" y="8" width="62" height="26" rx="5"/><rect x="186" y="8" width="34" height="26" rx="5"/>' +
+    '<rect x="258" y="6" width="72" height="58" rx="5"/><rect x="10" y="60" width="58" height="24" rx="5"/><rect x="88" y="52" width="58" height="32" rx="5"/>' +
+    '<rect x="172" y="54" width="40" height="30" rx="5"/><rect x="258" y="82" width="72" height="42" rx="5"/><rect x="22" y="86" width="44" height="14" rx="4"/></g>' +
+    '<g stroke="var(--map-road)" stroke-width="11" fill="none"><path d="M0 100H340"/><path d="M240 0V132"/></g>' +
+    '<path d="M44 100H240" fill="none" stroke="var(--accent)" stroke-width="3.4" stroke-linecap="round"/>' +
+    '<path d="M240 100V58H292" fill="none" stroke="var(--accent)" stroke-width="3.6" stroke-linecap="round" stroke-dasharray="1.5 7"/>' +
+    '<circle cx="44" cy="100" r="5.4" fill="var(--ink-1)"/><circle cx="44" cy="100" r="1.9" fill="var(--bg)"/>' +
+    '<circle cx="240" cy="100" r="12" fill="var(--accent)" opacity=".13"/><circle cx="240" cy="100" r="7.6" fill="var(--bg)"/><circle cx="240" cy="100" r="4.2" fill="var(--accent)"/>' +
+    '<path d="M292 38c-5.4 0-9.6 4.3-9.6 9.5 0 7.1 9.6 15.9 9.6 15.9s9.6-8.8 9.6-15.9c0-5.2-4.2-9.5-9.6-9.5z" fill="var(--accent)"/>' +
+    '<circle cx="292" cy="48" r="3.4" fill="var(--bg)"/></svg>' +
+    '<span class="mp mp--shop">湘味小炒</span><span class="mp mp--dest">7 号楼 2 单元</span></div>'
+  ) : '';
+
+  UI.$('#page').innerHTML =
+    '<section style="background:var(--night);color:var(--n-ink-1);padding:2px 18px 30px;border-radius:0 0 24px 24px">' +
+      '<div style="display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--n-ink-3);letter-spacing:.04em">' +
+        '<span class="mono" style="color:var(--n-ink-2)">' + o.no + '</span>' +
+        (o.status === 'paid' ? '<span class="tag tag--night">已支付</span>' : '') + '</div>' +
+      '<h2 style="font-size:32px;font-weight:800;letter-spacing:-.02em;margin-top:8px;line-height:1.15">' + st.label + '</h2>' +
+      '<p style="font-size:12.5px;color:var(--n-ink-2);margin-top:6px">' + subtitle + '</p>' +
+      mapHTML +
+      '<p style="font-size:11.5px;color:var(--n-ink-3);margin-top:10px;line-height:1.75">' +
+        tlLine(Store.studentTimeline(S).slice(2)) + '</p>' +
+    '</section>' +
+
+    '<div style="padding:0 18px">' +
+    '<div style="margin-top:-14px;position:relative;z-index:2" class="rc">' +
+      '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:20px 16px 0">' +
+        '<div><div style="font-size:14px;font-weight:700">湘味小炒（云栖店）</div>' +
+        '<div class="mono" style="font-size:11px;color:var(--ink-3);margin-top:3px">票号 ' + o.no + '</div></div>' +
+        '<div class="mono" style="font-size:11px;color:var(--ink-3)">' + UI.hhmm(o.createdOff) + ' 下单</div></div>' +
+      '<div style="padding:12px 16px 0">' + T.items.map(function (i) {
+        return '<div style="display:flex;gap:9px;padding:6px 0;align-items:baseline">' +
+          '<span style="flex:1;font-size:13.5px">' + i.name + (i.spec ? '<span class="small muted" style="margin-left:6px">' + i.spec + '</span>' : '') + '</span>' +
+          '<span class="mono small muted">×' + i.qty + '</span>' +
+          '<span class="mono" style="width:56px;text-align:right;font-size:13px">' + UI.num(i.sum) + '</span></div>';
+      }).join('') + '</div>' +
+      '<div style="padding:0 16px"><div class="ticket__cut"></div></div>' +
+      '<div class="bill" style="padding:0 16px">' +
+        '<div class="l"><span>包装费</span><b>' + UI.num(T.packing) + '</b></div>' +
+        '<div class="l"><span>配送费</span><b>' + UI.num(T.delivery) + '</b></div>' +
+        '<div class="l disc"><span>首单券</span><b>−' + UI.num(T.coupon) + '</b></div>' +
+        (T.refunded ? '<div class="l disc"><span>已退款</span><b>−' + UI.num(T.refunded) + '</b></div>' : '') +
+      '</div>' +
+      '<div class="total"><span class="lb">实付</span><span class="vl"><small>¥</small>' + UI.num(T.total - T.refunded) + '</span></div>' +
+    '</div>' +
+
+    '<div class="card" style="margin-top:14px">' +
+      '<div class="row"><div class="grow"><div class="t">交付</div><div class="s">' + o.addr.building + ' · ' + o.addr.point + '</div></div>' +
+        '<button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：拨号\')">联系</button></div>' +
+      '<div class="row"><div class="grow"><div class="t">备注</div><div class="s">' + UI.esc(o.note) + '</div></div></div>' +
+    '</div>' +
+
+    '<button class="card" style="width:100%;text-align:left;margin-top:12px" onclick="go(\'refund\')">' +
+      '<div class="row" style="padding:15px 16px"><div class="grow"><div class="t">售后与退款</div>' +
+      '<div class="s">' + (S.refund.state === 'none' ? '少送、漏送可按商品申请，金额受可退余额限制' :
+        S.refund.state === 'pending' ? '申请已提交，等待商家处理' :
+        S.refund.state === 'processing' ? '退款处理中，到账以支付渠道为准' : '已退款 ' + UI.money(S.refund.amount)) + '</div></div>' +
+      UI.ic('chev', 16) + '</div></button>' +
+
+    '<p class="small muted" style="margin:14px 0 0;line-height:1.7">配送期间订单状态只显示「配送中」，不展示骑手交接过程。' +
+      (st.key === 'got' ? '本次为学生实际取餐。' : '') + '</p>' +
+    '</div>';
+
+  UI.$('#bottom').innerHTML = '<div class="bar" style="background:var(--paper)">' +
+    (o.status === 'delivered'
+      ? '<button class="btn btn--ghost" onclick="go(\'refund\')">申请售后</button><button class="btn btn--signal" onclick="Store.receive()">确认取餐</button>'
+      : (o.status === 'paid' || o.status === 'accepted' || o.status === 'ready'
+        ? '<button class="btn btn--ghost" onclick="UI.toast(\'演示：联系商家\')">联系商家</button><button class="btn btn--ink" onclick="go(\'refund\')">申请退款</button>'
+        : '<button class="btn btn--ghost" onclick="UI.toast(\'演示：联系商家\')">联系商家</button><button class="btn btn--ink" onclick="go(\'refund\')">申请售后</button>')) +
+    '</div>';
+}
+
+/* ---------------- 部分退款 ---------------- */
+function vRefund() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--left">' +
+    '<button class="icon-btn" onclick="go(\'order\')" aria-label="返回">' + UI.ic('back', 21) + '</button><h1>申请售后</h1><span></span></div>';
+  UI.$('#bar').style.background = '';
+  UI.$('#page').style.padding = '';
+  UI.$('#tabs').style.display = 'none';
+  var r = S.refund;
+  var q = local.refundQty;
+  var sel = Object.keys(q).filter(function (k) { return q[k] > 0; });
+  var amount = sel.reduce(function (a, id) { var it = T.items.filter(function (x) { return x.id === id; })[0]; return a + it.price * q[id]; }, 0);
+  var reasons = ['少送 / 漏送', '餐品与描述不符', '包装破损', '其他'];
+  if (!local.reason) local.reason = reasons[0];
+
+  if (r.state === 'pending' || r.state === 'processing' || r.state === 'done') {
+    UI.$('#page').innerHTML = '<div style="padding:30px 18px">' +
+      '<div style="text-align:center">' + UI.ic(r.state === 'done' ? 'check' : 'clock', 36) +
+      '<div style="font-size:20px;font-weight:800;margin-top:12px">' + (r.state === 'done' ? '已退款' : r.state === 'processing' ? '退款处理中' : '已提交，等待商家处理') + '</div>' +
+      '<div class="small muted" style="margin-top:6px">' + UI.money(r.amount) + ' · ' + (r.reason || '') + '</div></div>' +
+      '<div class="card" style="margin-top:22px"><div class="row"><div class="grow"><div class="t">退款状态</div>' +
+      '<div class="s">' + (r.state === 'done' ? '已按原支付渠道退回，到账时间以渠道为准' : r.state === 'processing' ? '商家已同意，等待渠道处理' : '商家尚未处理，超时会转站长') + '</div></div>' +
+      '<span class="tag ' + (r.state === 'done' ? 'tag--jade' : 'tag--warn') + '">' + (r.state === 'done' ? '已完成' : '处理中') + '</span></div></div>' +
+      '<p class="small muted" style="margin:16px 18px;line-height:1.7">同一商品累计申请金额不超过可退余额。演示环境不产生真实退款。</p></div>';
+    UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="Store.refundCancel();go(\'order\')">返回订单</button>' +
+      (r.state === 'pending' ? '<button class="btn btn--ink" onclick="Store.refundApprove()">模拟商家同意</button>' : r.state === 'processing' ? '<button class="btn btn--signal" onclick="Store.refundDone()">模拟渠道到账</button>' : '') + '</div>';
+    return;
+  }
+
+  UI.$('#page').innerHTML = '<div style="padding:4px 18px 0">' +
+    '<p class="small muted" style="line-height:1.7">选择少送的商品和数量。可退余额 ' + UI.money(T.refundable) + '，含商品与包装费。</p>' +
+    '<div class="card" style="margin-top:12px;padding:0 15px">' + T.items.map(function (i) {
+      var n = q[i.id] || 0;
+      return '<div style="display:flex;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid var(--border)">' +
+        '<div style="flex:1"><b style="font-size:13.5px">' + i.name + '</b><div class="small muted" style="margin-top:2px">' + UI.money(i.price) + ' × 最多 ' + i.qty + '</div></div>' +
+        '<span class="step"><button onclick="setQ(\'' + i.id + '\',' + (n - 1) + ',' + i.qty + ')">−</button><span>' + n + '</span><button onclick="setQ(\'' + i.id + '\',' + (n + 1) + ',' + i.qty + ')">+</button></span></div>';
+    }).join('') + '</div>' +
+    '<div class="sec-t"><h2>原因</h2></div>' +
+    reasons.map(function (x) {
+      return '<button class="opt ' + (local.reason === x ? 'on' : '') + '" onclick="local.reason=\'' + x + '\';render()"><span class="rd"></span><span class="oi"><b>' + x + '</b></span></button>';
+    }).join('') +
+    '<div style="display:flex;justify-content:space-between;padding:12px 0;border-top:1px solid var(--border);margin-top:6px">' +
+      '<span style="font-size:13px;color:var(--ink-3)">本次申请</span>' +
+      '<span class="mono" style="font-size:17px;font-weight:600">' + UI.money(amount) + '</span></div>' +
+    '<p class="small muted" style="line-height:1.7">配送费是否退还在本演示中不计入。真实规则以站长确认的售后政策为准。</p></div>';
+  UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="go(\'order\')">取消</button>' +
+    '<button class="btn btn--signal" ' + (amount > 0 ? '' : 'disabled style="opacity:.5"') + ' onclick="submitRefund(' + amount + ')">提交申请</button></div>';
+}
+function setQ(id, n, max) {
+  n = Math.max(0, Math.min(max, n));
+  local.refundQty[id] = n;
+  render();
+}
+function submitRefund(amount) {
+  var sel = Object.keys(local.refundQty).filter(function (k) { return local.refundQty[k] > 0; });
+  if (!sel.length) return;
+  var id = sel[0];
+  Store.refund(id, local.refundQty[id], local.reason);
+  UI.toast('申请已提交');
+  render();
+}
+
+/* ---------------- 消息 ---------------- */
+function vMsg() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>消息</h1><span></span></div>';
+  var st = Store.studentState(S), o = S.order, out = [];
+  out.push({ t: 0, b: '订单已支付', p: '商家正在确认这一单，请稍候。' });
+  if (o.acceptedOff != null) out.push({ t: o.acceptedOff, b: '商家已接单', p: '餐品开始制作，出餐后会交给骑手。' });
+  if (o.cookedOff != null) out.push({ t: o.cookedOff, b: '已出餐', p: '餐品已打包，等待骑手取餐。' });
+  if (o.seg1.pickedOff != null) out.push({ t: o.seg1.pickedOff, b: '订单配送中', p: '骑手正在送往 ' + o.addr.building + '，配送期间状态只显示配送中。' });
+  if (o.seg2.deliveredOff != null) out.push({ t: o.seg2.deliveredOff, b: '订单已送达', p: '餐品已放到约定交付点，请及时取餐。' });
+  if (o.receivedOff != null) out.push({ t: o.receivedOff, b: '已确认取餐', p: '感谢使用，有问题可在订单里申请售后。' });
+  UI.$('#page').innerHTML = out.reverse().map(function (m) {
+    return '<div class="msgcard"><time>' + UI.hhmm(m.t) + '</time><b>' + m.b + '</b><p>' + m.p + '</p></div>';
+  }).join('') +
+  '<p class="small muted" style="margin:16px 0;line-height:1.7">骑手入站、二段交接不对学生发消息。当前状态：' + st.label + '。</p>';
+  UI.$('#bottom').innerHTML = '';
+}
+
+/* ---------------- 启动 ---------------- */
+window.addEventListener('hashchange', function () { local.payState = null; UI.$('#page').style.padding = ''; UI.$('#bar').style.background = ''; render(); });
+Store.on(function () { if (route() !== 'pay') render(); });
+render();
+</script>
+</body>
+</html>

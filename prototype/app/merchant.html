@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#F1E4D7">
+<title>商家端 · 湘味小炒</title>
+<link rel="stylesheet" href="../assets/tokens.css">
+<link rel="stylesheet" href="../assets/app.css">
+<style>
+  .hd{padding:2px 0 0;display:flex;align-items:flex-start;gap:10px}
+  .hd h1{font-size:19px;font-weight:800;letter-spacing:-.02em;line-height:1.25}
+  .hd h1 span{font-size:12px;font-weight:500;color:var(--ink-3);margin-left:5px}
+  .hd .m{display:flex;align-items:center;gap:7px;margin-top:6px;font-size:11.5px;color:var(--ink-3);flex-wrap:wrap}
+  .bell{position:relative;width:40px;height:40px;border-radius:50%;border:1px solid var(--border);background:var(--bg);display:grid;place-items:center;color:var(--ink-2);flex:none}
+  .bell::after{content:"";position:absolute;top:8px;right:9px;width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--bg)}
+  .seg{height:40px;padding:3px;display:grid;grid-template-columns:repeat(3,1fr);gap:3px;background:var(--inset);border:1px solid var(--border);border-radius:11px;margin-top:12px}
+  .seg button{border-radius:9px;font-size:12.5px;font-weight:600;color:var(--ink-2);display:flex;align-items:center;justify-content:center;gap:5px}
+  .seg button b{font-family:var(--mono);font-size:11.5px;color:var(--ink-3);font-weight:500}
+  .seg button.on{background:var(--ink-1);color:var(--on-ink);box-shadow:var(--shadow)}
+  .seg button.on b{color:rgba(var(--light-rgb),.75)}
+
+  .tk{position:relative;background:var(--bg);border:1px solid var(--border);border-radius:16px;box-shadow:var(--shadow);overflow:hidden;margin-top:11px}
+  .tk .timer{height:3px;background:rgba(var(--ink-rgb),.12)}
+  .tk .timer i{display:block;height:100%;background:rgba(var(--ink-rgb),.24)}
+  .tk.urgent .timer{background:var(--accent-soft)}
+  .tk.urgent .timer i{background:var(--accent)}
+  .tk .top{display:flex;align-items:center;gap:7px;padding:12px 15px 0}
+  .tk .no{font-family:var(--mono);font-size:14.5px;font-weight:600}
+  .tk .cd{text-align:right;margin-left:auto}
+  .tk .cd b{display:block;font-family:var(--mono);font-size:19px;font-weight:600;color:var(--ink-2);letter-spacing:-.02em}
+  .tk.urgent .cd b{color:var(--accent)}
+  .tk .cd span{display:block;font-size:11px;color:var(--ink-3);margin-top:1px}
+  .tk .items{padding:8px 15px 0}
+  .tk .items div{display:flex;align-items:baseline;gap:8px;padding:4px 0;font-size:13.5px}
+  .tk .items .n{flex:1}
+  .tk .items .n em{font-style:normal;color:var(--ink-3);font-size:11.5px;margin-left:5px}
+  .tk .items .q{font-family:var(--mono);font-size:12.5px;color:var(--ink-2)}
+  .tk .note{margin:8px 15px 0;padding:8px 9px;background:var(--amber-soft);border-radius:8px;display:flex;gap:7px}
+  .tk .note b{font-size:11px;color:var(--amber);font-weight:700;flex:none;padding-top:1px}
+  .tk .note p{font-size:11.5px;color:#6B4710;line-height:1.45}
+  .tk .cut{position:relative;height:1px;margin-top:12px;border-top:1px dashed var(--border-2)}
+  .tk .cut::before,.tk .cut::after{content:"";position:absolute;top:-6px;width:12px;height:12px;border-radius:50%;background:var(--paper)}
+  .tk .cut::before{left:-6px}.tk .cut::after{right:-6px}
+  .tk .ft{display:flex;align-items:center;gap:9px;padding:10px 15px 12px}
+  .tk .sum{flex:1;min-width:0;font-size:11px;color:var(--ink-3)}
+  .tk .sum b{display:block;font-family:var(--mono);font-size:14.5px;color:var(--ink-1);font-weight:600;margin-top:2px}
+
+  .mrow{background:var(--bg);border:1px solid var(--border);border-radius:13px;padding:12px 14px;margin-top:9px}
+  .mrow .l{display:flex;align-items:center;gap:9px}
+  .mrow .l .mono{font-size:13.5px;font-weight:600}
+  .mrow .l .m{flex:1;font-size:11px;color:var(--ink-3)}
+  .mrow .t{display:flex;align-items:center;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:11px;color:var(--ink-3)}
+  .mrow .t .fail{color:var(--ox);font-weight:650;display:inline-flex;align-items:center;gap:4px}
+  .mrow .t .link{margin-left:auto;font-size:11.5px;font-weight:650;color:var(--ink-1);border-bottom:1px solid var(--border-2);padding-bottom:1px}
+  .sw{display:flex;align-items:center;gap:10px;padding:13px 15px}
+  .sw .g{flex:1}
+  .sw .g b{display:block;font-size:13.5px;font-weight:650}
+  .sw .g span{display:block;font-size:11.5px;color:var(--ink-3);margin-top:2px}
+  .tog{width:44px;height:26px;border-radius:99px;background:var(--border-2);position:relative;flex:none;transition:background .18s}
+  .tog::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:var(--bg);transition:transform .18s}
+  .tog.on{background:var(--jade)}
+  .tog.on::after{transform:translateX(18px)}
+  .dish{display:flex;align-items:center;gap:10px;padding:11px 15px}
+  .dish + .dish{border-top:1px solid var(--border)}
+  .dish .g{flex:1;min-width:0}
+  .dish b{font-size:13.5px;font-weight:650}
+  .dish .s{font-size:11.5px;color:var(--ink-3);margin-top:2px}
+  .dish .p{font-family:var(--mono);font-size:13px;margin-right:8px}
+  .mini{font-size:11px;font-weight:650;padding:4px 8px;border-radius:6px;border:1px solid var(--border-2);color:var(--ink-2)}
+  .mini.on{color:var(--ox);border-color:rgba(122,30,22,.3);background:var(--ox-soft)}
+  .money-row{display:flex;justify-content:space-between;padding:9px 0;font-size:12.5px;color:var(--ink-2)}
+  .money-row b{font-family:var(--mono);font-weight:500;color:var(--ink-1)}
+  .money-total{display:flex;justify-content:space-between;align-items:flex-end;padding:13px 0 2px;border-top:1px solid var(--border);margin-top:4px}
+  .money-total .v{font-family:var(--mono);font-size:26px;font-weight:600;letter-spacing:-.03em}
+</style>
+</head>
+<body class="app-body">
+<div class="app" id="app">
+  <div id="sb"></div>
+  <header id="bar"></header>
+  <main class="page" id="page"></main>
+  <nav class="tabbar" id="tabs"></nav>
+  <div id="bottom"></div>
+  <div class="scrim" id="scrim" onclick="UI.closeSheet()"></div>
+  <div class="sheet" id="sheet"></div>
+</div>
+<script src="../assets/store.js"></script>
+<script src="../assets/ui.js"></script>
+<script>
+var S, T, local = { seg: null, printTry: 0, billDay: 0 };
+
+function route() { return (location.hash || '#/desk').slice(2).split('/')[0] || 'desk'; }
+
+function render() {
+  S = Store.get(); T = Store.totals(S);
+  var r = route();
+  var tabs = [['desk', '接单', 'list'], ['menu', '菜单', 'store'], ['after', '售后', 'headset'], ['bill', '账单', 'wallet']];
+  UI.$('#sb').innerHTML = UI.statusHTML();
+  UI.$('#tabs').innerHTML = tabs.map(function (t) {
+    return '<a href="#/' + t[0] + '" class="' + (r === t[0] ? 'on' : '') + '"><span class="wrap">' + UI.ic(t[2], 21) + t[1] + '</span></a>';
+  }).join('');
+  ({ desk: vDesk, menu: vMenu, after: vAfter, bill: vBill }[r] || vDesk)();
+}
+
+function orderSeg() {
+  var st = S.order.status;
+  if (st === 'paid') return 'wait';
+  if (st === 'accepted') return 'cook';
+  if (st === 'ready' || st === 'seg1Claimed') return 'take';
+  return null;
+}
+
+/* ---------------- 接单工作台 ---------------- */
+function vDesk() {
+  UI.$('#bar').innerHTML = '';
+  var seg = local.seg || orderSeg() || 'wait';
+  var counts = { wait: 0, cook: 0, take: 0 };
+  var s0 = orderSeg(); if (s0) counts[s0] = 1;
+  var o = S.order, st = orderSeg();
+
+  UI.$('#page').innerHTML =
+    '<div class="hd"><div style="flex:1"><h1>湘味小炒<span>云栖店</span></h1>' +
+      '<div class="m"><span style="display:inline-flex;align-items:center;gap:5px;color:' + (S.open ? 'var(--jade)' : 'var(--ink-3)') + ';font-weight:650">' +
+      '<span class="dot"></span>' + (S.open ? '营业中' : '已暂停接单') + '</span><span>·</span><span>今日 38 单</span><span>·</span><span>均出餐 11 分</span></div></div>' +
+      '<button class="bell" onclick="UI.toast(\'演示：新单铃声已开启\')">' + UI.ic('bell', 19) + '</button></div>' +
+    '<div class="seg">' +
+      ['wait:待接', 'cook:制作中', 'take:待取'].map(function (x) {
+        var k = x.split(':')[0];
+        return '<button class="' + (seg === k ? 'on' : '') + '" onclick="local.seg=\'' + k + '\';render()">' + x.split(':')[1] + ' <b>' + counts[k] + '</b></button>';
+      }).join('') + '</div>' +
+
+    (seg === 'wait' ? (st === 'wait' ? cardWait(o) : emptyBox('没有待接的单', '新单会响铃并出现在这里。')) :
+     seg === 'cook' ? (st === 'cook' ? cardCook(o) : emptyBox('没有制作中的单', '接单后会进入这一段。')) :
+     (st === 'take' ? cardTake(o) : emptyBox('没有待取的单', '出餐后骑手会来取。'))) +
+
+    (st ? '' : '<p class="small muted" style="margin:14px 0;line-height:1.7">这一单已经交接给骑手，接单台不再显示。</p>');
+  UI.$('#bottom').innerHTML = '';
+}
+
+function cardWait(o) {
+  return '<article class="tk urgent"><div class="timer"><i style="width:42%"></i></div>' +
+    '<div class="top"><span class="no">#' + o.no.slice(-4) + '</span><span class="tag">新单</span>' +
+    '<span class="cd"><b id="cd">00:52</b><span>接单剩余</span></span></div>' +
+    '<div class="items">' + T.items.map(function (i) {
+      return '<div><span class="n">' + i.name + (i.spec ? '<em>' + i.spec + '</em>' : '') + '</span><span class="q">×' + i.qty + '</span></div>';
+    }).join('') + '</div>' +
+    '<div class="note"><b>备注</b><p>' + UI.esc(o.note) + '</p></div>' +
+    '<div class="cut"></div>' +
+    '<div class="ft"><div class="sum">' + T.items.reduce(function (a, b) { return a + b.qty; }, 0) + ' 件<b>实付 ' + UI.money(T.total) + '</b></div>' +
+    '<button class="btn btn--sm btn--danger" onclick="rejectSheet()">拒单</button>' +
+    '<button class="btn btn--sm btn--signal" onclick="Store.accept();local.seg=null;UI.toast(\'已接单\')">接单</button></div></article>';
+}
+function cardCook(o) {
+  var fail = S.order.print === 'fail';
+  return '<article class="tk"><div class="timer"><i style="width:64%"></i></div>' +
+    '<div class="top"><span class="no">#' + o.no.slice(-4) + '</span><span class="tag tag--jade">制作中</span>' +
+    '<span class="cd"><b>' + UI.hhmm(o.acceptedOff) + '</b><span>接单时间</span></span></div>' +
+    '<div class="items">' + T.items.map(function (i) {
+      return '<div><span class="n">' + i.name + (i.spec ? '<em>' + i.spec + '</em>' : '') + '</span><span class="q">×' + i.qty + '</span></div>';
+    }).join('') + '</div>' +
+    '<div class="note"><b>备注</b><p>' + UI.esc(o.note) + '</p></div>' +
+    '<div class="cut"></div>' +
+    '<div class="ft"><div class="sum">小票<b>' + (fail ? '打印失败' : '已打印 ' + UI.hhmm(o.acceptedOff)) + '</b></div>' +
+    '<button class="btn btn--sm btn--ghost" onclick="doPrint()">' + (fail ? '重试打印' : '补打') + '</button>' +
+    '<button class="btn btn--sm btn--ink" onclick="Store.cook();local.seg=null;UI.toast(\'已出餐，等待骑手\')">出餐</button></div></article>';
+}
+function cardTake(o) {
+  return '<article class="tk"><div class="timer"><i style="width:100%;background:var(--jade)"></i></div>' +
+    '<div class="top"><span class="no">#' + o.no.slice(-4) + '</span><span class="tag tag--jade">待取</span>' +
+    '<span class="cd"><b>' + UI.hhmm(o.cookedOff) + '</b><span>出餐时间</span></span></div>' +
+    '<div class="items">' + T.items.map(function (i) {
+      return '<div><span class="n">' + i.name + (i.spec ? '<em>' + i.spec + '</em>' : '') + '</span><span class="q">×' + i.qty + '</span></div>';
+    }).join('') + '</div>' +
+    '<div class="cut"></div>' +
+    '<div class="ft"><div class="sum">已交接？<b>等骑手取餐</b></div>' +
+    '<button class="btn btn--sm btn--ghost" onclick="doPrint()">补打小票</button></div></article>';
+}
+function emptyBox(t, p) {
+  return '<div class="empty">' + UI.ic('receipt', 30) + '<b>' + t + '</b><p>' + p + '</p></div>';
+}
+function doPrint() {
+  if (S.order.print === 'fail' || local.printTry === 0) {
+    local.printTry++;
+    Store.print(false);
+    UI.toast('打印机无响应，小票未出');
+  } else {
+    Store.print(true);
+    UI.toast('已重新打印，未生成新订单');
+  }
+}
+function rejectSheet() {
+  var reasons = ['菜品售罄', '门店太忙，暂时接不了', '超出配送范围', '地址无法送达'];
+  UI.$('#sheet').innerHTML = '<div class="grab"></div><h3>拒单原因</h3>' +
+    '<p class="lead">拒单会触发原路退款，并通知学生。此操作不可撤回。</p>' +
+    reasons.map(function (r, i) {
+      return '<button class="opt ' + (i === 0 ? 'on' : '') + '" onclick="doReject(\'' + r + '\')"><span class="rd"></span><span class="oi"><b>' + r + '</b></span></button>';
+    }).join('') +
+    '<button class="btn btn--ghost btn--block" style="margin-top:6px" onclick="UI.closeSheet()">先不拒</button>';
+  UI.openSheet('sheet');
+}
+function doReject(r) {
+  Store.reject(r);
+  UI.closeSheet();
+  UI.toast('已拒单，退款处理中');
+  local.seg = null;
+  render();
+}
+
+/* ---------------- 菜单 ---------------- */
+function vMenu() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>菜单与库存</h1>' +
+    '<button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：新增商品\')">新增</button></div>';
+  var cats = ['招牌', '主食', '汤', '素菜'];
+  UI.$('#page').innerHTML =
+    '<div class="card" style="margin-top:4px"><div class="sw"><div class="g"><b>营业状态</b><span>' +
+      (S.open ? '正常接单，新单会响铃' : '暂停接单，学生看不到本店') + '</span></div>' +
+      '<button class="tog ' + (S.open ? 'on' : '') + '" onclick="Store.setOpen(!Store.get().open);UI.toast(Store.get().open?\'已恢复接单\':\'已暂停接单\')"></button></div></div>' +
+    cats.map(function (c) {
+      var list = S.menu.filter(function (m) { return m.cat === c; });
+      return '<div class="sec-t"><h2>' + c + '</h2><span>' + list.length + ' 个</span></div>' +
+        '<div class="card" style="padding:0">' + list.map(function (m) {
+          return '<div class="dish"><div class="g"><b>' + m.name + '</b>' +
+            '<div class="s">' + (m.spec || '标准份') + ' · 库存 ' + m.stock + '</div></div>' +
+            '<span class="p">' + UI.money(m.price) + '</span>' +
+            '<button class="mini ' + (m.soldOut ? 'on' : '') + '" onclick="Store.soldOut(\'' + m.id + '\',' + !m.soldOut + ')">' + (m.soldOut ? '已售罄' : '在售') + '</button></div>';
+        }).join('') + '</div>';
+    }).join('') +
+    '<p class="small muted" style="margin:16px 0;line-height:1.7">售罄只影响后续购买，已成交订单仍按原规格原价展示。</p>';
+  UI.$('#bottom').innerHTML = '';
+}
+
+/* ---------------- 售后 ---------------- */
+function vAfter() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>售后</h1><span></span></div>';
+  var r = S.refund;
+  UI.$('#page').innerHTML = '<div style="padding-top:6px">' +
+    (r.state === 'none'
+      ? '<div class="empty">' + UI.ic('headset', 30) + '<b>没有待处理的售后</b><p>学生提交少送、漏送后会出现在这里，超时未处理会转给站长。</p></div>'
+      : '<div class="card" style="margin-top:6px"><div class="row"><div class="grow"><div class="t">' +
+        (r.reason || '部分退款') + ' · ' + T.items.filter(function (i) { return i.id === r.itemId; }).map(function (i) { return i.name + ' ×' + r.qty; }).join('') +
+        '</div><div class="s">学生提交 ' + UI.hhmm(r.off) + ' · 申请 ' + UI.money(r.amount) + '</div></div>' +
+        '<span class="tag ' + (r.state === 'done' ? 'tag--jade' : 'tag--warn') + '">' + (r.state === 'done' ? '已完成' : r.state === 'processing' ? '待渠道' : '待处理') + '</span></div>' +
+        (r.state === 'pending'
+          ? '<div style="padding:0 16px 14px;display:flex;gap:8px"><button class="btn btn--sm btn--ghost" style="flex:1" onclick="UI.toast(\'演示：提交异议，转站长\')">有异议</button>' +
+            '<button class="btn btn--sm btn--signal" style="flex:1" onclick="Store.refundApprove();UI.toast(\'已同意，等待渠道\')">同意退款</button></div>'
+          : '<div style="padding:0 16px 14px"><p class="hint">' + (r.state === 'processing' ? '已同意，退款由渠道处理，到账以渠道结果为准。' : '已完成，账单里按原单扣减。') + '</p></div>') +
+        '</div>') +
+    '<div class="sec-t"><h2>处理规则</h2></div>' +
+    '<div class="card pad"><p class="small muted" style="line-height:1.7;margin:0">按商品退，金额不超过该商品实付。配送费与优惠是否退回由站长确认的售后政策决定，本演示只退商品与包装分摊。</p></div>' +
+    '</div>';
+  UI.$('#bottom').innerHTML = '';
+}
+
+/* ---------------- 账单 ---------------- */
+function vBill() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>账单</h1>' +
+    '<button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：导出当日账单\')">导出</button></div>';
+  var empty = S.scenario === 'emptybill' || local.billDay === 1;
+  if (empty) {
+    UI.$('#page').innerHTML = '<div class="seg2" style="margin:10px 0 0"><button class="on" onclick="local.billDay=0;render()">今天</button>' +
+      '<button onclick="local.billDay=1;render()">昨天</button></div>' +
+      '<div class="empty" style="padding-top:60px">' + UI.ic('receipt', 34) + '<b>这一天没有成交</b>' +
+      '<p>没有订单就没有账单。结算状态、抽成和应结都会显示为 0，不会补一条空记录。</p></div>';
+    UI.$('#bottom').innerHTML = '';
+    return;
+  }
+  UI.$('#page').innerHTML = '<div class="seg2" style="margin:10px 0 0"><button class="on" onclick="local.billDay=0;render()">今天</button>' +
+    '<button onclick="local.billDay=1;render()">昨天</button></div>' +
+    '<div class="card" style="margin-top:12px;padding:14px 16px">' +
+      '<div class="money-row"><span>商品</span><b>' + UI.num(T.subtotal) + '</b></div>' +
+      '<div class="money-row"><span>包装费</span><b>' + UI.num(T.packing) + '</b></div>' +
+      '<div class="money-row"><span>抽成 18%（含包装）</span><b>−' + UI.num(T.commission) + '</b></div>' +
+      '<div class="money-row"><span>退款</span><b>' + (T.refunded ? '−' + UI.num(T.refunded) : '0.00') + '</b></div>' +
+      '<div class="money-total"><span style="font-size:12px;color:var(--ink-3);padding-bottom:4px">本店应结</span>' +
+      '<span class="v">' + UI.money(T.merchant) + '</span></div>' +
+    '</div>' +
+    '<p class="small muted" style="margin:10px 2px 0;line-height:1.7">首单券 ¥5.00 由平台出资，不从本店应结里扣。</p>' +
+    '<div class="card" style="margin-top:10px"><div class="row"><div class="grow"><div class="t">结算状态</div>' +
+      '<div class="s">送达后触发分账，T+1 结算到银行卡</div></div><span class="tag tag--warn">待结算</span></div>' +
+      '<div class="row"><div class="grow"><div class="t">明细</div><div class="s">1 笔订单，可回到原单</div></div>' +
+      '<span class="mono small">' + S.order.no.slice(-4) + '</span></div></div>' +
+    '<p class="small muted" style="margin:14px 0;line-height:1.7">费率、优惠出资方与结算周期为演示值，签约前由项目方与站长确认。</p>';
+  UI.$('#bottom').innerHTML = '';
+}
+
+window.addEventListener('hashchange', function () { local.seg = null; render(); });
+Store.on(render);
+render();
+
+/* 接单倒计时：真实递减，到 0 显示已超时 */
+var cdLeft = 52;
+setInterval(function () {
+  var el = document.getElementById('cd');
+  if (!el) return;
+  cdLeft = Math.max(0, cdLeft - 1);
+  el.textContent = cdLeft > 0 ? '00:' + String(cdLeft).padStart(2, '0') : '已超时';
+  if (cdLeft === 0) { el.style.color = 'var(--ox)'; }
+}, 1000);
+</script>
+</body>
+</html>
