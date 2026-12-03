@@ -73,6 +73,13 @@
   .money-row b{font-family:var(--mono);font-weight:500;color:var(--ink-1)}
   .money-total{display:flex;justify-content:space-between;align-items:flex-end;padding:13px 0 2px;border-top:1px solid var(--border);margin-top:4px}
   .money-total .v{font-family:var(--mono);font-size:26px;font-weight:600;letter-spacing:-.03em}
+  .editfield{margin:10px 0}
+  .editfield label{display:block;font-size:11px;color:var(--ink-3);margin-bottom:5px}
+  .editfield input{width:100%;height:38px;border:1px solid var(--border-2);border-radius:9px;background:var(--bg);padding:0 10px;font:inherit;font-size:13px}
+  .rfrow{display:flex;align-items:center;gap:9px;padding:12px 16px;border-bottom:1px solid var(--border)}
+  .rfrow .g{flex:1;min-width:0}
+  .rfrow b{font-size:13px;font-weight:650}
+  .rfrow .s{font-size:11px;color:var(--ink-3);margin-top:3px;line-height:1.45}
 </style>
 </head>
 <body class="app-body">
@@ -104,6 +111,7 @@ function render() {
 }
 
 function orderSeg() {
+  if (!Store.hasOrder(S)) return null;
   var st = S.order.status;
   if (st === 'paid') return 'wait';
   if (st === 'accepted') return 'cook';
@@ -204,9 +212,9 @@ function rejectSheet() {
   UI.openSheet('sheet');
 }
 function doReject(r) {
-  Store.reject(r);
+  var x = Store.reject(r);
   UI.closeSheet();
-  UI.toast('已拒单，退款处理中');
+  UI.toast(x.ok ? '已拒单，全额退款处理中' : '这一单现在不能拒单');
   local.seg = null;
   render();
 }
@@ -225,14 +233,37 @@ function vMenu() {
       var list = S.menu.filter(function (m) { return m.cat === c; });
       return '<div class="sec-t"><h2>' + c + '</h2><span>' + list.length + ' 个</span></div>' +
         '<div class="card" style="padding:0">' + list.map(function (m) {
-          return '<div class="dish"><div class="g"><b>' + m.name + '</b>' +
+          return '<div class="dish" id="m-' + m.id + '"><div class="g"><b>' + m.name + '</b>' +
             '<div class="s">' + (m.spec || '标准份') + ' · 库存 ' + m.stock + '</div></div>' +
             '<span class="p">' + UI.money(m.price) + '</span>' +
-            '<button class="mini ' + (m.soldOut ? 'on' : '') + '" onclick="Store.soldOut(\'' + m.id + '\',' + !m.soldOut + ')">' + (m.soldOut ? '已售罄' : '在售') + '</button></div>';
+            '<button class="mini ' + (m.soldOut ? 'on' : '') + '" onclick="Store.soldOut(\'' + m.id + '\',' + !m.soldOut + ')">' + (m.soldOut ? '已售罄' : '在售') + '</button>' +
+            '<button class="mini" style="margin-left:6px" onclick="editDish(\'' + m.id + '\')">编辑</button></div>';
         }).join('') + '</div>';
     }).join('') +
-    '<p class="small muted" style="margin:16px 0;line-height:1.7">售罄只影响后续购买，已成交订单仍按原规格原价展示。</p>';
+    '<p class="small muted" style="margin:16px 0;line-height:1.7">售罄只影响后续购买，已成交订单仍按付款时的规格与原价展示。改价与改库存同样只作用于之后的新单。</p>';
   UI.$('#bottom').innerHTML = '';
+}
+
+/* 改价 / 改库存：只写目录与余量，不碰任何已付订单（订单读的是付款时的快照） */
+function editDish(id) {
+  var d = Store.dishOf(id, S);
+  UI.$('#sheet').innerHTML = '<div class="grab"></div><h3>编辑 ' + d.name + '</h3>' +
+    '<p class="lead">改价只影响之后的新单；已付订单按付款时的快照结算，不会被改写。</p>' +
+    '<div class="editfield"><label>单价（元）</label><input id="e-price" type="number" step="0.01" value="' + (d.price / 100).toFixed(2) + '"></div>' +
+    '<div class="editfield"><label>剩余库存（份）</label><input id="e-stock" type="number" step="1" value="' + d.stock + '"></div>' +
+    '<button class="btn btn--ink btn--block" style="margin-top:10px" onclick="saveDish(\'' + id + '\')">保存</button>' +
+    '<button class="btn btn--ghost btn--block" style="margin-top:8px" onclick="UI.closeSheet()">取消</button>';
+  UI.openSheet('sheet');
+}
+function saveDish(id) {
+  var p = parseFloat((UI.$('#e-price') || {}).value);
+  var st = parseInt((UI.$('#e-stock') || {}).value, 10);
+  if (!(p >= 0) || isNaN(st) || st < 0) { UI.toast('请填有效的价格与库存'); return; }
+  Store.setPrice(id, Math.round(p * 100));
+  Store.setStock(id, st);
+  UI.closeSheet();
+  UI.toast('已保存，已付订单不受影响');
+  render();
 }
 
 /* 营业开关：写的是这家店的接单状态（Store.paused），不是演示数据。
@@ -245,55 +276,88 @@ function toggleOpen() {
 }
 
 /* ---------------- 售后 ---------------- */
+/* 售后是流水：同一单可能有多笔（先退一件、再退一件），
+   这里按记录逐条列出，处理完的不会被后一笔覆盖。 */
+function rfLabel(st) {
+  return st === 'done' ? '已退款' : st === 'processing' ? '退款处理中' : st === 'pending' ? '待处理' : '已撤回';
+}
 function vAfter() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>售后</h1><span></span></div>';
-  var r = S.refund;
+  var rl = (S.order && S.order.refunds) || [];
+  var live = rl.filter(function (r) { return r.state === 'pending' || r.state === 'processing'; });
+
   UI.$('#page').innerHTML = '<div style="padding-top:6px">' +
-    (r.state === 'none'
-      ? '<div class="empty">' + UI.ic('headset', 30) + '<b>没有待处理的售后</b><p>学生提交少送、漏送后会出现在这里，超时未处理会转给站长。</p></div>'
-      : '<div class="card" style="margin-top:6px"><div class="row"><div class="grow"><div class="t">' +
-        (r.reason || '部分退款') + ' · ' + T.items.filter(function (i) { return i.id === r.itemId; }).map(function (i) { return i.name + ' ×' + r.qty; }).join('') +
-        '</div><div class="s">学生提交 ' + UI.hhmm(r.off) + ' · 申请 ' + UI.money(r.amount) + '</div></div>' +
-        '<span class="tag ' + (r.state === 'done' ? 'tag--jade' : 'tag--warn') + '">' + (r.state === 'done' ? '已完成' : r.state === 'processing' ? '待渠道' : '待处理') + '</span></div>' +
-        (r.state === 'pending'
-          ? '<div style="padding:0 16px 14px;display:flex;gap:8px"><button class="btn btn--sm btn--ghost" style="flex:1" onclick="UI.toast(\'演示：提交异议，转站长\')">有异议</button>' +
-            '<button class="btn btn--sm btn--signal" style="flex:1" onclick="Store.refundApprove();UI.toast(\'已同意，等待渠道\')">同意退款</button></div>'
-          : '<div style="padding:0 16px 14px"><p class="hint">' + (r.state === 'processing' ? '已同意，退款由渠道处理，到账以渠道结果为准。' : '已完成，账单里按原单扣减。') + '</p></div>') +
-        '</div>') +
+    (rl.length
+      ? '<div class="card">' + rl.map(function (r) {
+          return '<div class="rfrow"><div class="g"><b>' + (r.itemName || '整单拒单') + (r.qty ? ' ×' + r.qty : '') + '</b>' +
+            '<div class="s">' + (r.reason || '') + ' · ' + (r.state === 'done' ? '已原路退回 ' + UI.hhmm(0) : r.state === 'processing' ? '等待渠道到账' : '学生提交，待你处理') + '</div></div>' +
+            '<div style="text-align:right"><div class="mono" style="font-size:14px;font-weight:600">' + UI.money(r.amount) + '</div>' +
+            '<span class="tag ' + (r.state === 'done' ? 'tag--jade' : 'tag--warn') + '" style="margin-top:3px">' + rfLabel(r.state) + '</span></div>' +
+            (r.state === 'pending'
+              ? '<button class="btn btn--sm btn--signal" onclick="Store.approveRefund(\'' + r.id + '\');render()">同意</button>'
+              : '') +
+            '</div>';
+        }).join('') + '</div>'
+      : '<div class="empty">' + UI.ic('headset', 30) + '<b>没有待处理的售后</b><p>学生提交少送、漏送后会出现在这里，超时未处理会转给站长。</p></div>') +
+    (rl.length
+      ? '<div class="card pad" style="margin-top:10px;padding-top:4px;padding-bottom:4px"><div class="money-row"><span>这一单可退余额</span><b>' + UI.money(T.refundable) + '</b></div>' +
+        '<div class="money-row"><span>已退款</span><b>' + UI.money(T.refunded) + '</b></div>' +
+        '<div class="money-row"><span>处理中（钱还没出去）</span><b>' + UI.money(T.refundInFlight) + '</b></div></div>'
+      : '') +
     '<div class="sec-t"><h2>处理规则</h2></div>' +
-    '<div class="card pad"><p class="small muted" style="line-height:1.7;margin:0">按商品退，金额不超过该商品实付。配送费与优惠是否退回由站长确认的售后政策决定，本演示只退商品与包装分摊。</p></div>' +
+    '<div class="card pad"><p class="small muted" style="line-height:1.75;margin:0">' +
+      '拒单未履约按实付全额退（商品、包装费、配送费一起退，平台优惠同步冲销）；' +
+      '少餐部分退款按该商品在实付里分摊到的金额退，包装费与配送费不退。' +
+      '<br>配送费是否退还、部分退款的审批人顺序<b>待站长确认</b>，本演示不擅自定案。</p></div>' +
+    (live.length ? '<p class="hint" style="margin-top:12px">同一笔重复点「同意」不会重复退款；渠道重复回调也只生效一次。</p>' : '') +
     '</div>';
   UI.$('#bottom').innerHTML = '';
 }
 
 /* ---------------- 账单 ---------------- */
+/* 账单只读 order 快照 + 退款流水，不读实时菜单：
+   菜单改价之后，这一单的应结仍然是成交时的数。 */
 function vBill() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>账单</h1>' +
     '<button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：导出当日账单\')">导出</button></div>';
-  var empty = S.scenario === 'emptybill' || local.billDay === 1;
+  var empty = !Store.hasOrder(S) || S.scenario === 'emptybill' || local.billDay === 1;
+  var seg = '<div class="seg2" style="margin:10px 0 0"><button class="' + (local.billDay === 0 ? 'on' : '') + '" onclick="local.billDay=0;render()">今天</button>' +
+    '<button class="' + (local.billDay === 1 ? 'on' : '') + '" onclick="local.billDay=1;render()">昨天</button></div>';
   if (empty) {
-    UI.$('#page').innerHTML = '<div class="seg2" style="margin:10px 0 0"><button class="on" onclick="local.billDay=0;render()">今天</button>' +
-      '<button onclick="local.billDay=1;render()">昨天</button></div>' +
+    UI.$('#page').innerHTML = seg +
       '<div class="empty" style="padding-top:60px">' + UI.ic('receipt', 34) + '<b>这一天没有成交</b>' +
       '<p>没有订单就没有账单。结算状态、抽成和应结都会显示为 0，不会补一条空记录。</p></div>';
     UI.$('#bottom').innerHTML = '';
     return;
   }
-  UI.$('#page').innerHTML = '<div class="seg2" style="margin:10px 0 0"><button class="on" onclick="local.billDay=0;render()">今天</button>' +
-    '<button onclick="local.billDay=1;render()">昨天</button></div>' +
+  var o = S.order, rl = o.refunds || [];
+  UI.$('#page').innerHTML = seg +
     '<div class="card" style="margin-top:12px;padding:14px 16px">' +
+      '<div style="display:flex;align-items:center;gap:8px;padding-bottom:9px;border-bottom:1px solid var(--border)">' +
+        '<span class="mono" style="font-size:12.5px;font-weight:600">' + o.no + '</span>' +
+        '<span class="tag ' + (rl.length ? 'tag--warn' : '') + '" style="margin-left:auto">' + (rl.length ? '含退款' : '待结算') + '</span></div>' +
+      '<div class="money-row" style="margin-top:4px"><span>学生实付</span><b>' + UI.num(T.total) + '</b></div>' +
       '<div class="money-row"><span>商品</span><b>' + UI.num(T.subtotal) + '</b></div>' +
       '<div class="money-row"><span>包装费</span><b>' + UI.num(T.packing) + '</b></div>' +
-      '<div class="money-row"><span>抽成 18%（含包装）</span><b>−' + UI.num(T.commission) + '</b></div>' +
-      '<div class="money-row"><span>退款</span><b>' + (T.refunded ? '−' + UI.num(T.refunded) : '0.00') + '</b></div>' +
+      '<div class="money-row"><span>抽成 ' + Math.round(T.rate * 100) + '%（含包装）</span><b>−' + UI.num(T.commission) + '</b></div>' +
+      (T.refundInFlight ? '<div class="money-row"><span>退款处理中（未计入）</span><b>' + UI.num(T.refundInFlight) + '</b></div>' : '') +
+      '<div class="money-row"><span>退款（已退）</span><b>' + (T.refunded ? '−' + UI.num(T.refunded) : '0.00') + '</b></div>' +
       '<div class="money-total"><span style="font-size:12px;color:var(--ink-3);padding-bottom:4px">本店应结</span>' +
       '<span class="v">' + UI.money(T.merchant) + '</span></div>' +
     '</div>' +
-    '<p class="small muted" style="margin:10px 2px 0;line-height:1.7">首单券 ¥5.00 由平台出资，不从本店应结里扣。</p>' +
+    (rl.length
+      ? '<div class="sec-t"><h2>退款明细</h2><span>' + rl.length + ' 笔</span></div>' +
+        '<div class="card" style="padding:0 16px">' + rl.map(function (r) {
+          return '<div class="rfrow" style="padding-left:0;padding-right:0"><div class="g"><b>' + (r.itemName || '整单拒单') + (r.qty ? ' ×' + r.qty : '') + '</b>' +
+            '<div class="s">' + rfLabel(r.state) + ' · 冲回本店 ' + UI.num(r.merchantClaw) + '</div></div>' +
+            '<span class="mono" style="font-size:13px">' + (r.state === 'done' ? '−' + UI.num(r.amount) : UI.num(r.amount)) + '</span></div>';
+        }).join('') + '</div>'
+      : '') +
+    '<p class="small muted" style="margin:10px 2px 0;line-height:1.7">首单券 ¥5.00 由平台出资，不从本店应结里扣。退款时按同比例冲回抽成，不会出现负应结。</p>' +
     '<div class="card" style="margin-top:10px"><div class="row"><div class="grow"><div class="t">结算状态</div>' +
       '<div class="s">送达后触发分账，T+1 结算到银行卡</div></div><span class="tag tag--warn">待结算</span></div>' +
       '<div class="row"><div class="grow"><div class="t">明细</div><div class="s">1 笔订单，可回到原单</div></div>' +
-      '<span class="mono small">' + S.order.no.slice(-4) + '</span></div></div>' +
+      '<span class="mono small">' + o.no + '</span></div></div>' +
     '<p class="small muted" style="margin:14px 0;line-height:1.7">费率、优惠出资方与结算周期为演示值，签约前由项目方与站长确认。</p>';
   UI.$('#bottom').innerHTML = '';
 }

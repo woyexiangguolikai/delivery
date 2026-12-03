@@ -1,17 +1,34 @@
-/* 演示状态机：四端共用一份订单、一份账。
+/* 演示状态机：四端共用一份「已付订单快照」与一条「资金流水」。
    所有金额用「分」存储，显示时统一走 money()。
-   店铺与菜单是静态目录（SHOPS），只有营业状态、售罄、购物车、订单状态进 state。
+
+   本轮（#4）立的三条不变式，改任何一处都要先读这三条：
+
+   1) 已付订单只读。
+      支付成功那一刻把门店、楼栋、交付点、商品规格/数量/单价、包装费、配送费、
+      优惠、实付金额写进 order 快照。之后加菜、换楼、换店、改菜单价格，只动
+      cart / area / DISH，order 一个字段都不改。totals() 只读快照，不读实时菜单。
+
+   2) 购物车是草稿。
+      cart 里只有 id + qty，价格实时取；order.items 是冻结的。两者不能互相污染。
+
+   3) 退款守恒。
+      paidTotal = merchant + platform + deliveryRevenue + refunded
+      每一笔退款同时冲回商家应结、平台佣金、配送收入（全退时三项都归零），
+      不允许出现商家负应结，也不允许佣金或配送费在退款后还挂在账上。
+
    配送条件（能不能送、运费多少、多久到）只有一个出口 feeAt(shop, area)：
    返回 null 表示这栋楼不送，返回 {fee:0} 表示送但免运费——两者不能混。
    营业状态只有一个出口 shopState(shopId, state)：
-   'open' 可下单 / 'paused' 商家手动暂停 / 'closed' 本日未到营业时间。 */
+   'open' 可下单 / 'paused' 商家手动暂停 / 'closed' 本日未到营业时间。
+   库存只有一个出口 stockOf(id, state)：DISH 的初值 − 已售 + 商家改过的余量。
+*/
 (function (global) {
-  var KEY = 'dshProtoV2';
+  var KEY = 'dshProtoV3';
   var RIDERS = {
     A: { id: 'A', name: '李佳', type: 'part', tag: '兼职' },
     B: { id: 'B', name: '王明远', type: 'full', tag: '全职' }
   };
-  var FEE = { packing: 200, coupon: 500, rate: 0.18 };
+  var FEE = { packing: 200, coupon: 500, rate: 0.18, couponName: '首单券' };
 
   /* ---------- 楼栋：配送条件各不相同 ---------- */
   var AREAS = [
@@ -80,6 +97,10 @@
     });
   });
 
+  /* 演示订单：一份 36 元的已付订单，只能从 ?step= / ?demo= 入口载入 */
+  var DEMO_ITEMS = [{ id: 'beef', qty: 1 }, { id: 'rice', qty: 2 }, { id: 'soup', qty: 1 }];
+  var DEMO_NOTE = '少放辣，餐具 1 份。到了打我电话，别按门铃。';
+
   function areaOf(id) { return AREAS.filter(function (a) { return a.id === id; })[0] || AREAS[0]; }
   function shopOf(id) { return SHOPS.filter(function (s) { return s.id === id; })[0] || SHOPS[0]; }
   /* 配送条件的唯一出口：没配就是送不到；配了 fee:0 是「送但免运费」 */
@@ -96,47 +117,77 @@
     return 'open';
   }
   function isOpen(shopId, s) { return shopState(shopId, s) === 'open'; }
+
+  /* ---------- 库存 ---------- */
+  /* 余量 = 目录初值（或商家改过的值）− 已售。售罄与库存归零是同一件事：
+     学生端只会看到「售罄」，不会看到一个 0 却还能加购的商品。 */
+  function stockOf(id, s) {
+    var d = DISH[id];
+    if (!d) return 0;
+    var base = (s && s.stock && s.stock[id] != null) ? s.stock[id] : d.stock;
+    var used = (s && s.stockUsed && s.stockUsed[id]) || 0;
+    return Math.max(0, base - used);
+  }
   function dishOf(id, s) {
     var d = DISH[id];
     if (!d) return null;
-    return Object.assign({}, d, { soldOut: !!(s && s.soldOut && s.soldOut[id]) });
+    var stock = stockOf(id, s);
+    return Object.assign({}, d, {
+      soldOut: !!(s && s.soldOut && s.soldOut[id]) || stock <= 0,
+      stock: stock
+    });
   }
 
   function md() {
     var d = new Date();
     return String(d.getMonth() + 1) + String(d.getDate());
   }
+  function money(c) { return '¥' + (c / 100).toFixed(2); }
+  function sumBy(list, f) { return list.reduce(function (a, b) { return a + f(b); }, 0); }
 
+  /* 最大余额法：把 total 按 weights 分摊到各项，合计精确等于 total。
+     优惠与抽成都用它分摊，避免「各行四舍五入后合计对不上总额」这种对不上账的经典问题。 */
+  function alloc(weights, total) {
+    var n = weights.length;
+    if (!n) return [];
+    var wsum = weights.reduce(function (a, b) { return a + b; }, 0);
+    if (!wsum || !total) return weights.map(function () { return 0; });
+    var base = [], frac = [], used = 0;
+    for (var i = 0; i < n; i++) {
+      var v = weights[i] * total / wsum;
+      var f = Math.floor(v);
+      base.push(f); used += f;
+      frac.push({ i: i, r: v - f });
+    }
+    frac.sort(function (a, b) { return b.r - a.r || a.i - b.i; });
+    var k = 0;
+    while (used < total && k < n * 2) { base[frac[k % n].i] += 1; used += 1; k += 1; }
+    return base;
+  }
+
+  /* ---------- 状态 ---------- */
   function seed(opt) {
     opt = opt || {};
     var s = {
       v: Date.now(),
-      step: 0,
+      step: null,
+      mode: opt.demo ? 'demo' : 'live',
       t0: Date.now(),
       /* 商家手动暂停接单的店：{ shopId: true }。
          和目录里的 open（本日营业时段）分开，暂停不影响购物车，恢复后原单可续。 */
       paused: {},
-      area: 'a7',
+      area: opt.area || 'a7',
       scenario: opt.scenario || 'none',
       soldOut: {},
-      cart: { shopId: 'xiang', items: [{ id: 'beef', qty: 1 }, { id: 'rice', qty: 2 }, { id: 'soup', qty: 1 }] },
-      order: {
-        no: 'A7-' + md() + '-0186',
-        shopId: 'xiang',
-        status: 'paid',
-        cart: [{ id: 'beef', qty: 1 }, { id: 'rice', qty: 2 }, { id: 'soup', qty: 1 }],
-        deliveryFee: 300,
-        note: '少放辣，餐具 1 份。到了打我电话，别按门铃。',
-        addr: { building: '7 号楼 2 单元 201', point: '门口交接', name: '周予安', phone: '138****6621' },
-        seg1: { rider: null, claimedOff: null, pickedOff: null, stationOff: null },
-        seg2: { rider: null, claimedOff: null, pickedOff: null, deliveredOff: null },
-        createdOff: -1,
-        receivedOff: null,
-        rejectReason: null,
-        print: 'ok'
-      },
-      refund: { state: 'none', itemId: null, qty: 0, amount: 0, reason: null, off: null },
-      pay: { state: 'paid', no: 'HF' + Date.now().toString().slice(-10) },
+      stock: {},
+      stockUsed: {},
+      seq: 186,
+      /* 草稿：只有 id + qty，价格实时取 */
+      cart: { shopId: 'xiang', items: [] },
+      note: DEMO_NOTE,
+      /* 已付订单：null 表示还没下过单。一旦生成就只读，见文件头不变式 1 */
+      order: null,
+      pay: { state: 'none', no: null },
       menu: [],
       notices: []
     };
@@ -148,7 +199,64 @@
     s.menu = SHOPS[0].dishes.map(function (d) { return dishOf(d.id, s); });
   }
 
-  /* ---------- 单步动作 ---------- */
+  /* ---------- 订单快照 ---------- */
+  function nextNo(s) {
+    s.seq = (s.seq || 186) + 1;
+    return 'A7-' + md() + '-' + ('0000' + s.seq).slice(-4);
+  }
+  /* 用当前购物车的报价生成一份不可变订单。
+     优惠与抽成在这里按行分摊一次，之后所有退款都按这份分摊算，不再重算。 */
+  function makeOrder(s, ct, opt) {
+    opt = opt || {};
+    var area = areaOf(ct.areaId || s.area);
+    var items = ct.items.map(function (i) {
+      return { id: i.id, name: i.name, spec: i.spec, qty: i.qty, price: i.price, sum: i.sum };
+    });
+    var subtotal = sumBy(items, function (i) { return i.sum; });
+    var packing = FEE.packing;
+    var delivery = ct.delivery;
+    var coupon = FEE.coupon;
+    var paidTotal = subtotal + packing + delivery - coupon;
+    var couponAlloc = alloc(items.map(function (i) { return i.sum; }), coupon);
+    var commission = Math.round((subtotal + packing) * FEE.rate);
+    var commAlloc = alloc(items.map(function (i) { return i.sum; }), commission);
+    items.forEach(function (it, idx) {
+      it.couponAlloc = couponAlloc[idx];
+      it.commission = commAlloc[idx];
+      /* net = 这一行在「实付」里实际占的钱（不含包装费与配送费） */
+      it.net = it.sum - it.couponAlloc;
+    });
+    return {
+      no: opt.no || nextNo(s),
+      status: 'paid',
+      shopId: ct.shop.id,
+      shopName: ct.shop.name,
+      shopSub: ct.shop.sub,
+      areaId: area.id,
+      areaName: area.name,
+      point: area.point,
+      addr: { building: area.name + ' 201', point: area.point, name: '周予安', phone: '138****6621' },
+      note: opt.note || s.note,
+      items: items,
+      subtotal: subtotal,
+      packing: packing,
+      delivery: delivery,
+      coupon: coupon,
+      commission: commission,
+      rate: FEE.rate,
+      paidTotal: paidTotal,
+      refunds: [],
+      seg1: { rider: null, claimedOff: null, pickedOff: null, stationOff: null },
+      seg2: { rider: null, claimedOff: null, pickedOff: null, deliveredOff: null },
+      createdOff: opt.createdOff != null ? opt.createdOff : 0,
+      receivedOff: null,
+      rejectReason: null,
+      print: 'ok',
+      paidAt: Date.now()
+    };
+  }
+
+  /* ---------- 单步动作（演示脚本用） ---------- */
   function apply(s, i) {
     var o = s.order;
     if (i === 1) { o.status = 'accepted'; o.acceptedOff = 1; }
@@ -164,48 +272,158 @@
   }
 
   function build(step, opt) {
-    var s = seed(opt);
+    opt = opt || {};
+    var s = seed({ scenario: opt.scenario, demo: true, area: opt.area });
+    s.cart = { shopId: 'xiang', items: DEMO_ITEMS.map(function (c) { return { id: c.id, qty: c.qty }; }) };
+    var ct = cartTotals(s);
+    s.order = makeOrder(s, ct, { no: 'A7-' + md() + '-0186', createdOff: -1, note: DEMO_NOTE });
+    s.pay = { state: 'paid', no: 'HF' + Date.now().toString().slice(-10) };
+    /* 演示入口也不留「已付订单和草稿购物车混在一起」的假象 */
+    s.cart = { shopId: 'xiang', items: [] };
+    s.step = 0;
     for (var i = 1; i <= step; i++) apply(s, i);
     s.step = step;
-    if (opt && opt.scenario === 'refund' && step >= 8) {
-      s.refund = { state: 'processing', itemId: 'rice', qty: 1, amount: 200, reason: '少送', off: 39 };
+    if (opt.scenario === 'refund' && step >= 8) {
+      pushRefund(s, { itemId: 'rice', qty: 1, reason: '少送' }, 'processing');
     }
     return s;
   }
 
-  /* ---------- 计算 ---------- */
-  function lineItems(s) {
-    return (s.order.cart || []).map(function (c) {
-      var m = dishOf(c.id, s) || { name: c.id, spec: '', price: 0 };
-      return { id: c.id, name: m.name, spec: m.spec, qty: c.qty, price: m.price, sum: m.price * c.qty };
-    });
+  /* ---------- 订单金额（只读快照） ---------- */
+  var ZERO_TOTALS = {
+    items: [], subtotal: 0, packing: 0, delivery: 0, coupon: 0, total: 0, paid: 0,
+    commission: 0, merchant: 0, platform: 0, deliveryRevenue: 0,
+    refunded: 0, refundInFlight: 0, refundable: 0, balance: 0, refunds: []
+  };
+  function zeroTotals() {
+    return Object.assign({}, ZERO_TOTALS, { items: [], refunds: [] });
   }
+  function hasOrder(s) {
+    return !!(s && s.order && s.order.status && s.order.status !== 'none' && s.order.items);
+  }
+  /* 订单的账：全部来自快照 + 退款流水，不读实时菜单。
+     merchant  → 商家应结
+     platform  → 平台净收入（抽成 − 平台出资的优惠 − 已退部分应冲回的）
+     deliveryRevenue → 配送收入（站长/骑手侧）
+     三者相加必须等于 paidTotal − refunded，见 balance 与 refundAgg 的守恒式。 */
   function totals(s) {
-    var its = lineItems(s);
-    var subtotal = its.reduce(function (a, b) { return a + b.sum; }, 0);
-    var commission = Math.round((subtotal + FEE.packing) * FEE.rate);
-    var delivery = s.order.deliveryFee != null ? s.order.deliveryFee : 300;
-    var refunded = s.refund.state === 'done' ? s.refund.amount : 0;
+    if (!hasOrder(s)) return zeroTotals();
+    var o = s.order;
+    var its = o.items.map(function (i) {
+      return {
+        id: i.id, name: i.name, spec: i.spec, qty: i.qty, price: i.price, sum: i.sum,
+        net: i.net, couponAlloc: i.couponAlloc, commission: i.commission
+      };
+    });
+    var agg = refundAgg(o);
+    var merchantBase = o.subtotal + o.packing - o.commission;
+    var platformBase = o.commission - o.coupon;
+    var merchant = merchantBase - agg.merchantClaw;
+    var platform = platformBase - agg.platformClaw;
+    var deliveryRevenue = o.delivery - agg.deliveryClaw;
     return {
       items: its,
-      subtotal: subtotal,
-      packing: FEE.packing,
-      delivery: delivery,
-      coupon: FEE.coupon,
-      total: subtotal + FEE.packing + delivery - FEE.coupon,
-      commission: commission,
-      merchant: subtotal + FEE.packing - commission - refunded,
-      platform: commission - FEE.coupon,
-      refunded: refunded,
-      refundable: subtotal + FEE.packing - refunded
+      subtotal: o.subtotal,
+      packing: o.packing,
+      delivery: o.delivery,
+      coupon: o.coupon,
+      /* total 就是付款时的实付，后续任何改动都不参与计算 */
+      total: o.paidTotal,
+      paid: o.paidTotal,
+      commission: o.commission,
+      rate: o.rate,
+      merchant: merchant,
+      platform: platform,
+      deliveryRevenue: deliveryRevenue,
+      refunded: agg.refunded,
+      refundInFlight: agg.inFlight,
+      refundable: Math.max(0, o.paidTotal - agg.refunded - agg.inFlight),
+      balance: merchant + platform + deliveryRevenue,
+      refunds: (o.refunds || []).slice()
     };
   }
+  function lineItems(s) {
+    return hasOrder(s) ? totals(s).items : [];
+  }
+
+  function refundAgg(o) {
+    var out = { refunded: 0, inFlight: 0, merchantClaw: 0, platformClaw: 0, deliveryClaw: 0 };
+    (o.refunds || []).forEach(function (r) {
+      if (r.state === 'done') {
+        out.refunded += r.amount;
+        out.merchantClaw += r.merchantClaw;
+        out.platformClaw += r.platformClaw;
+        out.deliveryClaw += r.deliveryClaw;
+      } else if (r.state === 'pending' || r.state === 'processing') {
+        out.inFlight += r.amount;
+      }
+    });
+    return out;
+  }
+  /* 某一行已经占住的件数与金额（pending + processing + done 都算，避免超退） */
+  function lineReserved(o, itemId) {
+    var qty = 0, amt = 0;
+    (o.refunds || []).forEach(function (r) {
+      if (r.itemId === itemId && r.state !== 'cancelled') { qty += r.qty; amt += r.amount; }
+    });
+    return { qty: qty, amt: amt };
+  }
+
+  /* ---------- 退款 ---------- */
+  function nextRefundId(o) {
+    return o.no.slice(-4) + '-R' + ((o.refunds || []).length + 1);
+  }
+  /* 部分退款的分摊：按「这一行在实付里的净额」按件切。
+     用累计切分（cum(k) 相减）而不是 round(net*qty/总件数)，
+     否则 3 件退 3 次会各差 1 分，合计对不上。 */
+  function itemSplit(o, it, qty, reservedQty) {
+    var cum = function (total, k) { return Math.round(total * k / it.qty); };
+    var k0 = reservedQty, k1 = reservedQty + qty;
+    var amount = cum(it.net, k1) - cum(it.net, k0);
+    var comm = cum(it.commission, k1) - cum(it.commission, k0);
+    var coupon = cum(it.couponAlloc, k1) - cum(it.couponAlloc, k0);
+    var platformClaw = comm - coupon;
+    return { amount: amount, merchantClaw: amount - platformClaw, platformClaw: platformClaw, deliveryClaw: 0 };
+  }
+  /* 在 state 上直接追加一笔退款（不写盘），供 build()/reject() 内部复用 */
+  function pushRefund(s, req, state) {
+    var o = s.order;
+    var it = o.items.filter(function (i) { return i.id === req.itemId; })[0];
+    if (!it) return null;
+    var reserved = lineReserved(o, req.itemId).qty;
+    var split = itemSplit(o, it, req.qty, reserved);
+    var r = {
+      id: nextRefundId(o),
+      kind: 'item',
+      itemId: it.id,
+      itemName: it.name,
+      qty: req.qty,
+      amount: split.amount,
+      merchantClaw: split.merchantClaw,
+      platformClaw: split.platformClaw,
+      deliveryClaw: 0,
+      state: state || 'pending',
+      reason: req.reason || '少送 / 漏送',
+      at: Date.now(),
+      settledAt: null,
+      channelRef: null
+    };
+    o.refunds.push(r);
+    return r;
+  }
+  function findRefund(o, id) {
+    return (o.refunds || []).filter(function (r) { return r.id === id; })[0] || null;
+  }
+
+  /* ---------- 购物车报价 ---------- */
   /* 购物车：按当前楼栋与店铺重算，和店铺页、首页共用同一口径。
      block 是「为什么现在不能提交」，null 才代表这笔单可以付：
        empty       购物车空
        unreachable 当前门店不送这个楼栋（feeAt 为 null，不是运费 0）
        paused      商家暂停接单
        closed      本日未到营业时间
+       soldout     车里有已售罄的商品（不能加、不能带着付，但可以减/移除）
+       stock       数量超过剩余库存
        gap         未达起送额
      不能提交时 total 一律为 null。不配送连 fee 也是 null——
      没有配送条件就没有报价；暂停/休息仍保留 quote，只是按钮不可用。 */
@@ -214,25 +432,39 @@
     var state = shopState(shop.id, s);
     var f = feeAt(shop.id, s.area);
     var its = s.cart.items.map(function (c) {
-      var m = dishOf(c.id, s) || { name: c.id, spec: '', price: 0 };
-      return { id: c.id, name: m.name, spec: m.spec, qty: c.qty, price: m.price, sum: m.price * c.qty };
+      var m = dishOf(c.id, s) || { name: c.id, spec: '', price: 0, stock: 0, soldOut: true };
+      return { id: c.id, name: m.name, spec: m.spec, qty: c.qty, price: m.price, sum: m.price * c.qty, soldOut: !!m.soldOut, stock: m.stock };
     });
-    var subtotal = its.reduce(function (a, b) { return a + b.sum; }, 0);
+    var subtotal = sumBy(its, function (i) { return i.sum; });
+    var count = sumBy(its, function (i) { return i.qty; });
     var gap = f ? Math.max(0, shop.min - subtotal) : null;
     /* quote：运费与优惠都算得出来时的金额；total：只有真能提交时才有。
        两者分开，是为了让「暂停接单」能显示金额但按钮不可用，
        而「不配送」连金额都不显示（没有运费就没有报价）。 */
     var quote = f ? subtotal + FEE.packing + f.fee - FEE.coupon : null;
+    var out = its.filter(function (i) { return i.soldOut; });
+    var short = its.filter(function (i) { return !i.soldOut && i.qty > i.stock; })
+      .map(function (i) { return { id: i.id, name: i.name, qty: i.qty, stock: i.stock }; });
     var block = !its.length ? 'empty'
       : !f ? 'unreachable'
       : state === 'paused' ? 'paused'
       : state === 'closed' ? 'closed'
+      : out.length ? 'soldout'
+      : short.length ? 'stock'
       : gap > 0 ? 'gap'
       : null;
+
+    /* 移除售罄行之后会变成多少钱、还差多少起送：结算页据此给出「移除后 ¥x，仍差 ¥y」 */
+    var dropSub = subtotal - sumBy(out, function (i) { return i.sum; });
+    var dropGap = f ? Math.max(0, shop.min - dropSub) : null;
+    var dropQuote = f ? dropSub + FEE.packing + f.fee - FEE.coupon : null;
+
     return {
       items: its,
       shop: shop,
       state: state,
+      areaId: s.area,
+      areaName: areaOf(s.area).name,
       fee: f ? f.fee : null,
       eta: f ? f.eta : null,
       subtotal: subtotal,
@@ -241,13 +473,68 @@
       coupon: FEE.coupon,
       quote: quote,
       total: block ? null : quote,
-      count: its.reduce(function (a, b) { return a + b.qty; }, 0),
+      count: count,
       gap: gap,
       deliverable: !!f,
       block: block,
-      canOrder: !block
+      canOrder: !block,
+      soldOutItems: out,
+      stockShort: short,
+      dropSub: dropSub,
+      dropGap: dropGap,
+      dropQuote: dropQuote,
+      dropCount: count - sumBy(out, function (i) { return i.qty; })
     };
   }
+
+  /* 「为什么不能提交」的唯一文案出口：结算页、支付页、首页购物车条共用，
+     避免同一个 block 在不同页面上写法不一致。 */
+  function blockInfo(ct) {
+    var sh = ct.shop ? ct.shop.name : '这家店';
+    var area = ct.areaName || '当前楼栋';
+    if (ct.block === 'unreachable') {
+      return { title: '当前门店不配送到此楼栋', why: sh + ' 不送 ' + area + '。已选 ' + ct.count + ' 件餐品还在购物车，切到可送楼栋就能继续结算。', act: 'bldg', actLabel: '切换楼栋' };
+    }
+    if (ct.block === 'paused') {
+      return { title: '商家暂停接单', why: sh + ' 现在不接单。已选 ' + ct.count + ' 件餐品保留，恢复营业后不用重新加购就能继续。', act: 'wait', actLabel: '稍后重试' };
+    }
+    if (ct.block === 'closed') {
+      return { title: '门店休息中', why: sh + (ct.shop && ct.shop.opensAt ? ' ' + ct.shop.opensAt + ' 开门' : ' 今日休息') + '。餐品保留在购物车，营业后可以继续结算。', act: 'wait', actLabel: '稍后重试' };
+    }
+    if (ct.block === 'soldout') {
+      var names = (ct.soldOutItems || []).map(function (i) { return i.name; }).join('、');
+      return {
+        title: names + ' 已售罄',
+        why: '售罄的商品不能再增加，也不能带着它付款。移除后其他餐品保留' +
+          (ct.dropGap > 0 ? '，金额会变成 ' + money(ct.dropQuote) + '，还差 ' + money(ct.dropGap) + ' 起送。' : '，金额会变成 ' + money(ct.dropQuote) + '。'),
+        act: 'dropsold', actLabel: '移除售罄餐品'
+      };
+    }
+    if (ct.block === 'stock') {
+      var s0 = (ct.stockShort || [])[0] || { name: '餐品', qty: 0, stock: 0 };
+      return { title: s0.name + ' 库存不足', why: '你选了 ' + s0.qty + ' 份，只剩 ' + s0.stock + ' 份。减少数量后可以继续。', act: 'shop', actLabel: '去调整数量' };
+    }
+    if (ct.block === 'gap') {
+      return { title: '还差 ' + money(ct.gap) + ' 起送', why: '再加一点就能提交，金额按当前楼栋计算。', act: 'shop', actLabel: '去凑单' };
+    }
+    if (ct.block === 'quote') {
+      return { title: '价格已变化', why: '你看单的时候实付是 ' + money(ct.seen) + '，现在是 ' + money(ct.quote) + '。确认新金额后再付。', act: 'cart', actLabel: '返回购物车' };
+    }
+    return { title: '购物车是空的', why: '回首页挑点吃的，结算页只对购物车里的餐品报价。', act: 'home', actLabel: '回首页' };
+  }
+
+  /* 提交前的完整校验：营业、配送范围、起送、库存、售罄、报价。
+     返回 ok=false 时一定带 block 与可以直接展示的说明，任何一处不满足都不写订单。 */
+  function validate(s, expectedTotal) {
+    var ct = cartTotals(s);
+    if (!ct.canOrder) return { ok: false, block: ct.block, ct: ct, info: blockInfo(ct) };
+    if (expectedTotal != null && expectedTotal !== ct.total) {
+      var c2 = Object.assign({}, ct, { block: 'quote', seen: expectedTotal, quote: ct.total, areaName: ct.areaName });
+      return { ok: false, block: 'quote', ct: c2, info: blockInfo(c2) };
+    }
+    return { ok: true, block: null, ct: ct, info: null };
+  }
+
   /* 当前楼栋能送的店：open 与休息分开，排序在这里发生。
      state 决定一切：暂停接单的店不进可送列表，但仍在「休息」分区里可见，
      不是被删掉——删店会让人以为数据丢了。 */
@@ -299,6 +586,7 @@
   }
 
   function studentState(s) {
+    if (!hasOrder(s)) return { label: '还没有订单', key: 'none' };
     var st = s.order.status;
     if (st === 'paid') return { label: '等待商家接单', key: 'wait' };
     if (st === 'accepted') return { label: '商家制作中', key: 'cook' };
@@ -310,6 +598,7 @@
     return { label: '—', key: 'none' };
   }
   function studentTimeline(s) {
+    if (!hasOrder(s)) return [];
     var o = s.order, out = [];
     out.push({ t: o.createdOff || -1, label: '订单已提交', done: true });
     out.push({ t: 0, label: '支付成功', done: true });
@@ -321,6 +610,7 @@
     return out;
   }
   function riderTask(s) {
+    if (!hasOrder(s)) return null;
     var o = s.order, st = o.status;
     if (st === 'ready' && !o.seg1.rider) return { kind: 'seg1', state: 'open' };
     if (st === 'seg1Claimed' && o.seg1.rider === 'A') return { kind: 'seg1', state: 'todo' };
@@ -345,11 +635,17 @@
     subs.forEach(function (f) { f(s); });
   }
   function migrate(r) {
-    if (!r.cart) r.cart = { shopId: 'xiang', items: (r.order.cart || []).slice() };
+    if (!r || typeof r !== 'object') return null;
+    /* 旧版（无快照的订单）不猜、不修补：快照是这一轮的核心，
+       拼出来的快照一定是假的，不如从干净状态开始 */
+    if (r.order && r.order.status !== 'none' && !r.order.items) return null;
+    if (!r.cart) r.cart = { shopId: 'xiang', items: [] };
     if (!r.soldOut) r.soldOut = {};
     if (!r.paused) r.paused = {};
+    if (!r.stock) r.stock = {};
+    if (!r.stockUsed) r.stockUsed = {};
     if (!r.area) r.area = 'a7';
-    if (r.order.deliveryFee == null) r.order.deliveryFee = 300;
+    if (r.note == null) r.note = DEMO_NOTE;
     rebuildMenu(r);
     return r;
   }
@@ -357,35 +653,47 @@
     if (!cur) {
       var q = null;
       try { q = new URLSearchParams(location.search); } catch (e) {}
-      if (q && q.has('step')) {
-        cur = build(parseInt(q.get('step'), 10) || 0, { scenario: q.get('scenario') || 'none' });
+      if (q && (q.has('step') || q.get('demo') === '1')) {
+        var step = parseInt(q.get('step'), 10);
+        cur = build(isNaN(step) ? 0 : step, { scenario: q.get('scenario') || 'none', area: q.get('area') });
         if (q.get('area')) cur.area = q.get('area');
         write(cur);
         return cur;
       }
+      if (q && q.has('fresh')) {
+        cur = seed({ area: q.get('area') });
+        write(cur);
+        return cur;
+      }
       var r = read();
-      cur = r ? migrate(r) : build(0, {});
+      cur = (r && migrate(r)) || seed({});
       if (!r) write(cur);
     }
     return cur;
   }
-  function reset(opt) { write(build(0, opt || {})); }
+  /* reset 回到「第一次点餐」：空购物车、无订单。演示订单走 goto()/demo 入口载入。 */
+  function reset(opt) { write(seed(opt || {})); }
   function goto(step) {
     var s = get();
-    var n = build(Math.max(0, Math.min(9, step)), { scenario: s.scenario });
+    var n = build(Math.max(0, Math.min(9, step)), { scenario: s.scenario, area: s.area });
     n.area = s.area;
     write(n);
   }
-  function next() { goto(get().step + 1); }
-  function prev() { goto(get().step - 1); }
-  function patch(fn) { var s = get(); fn(s); write(s); }
+  function next() { goto((get().step == null ? 0 : get().step) + 1); }
+  function prev() { goto((get().step == null ? 0 : get().step) - 1); }
+  function patch(fn) { var s = get(); fn(s); write(s); return s; }
 
   var lastV = 0;
   setInterval(function () {
     var r = read();
-    if (r && r.v !== lastV && r.v !== (cur && cur.v)) {
-      lastV = r.v; cur = migrate(r); subs.forEach(function (f) { f(cur); });
-    } else if (r) { lastV = r.v; }
+    if (!r) return;
+    if (r.v !== lastV && r.v !== (cur && cur.v)) {
+      lastV = r.v;
+      var m = migrate(r);
+      if (!m) return;
+      cur = m;
+      subs.forEach(function (f) { f(cur); });
+    } else { lastV = r.v; }
   }, 500);
 
   global.Store = {
@@ -393,20 +701,111 @@
     get: get, reset: reset, goto: goto, next: next, prev: prev, patch: patch,
     build: build, totals: totals, lineItems: lineItems, cartTotals: cartTotals,
     shopsAt: shopsAt, feeAt: feeAt, shopOf: shopOf, areaOf: areaOf, dishOf: dishOf,
-    shopState: shopState, isOpen: isOpen,
+    shopState: shopState, isOpen: isOpen, stockOf: stockOf, hasOrder: hasOrder,
+    money: money, blockInfo: blockInfo, validate: validate,
     studentState: studentState, studentTimeline: studentTimeline, riderTask: riderTask,
     on: function (f) { subs.push(f); },
     setArea: function (id) { patch(function (s) { s.area = id; }); },
+    setNote: function (v) { patch(function (s) { s.note = v; }); },
     setScenario: function (sc) {
       var s = get();
-      write(build(s.step, { scenario: sc }));
+      write(build(s.step == null ? 0 : s.step, { scenario: sc, area: s.area }));
     },
     accept: function () { patch(function (s) { s.order.status = 'accepted'; s.order.acceptedOff = 1; }); },
+    /* 商家拒单且未履约 → 全额退款（商品 + 包装 + 配送，优惠由平台冲销）。
+       金额直接取当前的三个余额，冲完必然归零，不会留下商家负应结。 */
     reject: function (reason) {
-      patch(function (s) {
-        s.order.status = 'rejected'; s.order.rejectReason = reason;
-        s.refund = { state: 'done', itemId: null, qty: 0, amount: totals(s).total, reason: '拒单', off: 1 };
+      var s = get();
+      if (!hasOrder(s)) return { ok: false, block: 'no-order' };
+      if (['paid', 'accepted', 'ready'].indexOf(s.order.status) < 0) return { ok: false, block: 'not-rejectable' };
+      var t0 = totals(s);
+      if ((s.order.refunds || []).some(function (r) { return r.state !== 'cancelled'; })) {
+        return { ok: false, block: 'refund-exists' };
+      }
+      var r = {
+        id: nextRefundId(s.order), kind: 'full', itemId: null, itemName: null, qty: 0,
+        amount: t0.total, merchantClaw: t0.merchant, platformClaw: t0.platform, deliveryClaw: t0.deliveryRevenue,
+        state: 'processing', reason: reason || '商家拒单', at: Date.now(), settledAt: null, channelRef: null
+      };
+      patch(function (s2) {
+        s2.order.status = 'rejected';
+        s2.order.rejectReason = reason || '商家拒单';
+        s2.order.refunds.push(r);
       });
+      return { ok: true, id: r.id, amount: r.amount };
+    },
+    /* 部分退款：按这一行的实付分摊额切，同商品累计不超过购买件数 */
+    requestRefund: function (req) {
+      req = req || {};
+      var s = get();
+      if (!hasOrder(s)) return { ok: false, block: 'no-order' };
+      var o = s.order;
+      var it = o.items.filter(function (i) { return i.id === req.itemId; })[0];
+      if (!it) return { ok: false, block: 'no-item' };
+      var qty = Math.max(1, parseInt(req.qty, 10) || 1);
+      var reserved = lineReserved(o, it.id);
+      var remain = it.qty - reserved.qty;
+      if (remain <= 0) return { ok: false, block: 'qty-exhausted', remain: 0 };
+      if (qty > remain) return { ok: false, block: 'qty', remain: remain };
+      /* 幂等：同一商品 + 同一件数，已经有未结清的申请就直接返回那一笔 */
+      var dup = (o.refunds || []).filter(function (r) {
+        return r.itemId === it.id && r.qty === qty && (r.state === 'pending' || r.state === 'processing');
+      })[0];
+      if (dup) return { ok: true, dup: true, id: dup.id, amount: dup.amount, state: dup.state };
+
+      var r = null;
+      patch(function (s2) { r = pushRefund(s2, { itemId: it.id, qty: qty, reason: req.reason }, 'pending'); });
+      return { ok: true, dup: false, id: r.id, amount: r.amount, state: r.state };
+    },
+    approveRefund: function (id) {
+      var s = get();
+      var r = hasOrder(s) ? findRefund(s.order, id) : null;
+      if (!r) return { ok: false, block: 'not-found' };
+      if (r.state === 'done') return { ok: true, dup: true, state: 'done' };
+      if (r.state === 'processing') return { ok: true, dup: true, state: 'processing' };
+      if (r.state !== 'pending') return { ok: false, block: 'state', state: r.state };
+      patch(function () { r.state = 'processing'; });
+      return { ok: true, state: 'processing' };
+    },
+    /* 渠道到账。重复通知只生效一次：已经 done 的直接返回 dup，不重复加钱。 */
+    settleRefund: function (id, channelRef) {
+      var s = get();
+      var r = hasOrder(s) ? findRefund(s.order, id) : null;
+      if (!r) return { ok: false, block: 'not-found' };
+      if (r.state === 'done') return { ok: true, dup: true, state: 'done', amount: r.amount };
+      if (r.state === 'cancelled') return { ok: false, block: 'cancelled' };
+      patch(function () {
+        r.state = 'done';
+        r.settledAt = Date.now();
+        r.channelRef = channelRef || ('HF' + String(Date.now()).slice(-10));
+      });
+      return { ok: true, dup: false, state: 'done', amount: r.amount };
+    },
+    cancelRefund: function (id) {
+      var s = get();
+      var r = hasOrder(s) ? findRefund(s.order, id) : null;
+      if (!r) return { ok: false, block: 'not-found' };
+      if (r.state === 'done') return { ok: false, block: 'settled' };
+      if (r.state === 'cancelled') return { ok: true, dup: true };
+      patch(function () { r.state = 'cancelled'; });
+      return { ok: true };
+    },
+    /* 兼容旧调用：不传 id 时操作最近一笔未结清的申请 */
+    refund: function (itemId, qty, reason) { return Store.requestRefund({ itemId: itemId, qty: qty, reason: reason }); },
+    refundApprove: function (id) {
+      var s = get();
+      var r = id ? findRefund(s.order, id) : (s.order.refunds || []).filter(function (x) { return x.state === 'pending'; }).pop();
+      return r ? Store.approveRefund(r.id) : { ok: false, block: 'not-found' };
+    },
+    refundDone: function (id) {
+      var s = get();
+      var r = id ? findRefund(s.order, id) : (s.order.refunds || []).filter(function (x) { return x.state === 'processing'; }).pop();
+      return r ? Store.settleRefund(r.id) : { ok: false, block: 'not-found' };
+    },
+    refundCancel: function (id) {
+      var s = get();
+      var r = id ? findRefund(s.order, id) : (s.order.refunds || []).filter(function (x) { return x.state === 'pending'; }).pop();
+      return r ? Store.cancelRefund(r.id) : { ok: false, block: 'not-found' };
     },
     cook: function () { patch(function (s) { s.order.status = 'ready'; s.order.cookedOff = 11; }); },
     print: function (ok) { patch(function (s) { s.order.print = ok ? 'ok' : 'fail'; }); },
@@ -428,12 +827,34 @@
     soldOut: function (id, v) {
       patch(function (s) { s.soldOut[id] = !!v; rebuildMenu(s); });
     },
+    /* 改价：只影响之后的新单，已付订单读的是快照 */
+    setPrice: function (id, cents) {
+      if (!DISH[id] || !(cents >= 0)) return false;
+      DISH[id].price = Math.round(cents);
+      SHOPS.forEach(function (sh) {
+        sh.dishes.forEach(function (d) { if (d.id === id) d.price = Math.round(cents); });
+      });
+      patch(function (s) { rebuildMenu(s); });
+      return true;
+    },
+    /* 改库存：写的是「余量初值」，已售部分不重复扣 */
+    setStock: function (id, n) {
+      if (!DISH[id]) return false;
+      patch(function (s) {
+        s.stock[id] = Math.max(0, parseInt(n, 10) || 0);
+        s.stockUsed[id] = 0;
+        rebuildMenu(s);
+      });
+      return true;
+    },
     /* 购物车：只装一家店，换店先清空。
-       暂停接单 / 休息中的店不接受加购——页面上没有按钮，这里再拦一次，
-       保证无论从哪儿调用都改不了不可售状态。 */
+       暂停接单 / 休息中的店不接受加购——页面上没有按钮，这里再拦一次。
+       售罄与超库存只拦「增加」；减少与移除永远放行，否则学生会被卡在车里出不去。 */
     cart: function (shopId, id, delta) {
-      if (shopState(shopId, get()) !== 'open') return false;
+      var s0 = get();
+      if (delta > 0 && shopState(shopId, s0) !== 'open') return false;
       var switched = false;
+      var ok = true;
       patch(function (s) {
         if (s.cart.shopId !== shopId) {
           if (s.cart.items.length) switched = true;
@@ -441,42 +862,58 @@
         }
         var it = s.cart.items.filter(function (c) { return c.id === id; })[0];
         var d = dishOf(id, s);
-        if (d && d.soldOut) return;
-        if (!it) { if (delta > 0) s.cart.items.push({ id: id, qty: delta }); return; }
+        if (!d) { ok = false; return; }
+        if (delta > 0) {
+          var have = it ? it.qty : 0;
+          if (d.soldOut || have + delta > d.stock) { ok = false; return; }
+        }
+        if (!it) {
+          if (delta > 0) s.cart.items.push({ id: id, qty: delta });
+          return;
+        }
         it.qty += delta;
         if (it.qty <= 0) s.cart.items = s.cart.items.filter(function (c) { return c.id !== id; });
       });
-      return switched;
+      return ok ? (switched ? true : false) : false;
+    },
+    /* 一键移除所有售罄行：结算页「移除售罄餐品」用它，其他餐品一件不动 */
+    dropSoldOut: function () {
+      var removed = [];
+      patch(function (s) {
+        s.cart.items = s.cart.items.filter(function (c) {
+          var d = dishOf(c.id, s);
+          if (d && d.soldOut) { removed.push(c.id); return false; }
+          return true;
+        });
+      });
+      return removed;
     },
     clearCart: function (shopId) {
       patch(function (s) { s.cart = { shopId: shopId, items: [] }; });
     },
     /* 模拟支付：唯一的提交口。不可结算时直接拒绝，不写任何订单。
-       页面上的按钮只是入口，真正的判据在这里，从任何路由进来都拦得住。 */
-    pay: function () {
+       页面上的按钮只是入口，真正的判据在 validate()，从任何路由进来都拦得住。
+       expectedTotal 是学生在支付页上看到的金额，与当前报价不一致就拒绝——
+       改价后不能悄悄按新金额扣款。 */
+    pay: function (expectedTotal) {
       var s = get();
-      var ct = cartTotals(s);
-      if (!ct.canOrder) return { ok: false, block: ct.block };
-      var n = build(0, { scenario: s.scenario });
-      n.area = s.area;
-      n.paused = Object.assign({}, s.paused);
-      n.cart = { shopId: s.cart.shopId, items: s.cart.items.slice() };
-      n.order.cart = s.cart.items.slice();
-      n.order.shopId = s.cart.shopId;
-      n.order.deliveryFee = ct.delivery;
-      n.pay = { state: 'paid', no: 'HF' + Date.now().toString().slice(-10) };
-      write(n);
-      return { ok: true };
-    },
-    refund: function (itemId, qty, reason) {
-      patch(function (s) {
-        var t = totals(s);
-        var it = t.items.filter(function (x) { return x.id === itemId; })[0];
-        s.refund = { state: 'pending', itemId: itemId, qty: qty, amount: it.price * qty, reason: reason, off: 39 };
+      var v = validate(s, expectedTotal);
+      if (!v.ok) {
+        return { ok: false, block: v.block, reason: v.info ? v.info.why : '', quote: v.ct ? v.ct.quote : null };
+      }
+      var ct = v.ct;
+      var o = makeOrder(s, ct, {});
+      s.order = o;
+      s.pay = { state: 'paid', no: 'HF' + String(Date.now()).slice(-10) };
+      /* 草稿在这里清空：已付的进了订单，购物车从零开始 */
+      s.cart = { shopId: ct.shop.id, items: [] };
+      s.step = 0;
+      s.stockUsed = s.stockUsed || {};
+      o.items.forEach(function (it) {
+        s.stockUsed[it.id] = (s.stockUsed[it.id] || 0) + it.qty;
       });
-    },
-    refundApprove: function () { patch(function (s) { s.refund.state = 'processing'; }); },
-    refundDone: function () { patch(function (s) { s.refund.state = 'done'; }); },
-    refundCancel: function () { patch(function (s) { s.refund = { state: 'none', itemId: null, qty: 0, amount: 0, reason: null, off: null }; }); }
+      write(s);
+      return { ok: true, no: o.no, paid: o.paidTotal };
+    }
   };
 })(window);

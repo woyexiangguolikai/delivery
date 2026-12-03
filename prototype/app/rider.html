@@ -177,8 +177,8 @@ function vHall() {
 
 /* ---------------- 进行中 ---------------- */
 function vTask() {
-  var o = S.order, st = o.status;
-  var mine = (me === 'A' && o.seg1.rider === 'A') || (me === 'B' && o.seg2.rider === 'B');
+  var o = S.order, st = o ? o.status : null;
+  var mine = !!o && ((me === 'A' && o.seg1.rider === 'A') || (me === 'B' && o.seg2.rider === 'B'));
 
   if (!mine) {
     UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>进行中</h1><span></span></div>';
@@ -282,7 +282,7 @@ function reportSheet() {
 /* ---------------- 收入 ---------------- */
 function vEarn() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>收入</h1><span></span></div>';
-  var o = S.order;
+  var o = S.order || { no: '—', seg1: {}, seg2: {} };
   var seg1Pay = (o.seg1.rider === 'A' && o.status !== 'seg1Claimed') ? 200 : 0;
   var seg2Pay = 0;
   var paidThis = (me === 'A' ? seg1Pay : 0);

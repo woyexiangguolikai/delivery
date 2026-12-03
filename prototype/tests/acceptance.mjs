@@ -260,7 +260,13 @@ await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, 
 console.log('\n== B. 商家暂停接单 → 学生端拦截 → 恢复后可继续 ==');
 await goto(`${BASE}/app/student.html?step=0&area=a7&flow=b#/home`);
 await click('article.shop .sv-name', '湘味小炒');
+/* #4 起演示入口的购物车是空的（已付订单和草稿分开），所以这里把菜一道道加出来；
+   断言值不变：牛肉 ×2 + 米饭 ×2 + 汤 = ¥62.00 */
+await click('#dish-beef .addbtn');
 await click('#dish-beef .step button:last-of-type');
+await click('#dish-rice .addbtn');
+await click('#dish-rice .step button:last-of-type');
+await click('#dish-soup .addbtn');
 check('B1 湘味已加购（牛肉 ×2 + 米饭 ×2 + 汤 = ¥62.00）', await has('¥62.00') && (await store('return t.subtotal')) === 6200);
 
 await goto(`${BASE}/app/merchant.html#/menu`);
@@ -318,7 +324,7 @@ check('B24 支付页出现确认按钮', await has('确认支付'));
 await click('.bar .btn', '确认支付');
 await sleep(1900);
 check('B25 恢复后支付成功', await has('支付成功'));
-check('B26 订单归属湘味且运费 ¥3', (await evaluate("Store.get().order.shopId")) === 'xiang' && (await evaluate('Store.get().order.deliveryFee')) === 300);
+check('B26 订单归属湘味且运费 ¥3', (await evaluate("Store.get().order.shopId")) === 'xiang' && (await evaluate('Store.get().order.delivery')) === 300);
 
 /* ---------------- 收尾 ---------------- */
 /* 全路由巡检：页面改动只碰学生端与商家端，但共用的 store.js 是四端同源，

@@ -211,7 +211,7 @@
 <script>
 var S, T;
 /* 首页的浏览状态：搜索词、分类、排序都只影响列表，不进订单 */
-var local = { q: '', cat: '全部', sort: 'eta', shopCat: null, payState: null, refundQty: {} };
+var local = { q: '', cat: '全部', sort: 'eta', shopCat: null, payState: null, payBlock: null, quote: null, refundQty: {} };
 
 function route() {
   var h = (location.hash || '#/home').slice(2).split('/');
@@ -287,10 +287,20 @@ function quickAdd(shopId, id) {
    演示状态的购物车是预填的（复现结算页用），不该在首页冒充用户的选择。 */
 var cartTouched = false;
 function cartChange(shopId, id, delta) {
-  var st = Store.shopState(shopId, Store.get());
+  var s0 = Store.get();
+  var st = Store.shopState(shopId, s0);
   if (st !== 'open') {
     UI.toast(st === 'paused' ? '这家店暂停接单，暂时不能加购' : '这家店休息中，暂时不能加购');
     return false;
+  }
+  /* 加购前先自己判一次售罄与余量：store 里还会再拦一次，
+     这里判是为了给出「为什么加不上」，而不是让按钮看起来点坏了 */
+  if (delta > 0) {
+    var d = Store.dishOf(id, s0);
+    if (d && d.soldOut) { UI.toast(d.name + ' 已售罄，不能加购'); return false; }
+    var have = s0.cart.shopId === shopId
+      ? ((s0.cart.items.filter(function (c) { return c.id === id; })[0] || {}).qty || 0) : 0;
+    if (d && have + delta > d.stock) { UI.toast(d.name + ' 只剩 ' + d.stock + ' 份，不能再加'); return false; }
   }
   var switched = Store.cart(shopId, id, delta);
   cartTouched = true;
@@ -319,11 +329,14 @@ function renderHomeBar() {
     ct.block === 'unreachable' ? '当前门店不配送到此楼栋' :
     ct.block === 'paused' ? '暂停接单，恢复后可继续' :
     ct.block === 'closed' ? '休息中' + (sh.opensAt ? '，' + sh.opensAt + ' 开门' : '') :
+    ct.block === 'soldout' ? '有餐品已售罄，去购物车处理' :
+    ct.block === 'stock' ? '部分餐品库存不足' :
     ct.gap > 0 ? '还差 ' + UI.money(ct.gap) + ' 起送' :
     ct.count + ' 件 · 已满足起送';
   var btn =
     ct.block === 'unreachable' ? '<button class="btn btn--ghost" onclick="pickBldg()">换楼栋</button>' :
     blocked ? '<button class="btn btn--ghost" disabled style="opacity:.5">暂不接单</button>' :
+    ct.block === 'soldout' || ct.block === 'stock' ? '<button class="btn btn--ghost" onclick="go(\'cart\')">去处理</button>' :
     ct.gap > 0 ? '<button class="btn btn--ghost" onclick="openShop(\'' + sh.id + '\')">去凑单</button>' :
     '<button class="btn btn--signal" onclick="go(\'cart\')">去结算</button>';
   box.innerHTML = '<div class="cartbar cartbar--above">' +
@@ -588,30 +601,46 @@ function vShop() {
 }
 
 /* ---------------- 结算 ---------------- */
-/* 不能提交的四种原因各自给一句话，且都不给应付报价：
-   不配送 / 暂停接单 / 休息 / 未达起送。金额只在真的能付时才算出来。 */
-function cartBlock(ct, area) {
-  if (ct.block === 'unreachable') {
-    return '<div class="errbox" style="margin-top:6px">' + UI.ic('ban', 17) +
-      '<div><b>当前门店不配送到此楼栋</b><p>' + ct.shop.name + ' 不送 ' + area.name +
-      '。已选的 ' + ct.count + ' 件餐品还在购物车里，切到可送楼栋就能继续结算。</p></div></div>';
-  }
-  if (ct.block === 'paused') {
-    return '<div class="errbox" style="margin-top:6px">' + UI.ic('ban', 17) +
-      '<div><b>' + ct.shop.name + ' 暂停接单</b><p>商家暂时不接单。已选的 ' + ct.count +
-      ' 件餐品保留，恢复营业后不用重新加购就能继续。</p></div></div>';
-  }
-  if (ct.block === 'closed') {
-    return '<div class="errbox" style="margin-top:6px">' + UI.ic('clock', 17) +
-      '<div><b>' + ct.shop.name + ' 休息中</b><p>' + (ct.shop.opensAt ? ct.shop.opensAt + ' 开门' : '今日休息') +
-      '。餐品保留在购物车，营业后可以继续结算。</p></div></div>';
-  }
-  if (ct.block === 'gap') {
-    return '<p class="hint" style="margin:8px 0 0">还差 ' + UI.money(ct.gap) + ' 起送，再加一点就能提交。</p>';
-  }
+/* 不能提交时给一句话 + 一个能立刻动手的入口：
+   不配送 → 换楼栋；暂停/休息 → 稍后重试；售罄 → 移除售罄餐品；
+   库存不足 → 去调整数量；未达起送 → 去凑单；报价变了 → 返回购物车。
+   金额只在真的能付时才叫「实付」，其余情况给的是「移除后应付」或「当前不可提交」。 */
+function blockIcon(kind) {
+  if (kind === 'paused' || kind === 'unreachable') return 'ban';
+  if (kind === 'closed') return 'clock';
+  return 'alert';
+}
+function fixBtn(info, ct) {
+  if (info.act === 'bldg') return '<button class="btn btn--sm btn--ink" onclick="pickBldg()">切换楼栋</button>';
+  if (info.act === 'dropsold') return '<button class="btn btn--sm btn--ink" onclick="dropSoldOut()">移除售罄餐品</button>';
+  if (info.act === 'shop') return '<button class="btn btn--sm btn--ink" onclick="go(\'shop/' + ct.shop.id + '\')">' + info.actLabel + '</button>';
+  if (info.act === 'home') return '<button class="btn btn--sm btn--ink" onclick="go(\'home\')">回首页</button>';
+  if (info.act === 'cart') return '<button class="btn btn--sm btn--ink" onclick="go(\'cart\')">返回购物车</button>';
   return '';
 }
+function dropSoldOut() {
+  var n = Store.dropSoldOut();
+  UI.toast(n.length ? '已移除 ' + n.length + ' 件售罄餐品，其他餐品保留' : '购物车里已经没有售罄餐品');
+  render();
+}
+function cartBlock(ct) {
+  var info = Store.blockInfo(ct);
+  /* 起送差额不是错误，是一句提示：别用红框吓人 */
+  if (ct.block === 'gap') return '<p class="hint" style="margin:8px 0 0">还差 ' + UI.money(ct.gap) + ' 起送，再加一点就能提交。</p>';
+  return '<div class="errbox" style="margin-top:6px">' + UI.ic(blockIcon(ct.block), 17) +
+    '<div><b>' + info.title + '</b><p>' + info.why + '</p></div>' + fixBtn(info, ct) + '</div>';
+}
 
+/* 费用卡只有一份模板：口径随 block 变，数字不能两处各说一套。
+   售罄时给的是「移除售罄餐品后」的账，和底栏的金额保持一致。 */
+function feeBill(sub, packing, delivery, coupon) {
+  return '<div class="card pad" style="padding-top:4px;padding-bottom:4px"><div class="bill">' +
+    '<div class="l"><span>商品</span><b>' + UI.num(sub) + '</b></div>' +
+    '<div class="l"><span>包装费</span><b>' + UI.num(packing) + '</b></div>' +
+    '<div class="l"><span>配送费' + (delivery === 0 ? '（免配送费）' : '') + '</span><b>' + UI.num(delivery) + '</b></div>' +
+    '<div class="l disc"><span>首单券</span><b>−' + UI.num(coupon) + '</b></div>' +
+    '</div></div>';
+}
 function vCart() {
   var ct = Store.cartTotals(S);
   UI.$('#bar').innerHTML = '<div class="appbar appbar--left">' +
@@ -624,18 +653,10 @@ function vCart() {
     return;
   }
   var area = Store.areaOf(S.area);
-  var soldOutInCart = ct.items.filter(function (i) { var d = Store.dishOf(i.id, S); return d && d.soldOut; });
-  /* 三种「现在不能提交」：地址不到、商家停单、本日休息。起送差额另行处理。 */
-  var stopped = ct.block === 'unreachable' || ct.block === 'paused' || ct.block === 'closed';
   /* 不配送时不渲染费用卡：那会给出一个配送费 0 元的假报价 */
   var showFees = ct.deliverable;
   UI.$('#page').innerHTML =
-    cartBlock(ct, area) +
-    (soldOutInCart.length && !stopped
-      ? '<div class="errbox" style="margin-top:6px">' + UI.ic('alert', 17) +
-        '<div><b>' + soldOutInCart.map(function (i) { return i.name; }).join('、') + ' 已售罄</b>' +
-        '<p>这一件不能再提交。移除后金额会变成 ' + UI.money(ct.total - soldOutInCart.reduce(function (a, i) { return a + i.sum; }, 0)) + '，由你确认后再付。</p></div></div>'
-      : '') +
+    cartBlock(ct) +
     '<button class="card pad" style="width:100%;text-align:left;margin-top:4px" onclick="pickBldg()">' +
       '<div style="display:flex;align-items:center;gap:10px">' + UI.ic('pin', 18) +
       '<div style="flex:1"><b style="font-size:14px">' + area.name + '</b>' +
@@ -643,42 +664,47 @@ function vCart() {
       UI.ic('chev', 16) + '</div></button>' +
     '<div class="sec-t"><h2>餐品</h2><span>' + ct.shop.name + ' · ' + ct.count + ' 件</span></div>' +
     '<div class="card" style="padding:0 16px">' + ct.items.map(function (i) {
-      var d = Store.dishOf(i.id, S);
-      var out = d && d.soldOut;
+      var out = i.soldOut;
+      var short = !out && i.qty > i.stock;
       return '<div style="display:flex;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid var(--border)">' +
         '<div style="flex:1"><b style="font-size:13.5px">' + i.name + '</b>' +
         (i.spec ? '<span class="small muted" style="margin-left:6px">' + i.spec + '</span>' : '') +
-        (out ? '<div style="margin-top:3px"><span class="tag tag--ox">已售罄</span></div>' : '') + '</div>' +
-        (out ? '<button style="font-size:11.5px;font-weight:650;color:var(--ox);border-bottom:1px solid rgba(122,30,22,.35)" onclick="cartChange(\'' + ct.shop.id + '\',\'' + i.id + '\',-' + i.qty + ')">移除</button>'
-             : '<span class="step"><button onclick="cartChange(\'' + ct.shop.id + '\',\'' + i.id + '\',-1)">−</button><span>' + i.qty + '</span><button onclick="cartChange(\'' + ct.shop.id + '\',\'' + i.id + '\',1)">+</button></span>') +
+        (out ? '<div style="margin-top:3px"><span class="tag tag--ox">已售罄</span></div>' : '') +
+        (short ? '<div style="margin-top:3px"><span class="tag tag--warn">仅剩 ' + i.stock + ' 份</span></div>' : '') +
+        '</div>' +
+        (out
+          /* 售罄只禁「增加」：移除必须放行，否则学生被卡在车里出不去 */
+          ? '<button style="font-size:11.5px;font-weight:650;color:var(--ox);border-bottom:1px solid rgba(122,30,22,.35)" onclick="cartChange(\'' + ct.shop.id + '\',\'' + i.id + '\',-' + i.qty + ')">移除</button>'
+          : '<span class="step"><button onclick="cartChange(\'' + ct.shop.id + '\',\'' + i.id + '\',-1)">−</button><span>' + i.qty + '</span><button onclick="cartChange(\'' + ct.shop.id + '\',\'' + i.id + '\',1)">+</button></span>') +
         '<span class="mono" style="width:56px;text-align:right;font-size:13px">' + UI.money(i.sum) + '</span></div>';
     }).join('') + '</div>' +
     (showFees
-      ? '<div class="sec-t"><h2>费用</h2><span>配送费按 ' + area.short + '</span></div>' +
-        '<div class="card pad" style="padding-top:4px;padding-bottom:4px"><div class="bill">' +
-          '<div class="l"><span>商品</span><b>' + UI.num(ct.subtotal) + '</b></div>' +
-          '<div class="l"><span>包装费</span><b>' + UI.num(ct.packing) + '</b></div>' +
-          '<div class="l"><span>配送费' + (ct.delivery === 0 ? '（免配送费）' : '') + '</span><b>' + UI.num(ct.delivery) + '</b></div>' +
-          '<div class="l disc"><span>首单券</span><b>−' + UI.num(ct.coupon) + '</b></div>' +
-        '</div></div>'
+      ? (ct.block === 'soldout' && ct.dropCount === 0
+        ? '<p class="hint" style="margin:12px 0 0">购物车里只有售罄的餐品，移除后购物车就空了，所以不在这里给报价。</p>'
+        : '<div class="sec-t"><h2>费用</h2><span>' + (ct.block === 'soldout' ? '移除售罄餐品后' : '配送费按 ' + area.short) + '</span></div>' +
+          feeBill(ct.block === 'soldout' ? ct.dropSub : ct.subtotal, ct.packing, ct.delivery, ct.coupon))
       : '<p class="hint" style="margin:12px 0 0">运费与应付金额要等你选到可送楼栋后再计算，现在不给出报价。</p>') +
     '<div class="card" style="margin-top:10px"><div class="row"><div class="grow"><div class="t">备注</div>' +
-      '<div class="s">' + (ct.shop.id === 'xiang' ? UI.esc(S.order.note) : '无备注') + '</div></div>' + UI.ic('chev', 16) + '</div></div>' +
-    '<p class="small muted" style="margin:16px 0 0;line-height:1.7">菜品价与配送费分开计算，优惠由平台出资，均为演示值。提交前会再校验营业状态、库存和送达范围。</p>';
+      '<div class="s">' + (ct.shop.id === 'xiang' ? UI.esc(S.note) : '无备注') + '</div></div>' + UI.ic('chev', 16) + '</div></div>' +
+    '<p class="small muted" style="margin:16px 0 0;line-height:1.7">菜品价与配送费分开计算，优惠由平台出资，均为演示值。提交前会再校验营业状态、送达范围、起送额、库存和报价。</p>';
   var label, value, action;
-  if (stopped) {
+  if (ct.block === 'unreachable') {
     /* 不配送时连金额都不给：没有可送条件就没有应付报价 */
-    label = ct.block === 'unreachable' ? '应付金额' : '当前不可提交';
-    value = ct.block === 'unreachable' ? '未报价' : UI.money(ct.quote);
-    action = ct.block === 'unreachable'
-      ? '<button class="btn btn--ink" style="flex:0 0 140px" onclick="pickBldg()">切换楼栋</button>'
-      : '<button class="btn btn--ghost" style="flex:0 0 140px;opacity:.5" disabled>暂不可提交</button>';
-  } else if (soldOutInCart.length) {
-    label = '需先移除售罄商品'; value = UI.money(ct.total);
-    action = '<button class="btn btn--ghost" style="flex:0 0 140px;opacity:.5" disabled>无法提交</button>';
-  } else if (ct.gap > 0) {
-    label = '还差 ' + UI.money(ct.gap) + ' 起送'; value = UI.money(ct.total);
-    action = '<button class="btn btn--ghost" style="flex:0 0 140px;opacity:.5" disabled>差 ' + UI.money(ct.gap) + '</button>';
+    label = '应付金额'; value = '未报价';
+    action = '<button class="btn btn--ink" style="flex:0 0 140px" onclick="pickBldg()">切换楼栋</button>';
+  } else if (ct.block === 'paused' || ct.block === 'closed') {
+    label = '当前不可提交'; value = UI.money(ct.quote);
+    action = '<button class="btn btn--ghost" style="flex:0 0 140px;opacity:.5" disabled>暂不可提交</button>';
+  } else if (ct.block === 'soldout') {
+    /* 给的是「移除后应付」，不是含售罄商品的假报价 */
+    label = '移除后应付'; value = UI.money(ct.dropQuote);
+    action = '<button class="btn btn--signal" style="flex:0 0 150px" onclick="dropSoldOut()">移除售罄餐品</button>';
+  } else if (ct.block === 'stock') {
+    label = '库存不足'; value = UI.money(ct.quote);
+    action = '<button class="btn btn--ink" style="flex:0 0 140px" onclick="go(\'shop/' + ct.shop.id + '\')">去调整数量</button>';
+  } else if (ct.block === 'gap') {
+    label = '还差 ' + UI.money(ct.gap) + ' 起送'; value = UI.money(ct.quote);
+    action = '<button class="btn btn--ink" style="flex:0 0 140px" onclick="go(\'shop/' + ct.shop.id + '\')">去凑单</button>';
   } else {
     label = '实付'; value = UI.money(ct.total);
     action = '<button class="btn btn--signal" style="flex:0 0 140px" onclick="go(\'pay\')">去支付</button>';
@@ -688,8 +714,10 @@ function vCart() {
 }
 
 /* ---------------- 支付 ---------------- */
-/* 支付页也走 cartTotals 的同一个判据：只要 block 不为 null，就没有可点的支付按钮。
-   这样从结算页、首页、或直接输入 #/pay 进来，都提交不了。 */
+/* 支付页走同一个 validate：只要 block 不为 null，就没有可点的确认按钮。
+   这样从结算页、首页、或直接输入 #/pay 进来，都提交不了。
+   进入时记下学生看到的金额（local.quote），确认支付时把这份金额交给 Store.pay()：
+   期间改过价就拒绝并说明，不会按新金额悄悄扣款。 */
 function vPay() {
   var ct = Store.cartTotals(S);
   UI.$('#bar').innerHTML = '<div class="appbar appbar--left">' +
@@ -702,7 +730,8 @@ function vPay() {
       UI.ic('check', 40) + '<div style="font-size:22px;font-weight:800;margin-top:12px">支付成功</div>' +
       '<div class="small muted" style="margin-top:6px">商家已收到新单，正在等待接单</div></div>' +
       '<div class="card" style="margin-top:24px"><div class="row"><div class="grow"><div class="t">' + S.order.no + '</div>' +
-      '<div class="s">汇付流水 ' + S.pay.no + '</div></div><span class="tag tag--jade">已支付</span></div></div>';
+      '<div class="s">汇付流水 ' + S.pay.no + ' · 实付 ' + UI.money(T.total) + '</div></div><span class="tag tag--jade">已支付</span></div></div>' +
+      '<p class="small muted" style="margin:14px 0;line-height:1.7">这一单的金额、规格和交付点已经存成快照。之后加菜、换楼、改价都不会改动它。</p>';
     UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="go(\'home\')">回首页</button>' +
       '<button class="btn btn--ink" onclick="go(\'order\')">查看订单</button></div>';
     return;
@@ -710,38 +739,27 @@ function vPay() {
 
   if (!ct.items.length) { go('home'); return; }
 
-  if (!ct.canOrder) {
-    var area = Store.areaOf(S.area);
-    var title =
-      ct.block === 'unreachable' ? '当前门店不配送到此楼栋' :
-      ct.block === 'paused' ? '商家暂停接单' :
-      ct.block === 'closed' ? '门店休息中' :
-      ct.block === 'gap' ? '还差 ' + UI.money(ct.gap) + ' 起送' : '购物车是空的';
-    var why =
-      ct.block === 'unreachable' ? ct.shop.name + ' 不送 ' + area.name + '。已选餐品保留在购物车，切到可送楼栋后可继续。' :
-      ct.block === 'paused' ? ct.shop.name + ' 现在不接单。恢复营业后不用重新加购就能继续。' :
-      ct.block === 'closed' ? (ct.shop.opensAt ? ct.shop.opensAt + ' 开门' : '今日休息') + '，餐品保留在购物车。' :
-      ct.block === 'gap' ? '再加一点就能提交，金额按当前楼栋计算。' : '回首页挑点吃的。';
-    UI.$('#page').innerHTML = '<div class="center" style="padding:26px 4px 0">' +
-      UI.ic('ban', 34) + '<div style="font-size:19px;font-weight:800;margin-top:12px">' + title + '</div>' +
-      '<div class="small muted" style="margin-top:8px;line-height:1.65;max-width:260px">' + why + '</div></div>' +
-      '<div class="card" style="margin-top:22px"><div class="row"><div class="grow"><div class="t">' + ct.shop.name +
-      ' · ' + ct.count + ' 件</div><div class="s">这一单现在没有可提交的应付金额</div></div>' +
-      '<span class="tag tag--ox">未提交</span></div></div>';
-    UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="go(\'cart\')">返回购物车</button>' +
-      (ct.block === 'unreachable' ? '<button class="btn btn--ink" onclick="pickBldg()">切换楼栋</button>' : '') + '</div>';
-    return;
-  }
+  if (local.payBlock) { payBlocked(local.payBlock, ct); return; }
+  if (!ct.canOrder) { payBlocked(Store.blockInfo(ct), ct); return; }
 
   if (local.payState === 'ready') {
+    if (local.quote == null) local.quote = ct.total;
+    var stale = ct.total !== local.quote;
     UI.$('#page').innerHTML = '<div class="center" style="padding:26px 4px 0">' +
       '<div class="small muted">实付金额</div>' +
-      '<div class="mono" style="font-size:34px;font-weight:600;letter-spacing:-.03em;margin-top:6px">' + UI.money(ct.total) + '</div>' +
+      '<div class="mono" style="font-size:34px;font-weight:600;letter-spacing:-.03em;margin-top:6px">' + UI.money(local.quote) + '</div>' +
       '<div class="small muted" style="margin-top:8px">模拟支付，不产生真实扣款</div></div>' +
-      '<div class="card" style="margin-top:22px"><div class="row"><div class="grow"><div class="t">汇付 · 模拟收银台</div>' +
+      (stale
+        ? '<div class="errbox" style="margin-top:16px">' + UI.ic('alert', 17) +
+          '<div><b>价格已变化</b><p>菜单价格刚被改过，这一单现在是 ' + UI.money(ct.total) +
+          '。确认后不会按旧金额扣款，请返回购物车重新确认。</p></div></div>'
+        : '') +
+      '<div class="card" style="margin-top:16px"><div class="row"><div class="grow"><div class="t">汇付 · 模拟收银台</div>' +
       '<div class="s">' + ct.shop.name + ' · ' + ct.count + ' 件 · 配送费 ' + (ct.delivery === 0 ? '免' : UI.money(ct.delivery)) + '</div></div><span class="tag tag--jade">演示</span></div></div>' +
-      '<p class="small muted" style="margin:16px 0;line-height:1.7">点击支付后会先显示查询中，用于演示「支付结果不明确时先查单」。重复点击只会对应一笔有效收款。</p>';
-    UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--signal" onclick="doPay()">确认支付 ' + UI.money(ct.total) + '</button></div>';
+      '<p class="small muted" style="margin:16px 0;line-height:1.7">点击支付后会先显示查询中，用于演示「支付结果不明确时先查单」。重复点击只会对应一笔有效收款；提交时会再校验营业状态、送达范围、起送额、库存和报价。</p>' +
+      '<div class="card" style="margin-bottom:8px"><div class="row"><div class="grow"><div class="t">退款与售后口径</div>' +
+      '<div class="s">拒单未履约全额退；少餐按商品实付分摊额退，包装费与配送费是否退还在本演示中固定为不退。</div></div></div></div>';
+    UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--signal" onclick="doPay()">确认支付 ' + UI.money(local.quote) + '</button></div>';
   } else if (local.payState === 'query') {
     UI.$('#page').innerHTML = '<div class="center" style="padding:40px 4px">' +
       '<div class="mono" style="font-size:13px;color:var(--ink-3)">正在向渠道查询结果…</div>' +
@@ -749,21 +767,46 @@ function vPay() {
     UI.$('#bottom').innerHTML = '';
   }
 }
+/* 付不了的时候：说清原因，并给一个能马上动手的入口（换楼栋 / 移除售罄 / 回购物车） */
+function payBlocked(info, ct) {
+  var act = '';
+  if (info.act === 'bldg') act = '<button class="btn btn--ink" onclick="pickBldg()">切换楼栋</button>';
+  else if (info.act === 'dropsold') act = '<button class="btn btn--ink" onclick="dropSoldOut()">移除售罄餐品</button>';
+  else if (info.act === 'shop') act = '<button class="btn btn--ink" onclick="go(\'shop/' + ct.shop.id + '\')">' + info.actLabel + '</button>';
+  else if (info.act === 'home') act = '<button class="btn btn--ink" onclick="go(\'home\')">回首页</button>';
+  UI.$('#page').innerHTML = '<div class="center" style="padding:26px 4px 0">' +
+    UI.ic(blockIcon(info.act === 'dropsold' ? 'soldout' : ''), 34) +
+    '<div style="font-size:19px;font-weight:800;margin-top:12px">' + info.title + '</div>' +
+    '<div class="small muted" style="margin-top:8px;line-height:1.65;max-width:270px">' + info.why + '</div></div>' +
+    '<div class="card" style="margin-top:22px"><div class="row"><div class="grow"><div class="t">' +
+    (ct.shop ? ct.shop.name : '当前这一单') + ' · ' + ct.count + ' 件</div>' +
+    '<div class="s">这一单现在没有可提交的应付金额</div></div>' +
+    '<span class="tag tag--ox">未提交</span></div></div>';
+  UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="go(\'cart\')">返回购物车</button>' + act + '</div>';
+}
 function doPay() {
-  /* 点击那一刻再判一次：页面可能已经因为暂停接单或换楼栋变得不可提交 */
+  /* 点击那一刻再判一次：页面可能已经因为暂停接单、售罄或换楼栋变得不可提交 */
   var ct = Store.cartTotals(Store.get());
   if (!ct.canOrder) {
+    local.payBlock = Store.blockInfo(ct);
     local.payState = null;
-    UI.toast('这一单现在不能提交');
     render();
     return;
   }
+  var expect = local.quote != null ? local.quote : ct.total;
   local.payState = 'query';
   vPay();
   setTimeout(function () {
-    var r = Store.pay();
-    local.payState = r.ok ? 'done' : null;
-    if (!r.ok) UI.toast('状态已变化，这一单没有提交');
+    var r = Store.pay(expect);
+    if (r.ok) {
+      local.payState = 'done';
+      local.payBlock = null;
+    } else {
+      local.payState = 'ready';
+      local.payBlock = Store.blockInfo(Object.assign({}, Store.cartTotals(Store.get()),
+        { block: r.block, quote: r.quote, seen: expect }));
+      UI.toast(r.block === 'quote' ? '价格已变化，这一单没有提交' : '这一单现在不能提交');
+    }
     render();
   }, 1400);
 }
@@ -771,10 +814,18 @@ function doPay() {
 /* ---------------- 订单列表 ---------------- */
 function vOrders() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>我的订单</h1><span></span></div>';
+  if (!Store.hasOrder(S)) {
+    UI.$('#page').innerHTML = '<div class="empty" style="padding-top:46px">' + UI.ic('receipt', 30) +
+      '<b>还没有订单</b><p>下单并支付后，这一单会出现在这里；学生、商家、站长按同一个订单号核对金额。</p>' +
+      '<button class="btn btn--ink" style="margin-top:6px" onclick="go(\'home\')">去点餐</button></div>' +
+      '<p class="small muted" style="margin:6px 2px 0;line-height:1.7">想直接看已付订单的效果：回到交付页，点「载入 36 元演示订单」。演示订单是单独入口，不会混进你现在的购物车。</p>';
+    UI.$('#bottom').innerHTML = '';
+    return;
+  }
   var st = Store.studentState(S), o = S.order;
   var isActive = ['delivered', 'received', 'rejected'].indexOf(o.status) < 0;
   var card = '<button class="card" style="width:100%;text-align:left;padding:14px 16px;margin-top:10px" onclick="go(\'order\')">' +
-    '<div style="display:flex;align-items:center;gap:8px"><b style="font-size:14px">' + Store.shopOf(o.shopId).name + '</b>' +
+    '<div style="display:flex;align-items:center;gap:8px"><b style="font-size:14px">' + o.shopName + '</b>' +
     '<span class="tag ' + (st.key === 'ship' ? 'tag--signal' : st.key === 'done' || st.key === 'got' ? 'tag--jade' : '') + '">' + st.label + '</span>' +
     '<span class="mono small muted" style="margin-left:auto">' + UI.hhmm(0) + '</span></div>' +
     '<div class="small muted" style="margin-top:7px">' + T.items.map(function (i) { return i.name + ' ×' + i.qty; }).join('、') + '</div>' +
@@ -783,7 +834,7 @@ function vOrders() {
     '<span class="mono" style="font-size:15px;font-weight:600">' + UI.money(T.total) + '</span></div></button>';
   UI.$('#page').innerHTML = '<div style="padding-top:6px">' +
     '<div class="seg2" style="margin-top:6px"><button class="on">进行中</button><button onclick="UI.toast(\'演示只保留当前这一单\')">已完成</button></div>' +
-    (isActive ? card : card) +
+    card +
     '<div class="empty" style="padding-top:34px">' + UI.ic('receipt', 30) + '<b>更早的订单在演示里省略</b>' +
     '<p>原型只保留当前这一笔，用来跨端联动；真实环境按分页加载。</p></div></div>';
   UI.$('#bottom').innerHTML = '';
@@ -800,6 +851,13 @@ function tlLine(events) {
 }
 
 function vOrder() {
+  if (!Store.hasOrder(S)) {
+    UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>订单详情</h1><span></span></div>';
+    UI.$('#page').innerHTML = '<div class="empty" style="padding-top:60px">' + UI.ic('receipt', 30) +
+      '<b>还没有订单</b><p>先点一单，这里会显示金额、规格和交付点的快照。</p></div>';
+    UI.$('#bottom').innerHTML = '';
+    return;
+  }
   var st = Store.studentState(S), o = S.order;
   UI.$('#bar').innerHTML = '<div class="appbar"><button class="icon-btn" onclick="go(\'orders\')" aria-label="返回" style="color:var(--n-ink-1)">' + UI.ic('back', 21) + '</button>' +
     '<h1 style="color:var(--n-ink-1)">订单详情</h1><button class="icon-btn" style="color:var(--n-ink-1)" onclick="UI.toast(\'演示：更多操作\')">' + UI.ic('more', 18) + '</button></div>';
@@ -833,7 +891,7 @@ function vOrder() {
     '<circle cx="240" cy="100" r="12" fill="var(--accent)" opacity=".13"/><circle cx="240" cy="100" r="7.6" fill="var(--bg)"/><circle cx="240" cy="100" r="4.2" fill="var(--accent)"/>' +
     '<path d="M292 38c-5.4 0-9.6 4.3-9.6 9.5 0 7.1 9.6 15.9 9.6 15.9s9.6-8.8 9.6-15.9c0-5.2-4.2-9.5-9.6-9.5z" fill="var(--accent)"/>' +
     '<circle cx="292" cy="48" r="3.4" fill="var(--bg)"/></svg>' +
-    '<span class="mp mp--shop">' + Store.shopOf(o.shopId).name + '</span><span class="mp mp--dest">' + o.addr.building.replace(/\s+\d+$/, '') + '</span></div>'
+    '<span class="mp mp--shop">' + o.shopName + '</span><span class="mp mp--dest">' + o.addr.building.replace(/\s+\d+$/, '') + '</span></div>'
   ) : '';
 
   UI.$('#page').innerHTML =
@@ -851,7 +909,7 @@ function vOrder() {
     '<div style="padding:0 18px">' +
     '<div style="margin-top:-14px;position:relative;z-index:2" class="rc">' +
       '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:20px 16px 0">' +
-        '<div><div style="font-size:14px;font-weight:700">' + Store.shopOf(o.shopId).name + '（' + Store.shopOf(o.shopId).sub + '）</div>' +
+        '<div><div style="font-size:14px;font-weight:700">' + o.shopName + '（' + o.shopSub + '）</div>' +
         '<div class="mono" style="font-size:11px;color:var(--ink-3);margin-top:3px">票号 ' + o.no + '</div></div>' +
         '<div class="mono" style="font-size:11px;color:var(--ink-3)">' + UI.hhmm(o.createdOff) + ' 下单</div></div>' +
       '<div style="padding:12px 16px 0">' + T.items.map(function (i) {
@@ -865,9 +923,16 @@ function vOrder() {
         '<div class="l"><span>包装费</span><b>' + UI.num(T.packing) + '</b></div>' +
         '<div class="l"><span>配送费</span><b>' + UI.num(T.delivery) + '</b></div>' +
         '<div class="l disc"><span>首单券</span><b>−' + UI.num(T.coupon) + '</b></div>' +
-        (T.refunded ? '<div class="l disc"><span>已退款</span><b>−' + UI.num(T.refunded) + '</b></div>' : '') +
       '</div>' +
-      '<div class="total"><span class="lb">实付</span><span class="vl"><small>¥</small>' + UI.num(T.total - T.refunded) + '</span></div>' +
+      /* 实付永远是付款时那一笔 36.00；退款另起一行，别混进费用明细里假装加价 */
+      '<div class="total"><span class="lb">实付</span><span class="vl"><small>¥</small>' + UI.num(T.total) + '</span></div>' +
+      (T.refunded || T.refundInFlight
+        ? '<div class="bill" style="padding:0 16px 14px">' +
+            (T.refundInFlight ? '<div class="l"><span>退款处理中（未到账）</span><b>' + UI.num(T.refundInFlight) + '</b></div>' : '') +
+            (T.refunded ? '<div class="l disc"><span>已退款</span><b>−' + UI.num(T.refunded) + '</b></div>' : '') +
+            (T.refunded ? '<div class="l"><span>实付净额</span><b>' + UI.num(T.total - T.refunded) + '</b></div>' : '') +
+          '</div>'
+        : '') +
     '</div>' +
 
     '<div class="card" style="margin-top:14px">' +
@@ -878,9 +943,7 @@ function vOrder() {
 
     '<button class="card" style="width:100%;text-align:left;margin-top:12px" onclick="go(\'refund\')">' +
       '<div class="row" style="padding:15px 16px"><div class="grow"><div class="t">售后与退款</div>' +
-      '<div class="s">' + (S.refund.state === 'none' ? '少送、漏送可按商品申请，金额受可退余额限制' :
-        S.refund.state === 'pending' ? '申请已提交，等待商家处理' :
-        S.refund.state === 'processing' ? '退款处理中，到账以支付渠道为准' : '已退款 ' + UI.money(S.refund.amount)) + '</div></div>' +
+      '<div class="s">' + refundSummary() + '</div></div>' +
       UI.ic('chev', 16) + '</div></button>' +
 
     '<p class="small muted" style="margin:14px 0 0;line-height:1.7">配送期间订单状态只显示「配送中」，不展示骑手交接过程。' +
@@ -896,70 +959,166 @@ function vOrder() {
     '</div>';
 }
 
-/* ---------------- 部分退款 ---------------- */
+/* ---------------- 售后与退款 ---------------- */
+/* 退款记录是流水，不是「当前状态」一个字段：
+   同一单可以有多笔，先退一件再退另一件，前一笔不被覆盖。
+   页面必须把「处理中」和「已退款」分开写：处理中只是占住了可退余额，钱还没出去。 */
+function refundLabel(st) {
+  return st === 'done' ? '已退款' : st === 'processing' ? '退款处理中' : st === 'pending' ? '待商家处理' : '已撤回';
+}
+function refundTag(st) {
+  return st === 'done' ? 'tag--jade' : st === 'cancelled' ? '' : 'tag--warn';
+}
+function refundSummary() {
+  var rl = (S.order && S.order.refunds) || [];
+  if (!rl.length) return '少送、漏送可按商品申请，金额受可退余额限制';
+  var live = rl.filter(function (r) { return r.state === 'pending' || r.state === 'processing'; });
+  if (live.length) return '退款处理中 ' + UI.money(live.reduce(function (a, r) { return a + r.amount; }, 0)) +
+    '，钱还没出去，到账以支付渠道为准';
+  return '已退款 ' + UI.money(T.refunded) + '，剩余可退 ' + UI.money(T.refundable);
+}
+function reservedQty(id) {
+  return ((S.order && S.order.refunds) || []).filter(function (r) {
+    return r.itemId === id && r.state !== 'cancelled';
+  }).reduce(function (a, r) { return a + r.qty; }, 0);
+}
+/* 与 store 里的切分口径一致：按这一行的实付净额累计切分，保证两笔加起来等于整行 */
+function refundAmt(it, k) {
+  var r0 = reservedQty(it.id);
+  return Math.round(it.net * (r0 + k) / it.qty) - Math.round(it.net * r0 / it.qty);
+}
 function vRefund() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--left">' +
-    '<button class="icon-btn" onclick="go(\'order\')" aria-label="返回">' + UI.ic('back', 21) + '</button><h1>申请售后</h1><span></span></div>';
+    '<button class="icon-btn" onclick="go(\'order\')" aria-label="返回">' + UI.ic('back', 21) + '</button><h1>售后与退款</h1><span></span></div>';
   UI.$('#bar').style.background = '';
   UI.$('#page').style.padding = '';
   UI.$('#tabs').style.display = 'none';
-  var r = S.refund;
-  var q = local.refundQty;
-  var sel = Object.keys(q).filter(function (k) { return q[k] > 0; });
-  var amount = sel.reduce(function (a, id) { var it = T.items.filter(function (x) { return x.id === id; })[0]; return a + it.price * q[id]; }, 0);
-  var reasons = ['少送 / 漏送', '餐品与描述不符', '包装破损', '其他'];
-  if (!local.reason) local.reason = reasons[0];
-
-  if (r.state === 'pending' || r.state === 'processing' || r.state === 'done') {
-    UI.$('#page').innerHTML = '<div style="padding:30px 18px">' +
-      '<div style="text-align:center">' + UI.ic(r.state === 'done' ? 'check' : 'clock', 36) +
-      '<div style="font-size:20px;font-weight:800;margin-top:12px">' + (r.state === 'done' ? '已退款' : r.state === 'processing' ? '退款处理中' : '已提交，等待商家处理') + '</div>' +
-      '<div class="small muted" style="margin-top:6px">' + UI.money(r.amount) + ' · ' + (r.reason || '') + '</div></div>' +
-      '<div class="card" style="margin-top:22px"><div class="row"><div class="grow"><div class="t">退款状态</div>' +
-      '<div class="s">' + (r.state === 'done' ? '已按原支付渠道退回，到账时间以渠道为准' : r.state === 'processing' ? '商家已同意，等待渠道处理' : '商家尚未处理，超时会转站长') + '</div></div>' +
-      '<span class="tag ' + (r.state === 'done' ? 'tag--jade' : 'tag--warn') + '">' + (r.state === 'done' ? '已完成' : '处理中') + '</span></div></div>' +
-      '<p class="small muted" style="margin:16px 18px;line-height:1.7">同一商品累计申请金额不超过可退余额。演示环境不产生真实退款。</p></div>';
-    UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="Store.refundCancel();go(\'order\')">返回订单</button>' +
-      (r.state === 'pending' ? '<button class="btn btn--ink" onclick="Store.refundApprove()">模拟商家同意</button>' : r.state === 'processing' ? '<button class="btn btn--signal" onclick="Store.refundDone()">模拟渠道到账</button>' : '') + '</div>';
+  if (!Store.hasOrder(S)) {
+    UI.$('#page').innerHTML = '<div class="empty" style="padding-top:60px">' + UI.ic('receipt', 30) +
+      '<b>还没有订单</b><p>有已付订单之后才能申请售后。</p></div>';
+    UI.$('#bottom').innerHTML = '';
     return;
   }
 
-  UI.$('#page').innerHTML = '<div style="padding:4px 18px 0">' +
-    '<p class="small muted" style="line-height:1.7">选择少送的商品和数量。可退余额 ' + UI.money(T.refundable) + '，含商品与包装费。</p>' +
-    '<div class="card" style="margin-top:12px;padding:0 15px">' + T.items.map(function (i) {
-      var n = q[i.id] || 0;
-      return '<div style="display:flex;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid var(--border)">' +
-        '<div style="flex:1"><b style="font-size:13.5px">' + i.name + '</b><div class="small muted" style="margin-top:2px">' + UI.money(i.price) + ' × 最多 ' + i.qty + '</div></div>' +
-        '<span class="step"><button onclick="setQ(\'' + i.id + '\',' + (n - 1) + ',' + i.qty + ')">−</button><span>' + n + '</span><button onclick="setQ(\'' + i.id + '\',' + (n + 1) + ',' + i.qty + ')">+</button></span></div>';
-    }).join('') + '</div>' +
-    '<div class="sec-t"><h2>原因</h2></div>' +
-    reasons.map(function (x) {
-      return '<button class="opt ' + (local.reason === x ? 'on' : '') + '" onclick="local.reason=\'' + x + '\';render()"><span class="rd"></span><span class="oi"><b>' + x + '</b></span></button>';
-    }).join('') +
-    '<div style="display:flex;justify-content:space-between;padding:12px 0;border-top:1px solid var(--border);margin-top:6px">' +
-      '<span style="font-size:13px;color:var(--ink-3)">本次申请</span>' +
-      '<span class="mono" style="font-size:17px;font-weight:600">' + UI.money(amount) + '</span></div>' +
-    '<p class="small muted" style="line-height:1.7">配送费是否退还在本演示中不计入。真实规则以站长确认的售后政策为准。</p></div>';
-  UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="go(\'order\')">取消</button>' +
-    '<button class="btn btn--signal" ' + (amount > 0 ? '' : 'disabled style="opacity:.5"') + ' onclick="submitRefund(' + amount + ')">提交申请</button></div>';
+  var rl = S.order.refunds || [];
+  var q = local.refundQty || {};
+  var amount = Object.keys(q).filter(function (k) { return q[k] > 0; }).reduce(function (a, id) {
+    var it = T.items.filter(function (x) { return x.id === id; })[0];
+    return it ? a + refundAmt(it, q[id]) : a;
+  }, 0);
+  var reasons = ['少送 / 漏送', '餐品与描述不符', '包装破损', '其他'];
+  if (!local.reason) local.reason = reasons[0];
+  var live = rl.filter(function (r) { return r.state === 'pending' || r.state === 'processing'; });
+  var lastLive = live[live.length - 1];
+
+  var head =
+    '<div class="card pad" style="margin-top:6px">' +
+      '<div style="display:flex;align-items:baseline;justify-content:space-between">' +
+        '<span style="font-size:11.5px;color:var(--ink-3)">可退余额</span>' +
+        '<span class="mono" style="font-size:22px;font-weight:600">' + UI.money(T.refundable) + '</span></div>' +
+      '<div class="bill" style="padding:0;margin-top:4px">' +
+        '<div class="l"><span>实付</span><b>' + UI.num(T.total) + '</b></div>' +
+        '<div class="l"><span>已退款</span><b>' + UI.num(T.refunded) + '</b></div>' +
+        '<div class="l"><span>处理中</span><b>' + UI.num(T.refundInFlight) + '</b></div>' +
+      '</div></div>';
+
+  var records = rl.length
+    ? '<div class="sec-t"><h2>退款记录</h2><span>' + rl.length + ' 笔</span></div>' +
+      '<div class="card" style="padding:0 15px">' + rl.map(function (r) {
+        return '<div style="display:flex;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid var(--border)">' +
+          '<div style="flex:1;min-width:0"><b style="font-size:13px">' + (r.itemName || '整单') + (r.qty ? ' ×' + r.qty : '') + '</b>' +
+          '<div style="margin-top:3px"><span class="tag ' + refundTag(r.state) + '">' + refundLabel(r.state) + '</span>' +
+          '<span class="small muted" style="margin-left:6px">' + (r.reason || '') + '</span></div>' +
+          '<div class="small muted" style="margin-top:3px">' +
+            (r.state === 'done' ? '已按原渠道退回 · 流水 ' + (r.channelRef || '—')
+              : r.state === 'processing' ? '渠道处理中，钱还没到账'
+              : r.state === 'pending' ? '等待商家处理，超时转站长' : '已撤回') +
+          '</div></div>' +
+          '<span class="mono" style="font-size:14px">' + UI.money(r.amount) + '</span></div>';
+      }).join('') + '</div>'
+    : '';
+
+  var apply = T.refundable > 0
+    ? '<div class="sec-t"><h2>申请售后</h2><span>按商品实付分摊额退</span></div>' +
+      '<p class="small muted" style="line-height:1.7;margin:0">可退金额不是标价：它是这道菜在实付里实际分摊到的钱（原价 − 按金额比例分摊的首单券）。</p>' +
+      '<div class="card" style="margin-top:10px;padding:0 15px">' + T.items.map(function (i) {
+        var remain = i.qty - reservedQty(i.id);
+        var n = Math.min(q[i.id] || 0, Math.max(0, remain));
+        return '<div id="rf-' + i.id + '" style="display:flex;align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid var(--border)">' +
+          '<div style="flex:1;min-width:0"><b style="font-size:13.5px">' + i.name + '</b>' +
+          '<div class="small muted" style="margin-top:2px">标价 ' + UI.money(i.price) + ' · 分摊 ' + UI.money(refundAmt(i, 0) || Math.round(i.net / i.qty)) + ' · 可退 ' + Math.max(0, remain) + ' 份</div></div>' +
+          (remain > 0
+            ? '<span class="step"><button onclick="setQ(\'' + i.id + '\',' + (n - 1) + ',' + remain + ')">−</button><span>' + n + '</span><button onclick="setQ(\'' + i.id + '\',' + (n + 1) + ',' + remain + ')">+</button></span>'
+            : '<span class="tag">已退满</span>') +
+          '</div>';
+      }).join('') + '</div>' +
+      '<div class="sec-t"><h2>原因</h2></div>' +
+      reasons.map(function (x) {
+        return '<button class="opt ' + (local.reason === x ? 'on' : '') + '" onclick="local.reason=\'' + x + '\';render()"><span class="rd"></span><span class="oi"><b>' + x + '</b></span></button>';
+      }).join('') +
+      '<div style="display:flex;justify-content:space-between;padding:12px 0;border-top:1px solid var(--border);margin-top:6px">' +
+        '<span style="font-size:13px;color:var(--ink-3)">本次申请</span>' +
+        '<span class="mono" style="font-size:17px;font-weight:600">' + UI.money(amount) + '</span></div>'
+    : '<div class="sec-t"><h2>申请售后</h2></div>' +
+      '<div class="card pad"><p class="small muted" style="margin:0;line-height:1.7">这一单的实付已经全部退完，没有可退余额。</p></div>';
+
+  var rules =
+    '<div class="sec-t"><h2>退款口径</h2><span>演示规则</span></div>' +
+    '<div class="card pad"><p class="small muted" style="margin:0;line-height:1.75">' +
+      '<b style="color:var(--ink-1)">本次测试采用的规则：</b>商家拒单且未履约，按实付全额退（商品、包装费、配送费都退，平台出的优惠同步冲销）；' +
+      '少餐部分退款只退该商品的实付分摊额，<b style="color:var(--ink-1)">包装费与配送费不退</b>；' +
+      '首单券按商品金额比例分摊，按分四舍五入，各行合计等于优惠总额。' +
+      '<br><b style="color:var(--ink-1)">待定（未获站长确认）：</b>部分退款是否退配送费、优惠券是否回收、部分退款的审批人顺序。' +
+      '这几项以站长确认的正式经营政策为准，原型不擅自定案。</p></div>';
+
+  UI.$('#page').innerHTML = '<div style="padding:2px 18px 0">' + head + records + apply + rules + '</div>';
+  UI.$('#bottom').innerHTML = '<div class="bar">' +
+    '<button class="btn btn--ghost" onclick="go(\'order\')">返回订单</button>' +
+    (lastLive && lastLive.state === 'pending'
+      ? '<button class="btn btn--ink" onclick="simApprove(\'' + lastLive.id + '\')">模拟商家同意</button>'
+      : lastLive && lastLive.state === 'processing'
+        ? '<button class="btn btn--signal" onclick="simSettle(\'' + lastLive.id + '\')">模拟渠道到账</button>'
+        : (T.refundable > 0 ? '<button class="btn btn--signal" ' + (amount > 0 ? '' : 'disabled style="opacity:.5"') + ' onclick="submitRefund()">提交申请</button>' : '')) +
+    '</div>';
 }
-function setQ(id, n, max) {
-  n = Math.max(0, Math.min(max, n));
-  local.refundQty[id] = n;
+function simApprove(id) {
+  var r = Store.approveRefund(id);
+  UI.toast(r.ok ? (r.dup ? '这一笔已经在处理中' : '商家已同意，等待渠道') : '这一笔状态已变化');
   render();
 }
-function submitRefund(amount) {
-  var sel = Object.keys(local.refundQty).filter(function (k) { return local.refundQty[k] > 0; });
+function simSettle(id) {
+  var r = Store.settleRefund(id);
+  UI.toast(r.ok ? (r.dup ? '这笔已经到账，没有重复退' : '渠道已到账，标记为已退款') : '这一笔状态已变化');
+  render();
+}
+function setQ(id, n, max) {
+  local.refundQty = local.refundQty || {};
+  local.refundQty[id] = Math.max(0, Math.min(max, n));
+  render();
+}
+function submitRefund() {
+  var q = local.refundQty || {};
+  var sel = Object.keys(q).filter(function (k) { return q[k] > 0; });
   if (!sel.length) return;
-  var id = sel[0];
-  Store.refund(id, local.refundQty[id], local.reason);
-  UI.toast('申请已提交');
+  var n = 0, amt = 0;
+  sel.forEach(function (id) {
+    var r = Store.requestRefund({ itemId: id, qty: q[id], reason: local.reason });
+    if (r.ok) { n++; amt += r.amount; }
+  });
+  local.refundQty = {};
+  UI.toast(n ? '已提交 ' + n + ' 项，合计 ' + UI.money(amt) : '这一项已经退过或超出可退数量');
   render();
 }
 
 /* ---------------- 消息 ---------------- */
 function vMsg() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>消息</h1><span></span></div>';
+  if (!Store.hasOrder(S)) {
+    UI.$('#page').innerHTML = '<div class="empty" style="padding-top:58px">' + UI.ic('msg', 30) +
+      '<b>还没有消息</b><p>下单后，接单、出餐、送达的进展会出现在这里。</p></div>';
+    UI.$('#bottom').innerHTML = '';
+    return;
+  }
   var st = Store.studentState(S), o = S.order, out = [];
   out.push({ t: 0, b: '订单已支付', p: '商家正在确认这一单，请稍候。' });
   if (o.acceptedOff != null) out.push({ t: o.acceptedOff, b: '商家已接单', p: '餐品开始制作，出餐后会交给骑手。' });
@@ -977,6 +1136,9 @@ function vMsg() {
 /* ---------------- 启动 ---------------- */
 window.addEventListener('hashchange', function () {
   local.payState = null;
+  /* 换页就丢掉上一页看到的报价：新页面的金额要重新确认一次 */
+  local.quote = null;
+  local.payBlock = null;
   local.shopCat = null;
   UI.$('#page').style.padding = '';
   UI.$('#bar').style.background = '';

@@ -112,6 +112,31 @@
   </a>
 
   <div class="sec">
+    <div class="sec-h"><h2>两个入口：点一单 / 看已付的那一单</h2><span>Issue #4 之后分开</span></div>
+    <div class="cols">
+      <div class="panel">
+        <h3>从空购物车点餐（默认入口）</h3>
+        <ul>
+          <li>打开学生端就是空的：<b>没有已付订单，也没有预填的菜</b>。</li>
+          <li>加菜 → 结算 → 模拟支付，订单在支付成功那一刻生成快照。</li>
+          <li>付完之后再加菜、换楼、换店、改菜单价格，<b>原单一个字段都不变</b>。</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <h3>载入 36 元演示订单（单独入口）</h3>
+        <ul>
+          <li>等价于 <span class="mono">app/student.html?demo=1</span>，直接进已支付那一单。</li>
+          <li>用来对四端金额、拒单全退与少餐部分退款。</li>
+          <li>它不混进你的草稿购物车；走查台用的就是这一单。</li>
+        </ul>
+        <p style="margin:12px 0 0">
+          <a href="app/student.html?demo=1#/order" style="display:inline-flex;align-items:center;height:34px;padding:0 13px;border-radius:9px;background:var(--ink-1);color:var(--on-ink);font-size:12px;font-weight:650">载入 36 元演示订单 →</a>
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
     <div class="sec-h"><h2>页面清单与 PRD 对照</h2><span id="cnt"></span></div>
     <table>
       <thead><tr><th style="width:64px">端</th><th style="width:132px">页面</th><th class="mono" style="width:150px">入口</th><th>对应 PRD 首期功能</th></tr></thead>
@@ -126,7 +151,7 @@
       <div><span class="i">02</span><div><b>手机端压到 360px</b><p>浏览器开发者工具切到 iPhone SE（375）或自定义 360×780。下单、抢单、确认送达这三个主操作必须在 360px 内可完成，不能出现横向滚动。</p></div></div>
       <div><span class="i">03</span><div><b>桌面端看后台</b><p>后台按 1280 与 1440 两档看：订单表的金额列要能对齐，右侧详情不能截断，异常工单常驻底部。缩放窗口到 1024 时表格会先挤交付点列。</p></div></div>
       <div><span class="i">04</span><div><b>重置演示</b><p>走乱了就点下面的按钮，或走进查台点「重置」。重置只清演示状态，不动任何文件。</p>
-        <p style="margin-top:8px"><button onclick="resetDemo()" style="height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--border-2);background:var(--bg);font:inherit;font-size:12px;font-weight:650;cursor:pointer">重置演示数据</button>
+        <p style="margin-top:8px"><button onclick="resetDemo()" style="height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--border-2);background:var(--bg);font:inherit;font-size:12px;font-weight:650;cursor:pointer">清空并回到首次点餐</button>
         <span id="rs" class="dim" style="margin-left:8px;font-size:11.5px"></span></p></div></div>
     </div>
   </div>
@@ -168,8 +193,9 @@
         <h3>金额只有一个真相</h3>
         <ul>
           <li>四端都从同一份 <b>totals()</b> 取数，按分计算再格式化。</li>
-          <li>商户应结 = 商品 + 包装 − 抽成；平台 = 抽成 − 首单券；配送费单列。</li>
-          <li>退款后商户应结同步扣减，账单页与详情页一致。</li>
+          <li>已付订单只读快照：商品单价、规格、交付点、包装费、配送费、优惠都是付款那一刻的值。</li>
+          <li>商户应结 = 商品 + 包装 − 抽成 − 已退冲回；平台 = 抽成 − 首单券 − 已退冲回；配送费单列。</li>
+          <li>恒等式：<b>实付 − 已退 = 商家应结 + 平台净收入 + 配送收入</b>，全退后三项都归零。</li>
         </ul>
       </div>
       <div class="panel">
@@ -190,7 +216,7 @@
         <li><b>商家端形态。</b>小程序接蓝牙小票机要走微信蓝牙接口，后台常驻与到点强提醒受限；App 能直连。取决于店里打印机型号。</li>
         <li><b>地图 Key。</b>生产环境按腾讯地图排，需要项目方账号申请 Key 并配到部署环境；原型用同尺寸示意图占位。</li>
         <li><b>兼职结算周期与全职发薪日。</b>原型按「月」演示，实际周期未定。</li>
-        <li><b>售后政策。</b>配送费是否退还、部分退款的审批人顺序，目前是「商家 → 站长兜底」的演示规则。</li>
+        <li><b>售后政策（本轮标为待定）。</b>部分退款是否退配送费、首单券是否回收、部分退款的审批人顺序都未获确认；原型按「配送费与包装费不退、优惠按金额分摊、商家 → 站长兜底」演示，页面上写明是演示规则。</li>
         <li><b>入站与取走凭据。</b>取餐码、扫码还是人工登记，未定。</li>
         <li><b>骑手端是否内嵌导航。</b>当前保持单屏只放确认动作，导航交给外部地图。</li>
       </ul>
@@ -241,9 +267,10 @@ document.getElementById('map').innerHTML = MAP.map(function(r){
 document.getElementById('cnt').textContent = MAP.length + ' 个页面';
 
 function resetDemo(){
+  /* 清空 = 回到「第一次点餐」：空购物车、无订单。演示订单请用上面的单独入口载入 */
   try{ localStorage.removeItem(Store.KEY); }catch(e){}
   Store.reset();
-  document.getElementById('rs').textContent = '已重置到第 0 步';
+  document.getElementById('rs').textContent = '已清空：空购物车、无订单';
   setTimeout(function(){ location.reload(); }, 600);
 }
 </script>

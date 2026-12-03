@@ -151,7 +151,7 @@
 <script src="assets/store.js"></script>
 <script>
 var STEPS = [
-  { t: '学生支付完成', stu: '等待商家接单。金额、票号已生成。', mer: '待接 1，倒计时开始。', rid: '大厅没有任务。', adm: '订单进入待接单，超时会计入异常。' },
+  { t: '学生支付完成', stu: '等待商家接单。金额、规格、交付点已经存成快照。', mer: '待接 1，倒计时开始。', rid: '大厅没有任务。', adm: '订单进入待接单，超时会计入异常。' },
   { t: '商家接单', stu: '状态变成「商家制作中」。', mer: '移动到制作中，小票可打印。', rid: '仍在等出餐。', adm: '待接单 → 制作中。' },
   { t: '商家出餐', stu: '「已出餐，等待取餐」。', mer: '进入待取，打印状态可见（含失败重试）。', rid: '大厅出现一段任务，计件 ¥2。', adm: '履约进度记录出餐时间。' },
   { t: '兼职 A 抢一段', stu: '状态不变，仍是已出餐。', mer: '待取，等骑手来拿。', rid: 'A 的任务：去商家取餐。', adm: '负责人变为李佳。' },
@@ -169,6 +169,9 @@ var SCEN = [
   ['refund', '部分退款处理中'],
   ['emptybill', '空账单']
 ];
+
+/* 走查台只看演示订单：没有订单就先载入预置的 36 元那一单，不让四端一起空白 */
+if (!Store.hasOrder(Store.get())) Store.goto(0);
 
 function cur() { return Store.get(); }
 
@@ -196,7 +199,9 @@ function paint() {
   setTag('t-mer', ms[0], ms[1]);
   var rt = Store.riderTask(s);
   setTag('t-rid', rt ? (rt.kind === 'seg1' ? '一段' : '二段') : '空闲', rt && rt.state === 'open' ? 'signal' : '');
-  setTag('t-adm', s.refund.state === 'pending' ? '有售后' : '汇总状态', s.refund.state === 'pending' ? 'ox' : '');
+  var rf = (s.order && s.order.refunds) || [];
+  var liveRf = rf.filter(function (r) { return r.state === 'pending' || r.state === 'processing'; }).length;
+  setTag('t-adm', liveRf ? '有售后' : '汇总状态', liveRf ? 'ox' : '');
 }
 function setTag(id, txt, kind) {
   var el = document.getElementById(id);
@@ -209,7 +214,7 @@ function setRider(w){document.getElementById('f-rid').src='app/rider.html?me='+w
 function gotoStep(n) { Store.goto(n); paint(); }
 function nextStep() { var s = cur(); if (s.step < 9) { Store.goto(s.step + 1); paint(); } }
 function prevStep() { var s = cur(); if (s.step > 0) { Store.goto(s.step - 1); paint(); } }
-function resetAll() { Store.reset(); paint(); }
+function resetAll() { Store.goto(0); paint(); }
 function setScen(x) { Store.setScenario(x); paint(); }
 
 Store.on(paint);
