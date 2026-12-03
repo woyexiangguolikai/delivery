@@ -47,9 +47,21 @@
 <script src="../assets/store.js"></script>
 <script src="../assets/ui.js"></script>
 <script>
-var S, T, sel = null;
+var S, T, O, sel = null;
 
-function route(){ return (location.hash || '#/overview').slice(2).split('/')[0] || 'overview'; }
+function route(){ return (location.hash || '#/overview').slice(2).split('?')[0].split('/')[0] || 'overview'; }
+function qno(){
+  var h = location.hash || '', i = h.indexOf('?');
+  if (i < 0) return null;
+  var m = h.slice(i + 1).match(/(?:^|&)no=([^&]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+/* 选单：优先路由里的 ?no=，其次上一次选中的单号。都不给就没有当前单，不拿末尾顶替 */
+function focusOrder(){
+  var want = qno() || sel;
+  if (want && Store.orderBy(S, want)) { Store.focus(want); sel = want; return want; }
+  return null;
+}
 
 var NAV = [
   ['运营', [['overview','总览','chart'],['orders','订单','receipt'],['dispatch','调度','nav'],['after','售后','headset']]],
@@ -59,14 +71,19 @@ var NAV = [
 ];
 
 function render(){
-  S = Store.get(); T = Store.totals(S);
+  S = Store.get();
+  focusOrder();
+  O = Store.current(S);
+  T = Store.totals(S);
   var r = route();
   UI.$('#rail').innerHTML =
     '<div class="brand"><div class="mk">云</div><div><b>云栖校区站</b><span>试点站 · 站长视图</span></div></div>' +
     '<nav>' + NAV.map(function(g){
       return '<div class="grp">' + g[0] + '</div>' + g[1].map(function(x){
-        var live = S.order && ((S.order.refunds || []).some(function (r) { return r.state === 'pending'; }));
-        var badge = (x[0]==='orders' && ((S.order && S.order.status==='paid') || live)) ? '<em>1</em>' : '';
+        var live = Store.ordersOf(S).filter(function (o) {
+          return o.status === 'paid' || (o.refunds || []).some(function (r) { return r.state === 'pending'; });
+        }).length;
+        var badge = (x[0]==='orders' && live) ? '<em>' + live + '</em>' : '';
         return '<a href="#/' + x[0] + '" class="' + (r===x[0]?'on':'') + '">' + UI.ic(x[2],15) + x[1] + badge + '</a>';
       }).join('');
     }).join('') + '</nav>' +
@@ -80,13 +97,15 @@ function render(){
   if (localStorage.getItem('dshSel')) sel = localStorage.getItem('dshSel');
 }
 function dateStr(){ var d=new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')+' 周三'; }
-function stTag(){
-  var st = Store.studentState(S);
+function stTag(o){
+  o = o || O;
+  if (!o) return '<span class="tag">—</span>';
+  var st = Store.studentState(S, o.no);
   var map = {ship:'tag--signal', done:'tag--jade', got:'tag--jade', reject:'tag--ox'};
   return '<span class="tag ' + (map[st.key]||'') + '">' + st.label + '</span>';
 }
-function orderStatusCell(){
-  var o = S.order;
+function orderStatusCell(order){
+  var o = order || O;
   if (!o) return '<span class="tag">—</span>';
   var map = {
     paid:['待接单','tag--warn'], accepted:['制作中','tag--jade'], ready:['待取','tag--jade'],
@@ -104,7 +123,8 @@ function emptyView(title, text){
 
 /* ---------------- 总览 ---------------- */
 function vOverview(){
-  if (!Store.hasOrder(S)) {
+  var list = Store.ordersOf(S);
+  if (!list.length) {
     UI.$('#view').innerHTML = '<div class="content">' +
       '<div class="kpis">' + kpi('今日单量','0','还没有订单',false) + kpi('待接单','0','—',false) +
         kpi('配送中','0','—',false) + kpi('今日实收','¥0.00','—',false) + '</div>' +
@@ -112,33 +132,41 @@ function vOverview(){
       '<div class="empty-mini" style="padding:36px">学生下单并支付后，这一单会出现在这里；订单号、实付、商户应结在四端按同一个数核对。</div></div></div>';
     return;
   }
+  /* 待接/配送中按单数数出来，不拿某一单代表全部 */
+  var nWait = list.filter(function (o) { return o.status === 'paid'; }).length;
+  var nShip = list.filter(function (o) { return ['picked','atStation','seg2Claimed','seg2Picked'].indexOf(o.status) >= 0; }).length;
+  var sumPaid = list.reduce(function (a, o) { return a + Store.totals(S, o.no).total; }, 0);
+  var sumRefund = list.reduce(function (a, o) { return a + Store.totals(S, o.no).refunded; }, 0);
+  var cur = O || list[list.length - 1];
+  var curT = Store.totals(S, cur.no);
+
   UI.$('#view').innerHTML = '<div class="content">' +
-    (S.order.status === 'paid' || S.seg2Overdue
+    (nWait
       ? '<div style="display:flex;align-items:center;gap:10px;height:40px;padding:0 13px;margin-bottom:12px;background:var(--ox-soft);border:1px solid rgba(122,30,22,.2);border-radius:10px;color:var(--ox)">' +
-        UI.ic('alert',16) + '<b style="font-size:12px">' + (S.order.status==='paid'?'1 单待接已超过 8 分':'二段无人接续超过 10 分') + '</b>' +
-        '<span style="font-size:12px;color:#6E2A22">点击查看异常订单</span>' +
-        '<a href="#/dispatch" style="margin-left:auto;font-size:12px;font-weight:650;color:var(--ox)">去调度</a></div>' : '') +
+        UI.ic('alert',16) + '<b style="font-size:12px">' + nWait + ' 单待接已超过 8 分</b>' +
+        '<span style="font-size:12px;color:#6E2A22">按单号逐笔处理</span>' +
+        '<a href="#/orders" style="margin-left:auto;font-size:12px;font-weight:650;color:var(--ox)">去订单</a></div>' : '') +
     '<div class="kpis">' +
-      kpi('今日单量','47','较昨日 +6',false) +
-      kpi('待接单', S.order.status==='paid'?'1':'0','超过 8 分自动提醒', S.order.status==='paid') +
-      kpi('配送中', ['picked','atStation','seg2Claimed','seg2Picked'].indexOf(S.order.status)>=0?'1':'0','含一段与二段',false) +
-      kpi('今日实收','¥8,412.00','退款 1 笔',false) +
+      kpi('今日单量', String(list.length), '原型只算当前这几笔', false) +
+      kpi('待接单', String(nWait), '超过 8 分自动提醒', nWait > 0) +
+      kpi('配送中', String(nShip), '含一段与二段', false) +
+      kpi('今日实收', UI.money(sumPaid - sumRefund), sumRefund ? '已退 ' + UI.money(sumRefund) : '暂无退款', false) +
     '</div>' +
     '<div class="grid2" style="margin-top:14px">' +
       '<div class="panel"><div class="panel-h"><b>今日履约</b><span class="right">12:00 前</span></div><div style="padding:14px">' +
         '<div class="kv"><span class="l">平均送达</span><b>31 分</b></div>' +
         '<div class="kv"><span class="l">准时率</span><b>92.4%</b></div>' +
         '<div class="kv"><span class="l">退款率</span><b>2.1%</b></div>' +
-        '<div class="kv"><span class="l">异常单</span><b style="color:var(--ox)">' + (S.order.status==='paid'?1:0) + '</b></div>' +
+        '<div class="kv"><span class="l">异常单</span><b style="color:var(--ox)">' + nWait + '</b></div>' +
       '</div></div>' +
-      '<div class="panel"><div class="panel-h"><b>当前这一单</b><span class="right">' + S.order.no + '</span></div><div style="padding:14px">' +
-        '<div style="display:flex;align-items:center;gap:9px;margin-bottom:10px">' + orderStatusCell() + stTag() + '</div>' +
-        '<div class="kv"><span class="l">学生</span><b>' + S.order.addr.name + ' · ' + S.order.addr.building + '</b></div>' +
-        '<div class="kv"><span class="l">实付</span><b>' + UI.money(T.total) + '</b></div>' +
-        '<div class="kv"><span class="l">商户应结</span><b>' + UI.money(T.merchant) + '</b></div>' +
-        (T.refundInFlight ? '<div class="kv"><span class="l">退款处理中</span><b>' + UI.money(T.refundInFlight) + '</b></div>' : '') +
-        (T.refunded ? '<div class="kv"><span class="l">已退款</span><b>' + UI.money(T.refunded) + '</b></div>' : '') +
-        '<div style="margin-top:12px"><a href="#/orders" class="btn btn--sm btn--ink">打开订单</a></div>' +
+      '<div class="panel"><div class="panel-h"><b>当前这一单</b><span class="right">' + cur.no + '</span></div><div style="padding:14px">' +
+        '<div style="display:flex;align-items:center;gap:9px;margin-bottom:10px">' + orderStatusCell(cur) + stTag(cur) + '</div>' +
+        '<div class="kv"><span class="l">学生</span><b>' + cur.addr.name + ' · ' + cur.addr.building + '</b></div>' +
+        '<div class="kv"><span class="l">实付</span><b>' + UI.money(curT.total) + '</b></div>' +
+        '<div class="kv"><span class="l">商户应结</span><b>' + UI.money(curT.merchant) + '</b></div>' +
+        (curT.refundInFlight ? '<div class="kv"><span class="l">退款处理中</span><b>' + UI.money(curT.refundInFlight) + '</b></div>' : '') +
+        (curT.refunded ? '<div class="kv"><span class="l">已退款</span><b>' + UI.money(curT.refunded) + '</b></div>' : '') +
+        '<div style="margin-top:12px"><a href="#/orders?no=' + encodeURIComponent(cur.no) + '" class="btn btn--sm btn--ink">打开订单</a></div>' +
       '</div></div>' +
     '</div>' +
     '<div class="panel" style="margin-top:14px"><div class="panel-h"><b>今日分时单量</b><span class="right">11:00–13:00 为午高峰</span></div>' +
@@ -158,101 +186,112 @@ function bars(){
 }
 
 /* ---------------- 订单 ---------------- */
+/* 表里就是真实的那几笔，按单号点开选中。不再混演示假单——假单点开是空的，等于串单。 */
 function vOrders(){
-  if (!Store.hasOrder(S)) {
+  var list = Store.ordersOf(S);
+  if (!list.length) {
     UI.$('#view').innerHTML = emptyView('订单', '今天还没有订单。学生下单并支付后，这里会出现可按同一单号核对的金额。');
     return;
   }
-  var rows = [
-    {no:S.order.no, t:UI.hhmm(0), addr:S.order.addr.building, shop:'湘味小炒', st:orderStatusCell(), rider:S.order.seg2.rider?Store.RIDERS[S.order.seg2.rider].name:(S.order.seg1.rider?Store.RIDERS.A.name:'待分配'), amt:T.total, cur:true},
-    {no:'A7-1202-0185', t:'12:09', addr:'3 号楼 1 单元', shop:'麦香早餐', st:'<span class="tag tag--jade">制作中</span>', rider:'待分配', amt:2150},
-    {no:'A7-1202-0184', t:'12:04', addr:'11 号楼 3 单元', shop:'湘味小炒', st:'<span class="tag tag--warn">待接单</span>', rider:'待分配', amt:4800, bad:'超时 8:12'},
-    {no:'A7-1202-0183', t:'12:02', addr:'5 号楼 2 单元', shop:'川味小面', st:'<span class="tag tag--ox">已拒单</span>', rider:'待分配', amt:2700},
-    {no:'A7-1202-0182', t:'11:58', addr:'7 号楼 1 单元', shop:'湘味小炒', st:'<span class="tag tag--jade">已送达</span>', rider:'李佳', amt:3200},
-    {no:'A7-1202-0181', t:'11:52', addr:'9 号楼 2 单元', shop:'麦香早餐', st:'<span class="tag tag--jade">已送达</span>', rider:'李佳', amt:1800},
-    {no:'A7-1202-0180', t:'11:47', addr:'3 号楼 2 单元', shop:'川味小面', st:'<span class="tag tag--jade">已送达</span>', rider:'王明远', amt:4150},
-    {no:'A7-1202-0179', t:'11:41', addr:'11 号楼 1 单元', shop:'湘味小炒', st:'<span class="tag tag--jade">已送达</span>', rider:'王明远', amt:2900}
-  ];
-  var nWait = S.order.status === 'paid' ? 1 : 0;
-  var nShip = ['picked','atStation','seg2Claimed','seg2Picked'].indexOf(S.order.status) >= 0 ? 1 : 0;
+  var cur = O || list[0];
+  var curT = Store.totals(S, cur.no);
+  var rows = list.map(function (o) {
+    var t = Store.totals(S, o.no);
+    return {
+      no: o.no, addr: o.addr.building, shop: o.shopName,
+      st: orderStatusCell(o), rider: o.seg2.rider ? Store.RIDERS[o.seg2.rider].name : (o.seg1.rider ? Store.RIDERS.A.name : '待分配'),
+      amt: t.total, refunded: t.refunded, cur: o.no === cur.no
+    };
+  });
+  var nWait = list.filter(function (o) { return o.status === 'paid'; }).length;
+  var nShip = list.filter(function (o) { return ['picked','atStation','seg2Claimed','seg2Picked'].indexOf(o.status) >= 0; }).length;
   UI.$('#view').innerHTML = '<div class="content content--split">' +
     '<div style="display:flex;flex-direction:column;min-height:0;gap:12px">' +
-      '<div class="tabs" style="margin:0"><button class="on">全部 47</button><button>待接 ' + nWait + '</button><button>配送中 ' + nShip + '</button><button>已送达 27</button><button>异常 1</button></div>' +
+      '<div class="tabs" style="margin:0"><button class="on">全部 ' + list.length + '</button><button>待接 ' + nWait + '</button><button>配送中 ' + nShip + '</button></div>' +
       '<div class="panel" style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden">' +
         '<div style="flex:1;min-height:0;overflow:auto">' +
-        '<table class="tbl"><colgroup><col style="width:140px"><col><col style="width:120px"><col style="width:100px"><col style="width:90px"><col style="width:88px"></colgroup>' +
+        '<table class="tbl"><colgroup><col style="width:150px"><col><col style="width:120px"><col style="width:100px"><col style="width:90px"><col style="width:88px"></colgroup>' +
         '<thead><tr><th>单号 / 下单</th><th>交付点</th><th>商家</th><th>状态</th><th>骑手</th><th class="r">实付</th></tr></thead><tbody>' +
         rows.map(function(r){
-          return '<tr class="' + (r.cur?'sel':'') + '" onclick="UI.toast(\'演示：选中 ' + r.no + '\')" style="' + (r.bad?'background:rgba(122,30,22,.045)':'') + '">' +
-            '<td><div class="no">' + r.no.slice(-4) + '</div><div class="sub">' + r.t + '</div></td>' +
+          return '<tr class="' + (r.cur?'sel':'') + '" onclick="selectOrder(\'' + r.no + '\')">' +
+            '<td><div class="no">' + r.no.slice(-4) + '</div><div class="sub">' + r.no + '</div></td>' +
             '<td>' + r.addr + '</td><td>' + r.shop + '</td>' +
-            '<td>' + r.st + '<div class="sub" style="' + (r.bad?'color:var(--ox)':'') + '">' + (r.bad||'') + '</div></td>' +
+            '<td>' + r.st + (r.refunded ? '<div class="sub">已退 ' + UI.num(r.refunded) + '</div>' : '') + '</td>' +
             '<td>' + r.rider + '</td><td class="r">' + UI.num(r.amt) + '</td></tr>';
         }).join('') + '</tbody></table></div>' +
         '<div style="flex:none;height:40px;padding:0 12px;display:flex;align-items:center;gap:8px;border-top:1px solid var(--border);font-size:11px;color:var(--ink-3)">' +
-          '<span>第 1–8 条，共 47 条</span>' +
-          '<span style="margin-left:auto;display:flex;gap:3px">' +
-          [1,2,3,4,5].map(function(n){return '<button style="min-width:24px;height:24px;border-radius:6px;font-family:var(--mono);font-size:11px;' + (n===1?'background:var(--ink-1);color:var(--on-ink)':'color:var(--ink-2)') + '">' + n + '</button>';}).join('') +
-          '</span></div>' +
+          '<span>共 ' + list.length + ' 条 · 按单号点开</span>' +
+          '<span style="margin-left:auto">点一行切换右侧详情</span></div>' +
       '</div>' +
     '</div>' +
     '<aside class="panel" style="display:flex;flex-direction:column;min-height:0;overflow:hidden">' +
-      '<div style="padding:14px 14px 0"><div style="display:flex;align-items:center;gap:8px"><b class="mono" style="font-size:14px">' + S.order.no.slice(-4) + '</b>' + orderStatusCell() +
+      '<div style="padding:14px 14px 0"><div style="display:flex;align-items:center;gap:8px"><b class="mono" style="font-size:14px">' + cur.no + '</b>' + orderStatusCell(cur) +
         '<button class="btn btn--sm btn--ghost" style="margin-left:auto" onclick="UI.toast(\'取餐后改派需登记交接人\')">改派</button></div>' +
-        '<div class="mono" style="font-size:11px;color:var(--ink-3);margin-top:4px">' + S.order.no + ' · 已支付</div></div>' +
+        '<div class="mono" style="font-size:11px;color:var(--ink-3);margin-top:4px">支付流水 ' + (cur.payNo || '—') + '</div></div>' +
       '<div style="flex:1;overflow:auto;padding:0 14px">' +
         '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)"><div style="font-size:11px;letter-spacing:.08em;color:var(--ink-3);font-weight:650;margin-bottom:6px">学生与交付</div>' +
-          '<div class="kv"><span class="l">' + S.order.addr.name + '</span><b>138****6621</b></div>' +
-          '<div class="kv"><span class="l">' + S.order.addr.building + '</span><b>' + S.order.addr.point + '</b></div></div>' +
+          '<div class="kv"><span class="l">' + cur.addr.name + '</span><b>138****6621</b></div>' +
+          '<div class="kv"><span class="l">' + cur.addr.building + '</span><b>' + cur.addr.point + '</b></div></div>' +
         '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)"><div style="font-size:11px;letter-spacing:.08em;color:var(--ink-3);font-weight:650;margin-bottom:6px">履约（汇总）</div>' +
-          '<div class="kv"><span class="l">商家出餐</span><b>' + (S.order.cookedOff!=null?UI.hhmm(S.order.cookedOff):'—') + '</b></div>' +
-          '<div class="kv"><span class="l">骑手取餐</span><b>' + (S.order.seg1.pickedOff!=null?UI.hhmm(S.order.seg1.pickedOff):'—') + '</b></div>' +
-          '<div class="kv"><span class="l">当前负责人</span><b>' + (S.order.seg2.rider?Store.RIDERS[S.order.seg2.rider].name:S.order.seg1.rider?Store.RIDERS.A.name:'待分配') + '</b></div>' +
+          '<div class="kv"><span class="l">商家出餐</span><b>' + (cur.cookedOff!=null?UI.hhmm(cur.cookedOff):'—') + '</b></div>' +
+          '<div class="kv"><span class="l">骑手取餐</span><b>' + (cur.seg1.pickedOff!=null?UI.hhmm(cur.seg1.pickedOff):'—') + '</b></div>' +
+          '<div class="kv"><span class="l">当前负责人</span><b>' + (cur.seg2.rider?Store.RIDERS[cur.seg2.rider].name:cur.seg1.rider?Store.RIDERS.A.name:'待分配') + '</b></div>' +
           '<p class="hint" style="margin-top:8px">段次与中转节点不在本视图展开，只在骑手端与薪酬核算出现。</p></div>' +
         '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)"><div style="font-size:11px;letter-spacing:.08em;color:var(--ink-3);font-weight:650;margin-bottom:6px">金额</div>' +
-          '<div class="kv"><span class="l">学生实付</span><b>' + UI.money(T.total) + '</b></div>' +
-          '<div class="kv"><span class="l">商户应结</span><b>' + UI.money(T.merchant) + '</b></div>' +
-          '<div class="kv"><span class="l">平台服务费</span><b>' + UI.money(T.platform) + '</b></div>' +
-          '<div class="kv"><span class="l">配送费</span><b>' + UI.money(T.delivery) + '</b></div>' +
-          '<p class="hint" style="margin-top:8px">首单券 ¥5.00 由平台出资，已在服务费中扣除。</p></div>' +
+          '<div class="kv"><span class="l">学生实付</span><b>' + UI.money(curT.total) + '</b></div>' +
+          '<div class="kv"><span class="l">商户应结</span><b>' + UI.money(curT.merchant) + '</b></div>' +
+          '<div class="kv"><span class="l">平台服务费</span><b>' + UI.money(curT.platform) + '</b></div>' +
+          '<div class="kv"><span class="l">配送费</span><b>' + UI.money(curT.deliveryRevenue) + '</b></div>' +
+          (curT.refunded ? '<div class="kv"><span class="l">已退款</span><b>−' + UI.money(curT.refunded) + '</b></div>' : '') +
+          '<p class="hint" style="margin-top:8px">首单券 ¥5.00 由平台出资，已在服务费中扣除。只看这一单，不合并其他单。</p></div>' +
       '</div>' +
       '<div style="padding:10px 14px 12px;border-top:1px solid var(--border);background:var(--inset)">' +
-        '<div style="font-size:11px;color:var(--ink-3);font-weight:650;letter-spacing:.08em;margin-bottom:6px">异常工单 1</div>' +
-        '<div style="display:flex;align-items:center;gap:8px"><div style="flex:1"><b style="font-size:12px">学生反馈少一份米饭</b>' +
-        '<div style="font-size:11px;color:#6E2A22;margin-top:2px">待处理</div></div>' +
-        '<a href="#/after" class="btn btn--sm btn--ghost">处理</a></div></div>' +
+        '<div style="font-size:11px;color:var(--ink-3);font-weight:650;letter-spacing:.08em;margin-bottom:6px">售后</div>' +
+        '<div style="display:flex;align-items:center;gap:8px"><div style="flex:1"><b style="font-size:12px">' +
+        ((cur.refunds || []).length ? (cur.refunds.length + ' 笔退款记录') : '这一单没有退款') + '</b>' +
+        '<div style="font-size:11px;color:var(--ink-3);margin-top:2px">按单号追溯</div></div>' +
+        '<a href="#/after?no=' + encodeURIComponent(cur.no) + '" class="btn btn--sm btn--ghost">处理</a></div></div>' +
     '</aside></div>';
+}
+function selectOrder(no){
+  sel = no;
+  Store.focus(no);
+  location.hash = '#/orders?no=' + encodeURIComponent(no);
+  render();
 }
 
 /* ---------------- 调度 ---------------- */
 function vDispatch(){
-  if (!Store.hasOrder(S)) {
+  var list = Store.ordersOf(S);
+  if (!list.length) {
     UI.$('#view').innerHTML = emptyView('调度', '当前没有订单，也就没有待处理的异常。');
     return;
   }
-  var over = S.order.status === 'paid' || S.order.status === 'atStation';
+  /* 异常按单号逐条列出：两单都卡住时两单都在，不会只看到一笔 */
+  var over = list.filter(function (o) { return o.status === 'paid' || o.status === 'atStation'; });
+  var cur = O || list[0];
   UI.$('#view').innerHTML = '<div class="content"><div class="grid2">' +
-    '<div class="panel"><div class="panel-h"><b>待处理异常</b><span class="right">' + (over?1:0) + ' 条</span></div><div style="padding:6px 14px 14px">' +
-      (over
-        ? '<div class="ghost-row"><span class="flag">' + UI.ic('alert',13) + '超时</span><div class="g"><b>' + S.order.no + '</b>' +
-          '<div class="s">' + (S.order.status==='paid'?'商家 8 分未接单':'二段无人接续 10 分') + ' · ' + S.order.addr.building + '</div></div>' +
-          '<button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：联系商家\')">联系</button>' +
-          '<button class="btn btn--sm btn--ink" onclick="UI.toast(\'已放回任务池，等待骑手抢单\')">放回任务池</button></div>'
+    '<div class="panel"><div class="panel-h"><b>待处理异常</b><span class="right">' + over.length + ' 条</span></div><div style="padding:6px 14px 14px">' +
+      (over.length
+        ? over.map(function (o) {
+            return '<div class="ghost-row"><span class="flag">' + UI.ic('alert',13) + '超时</span><div class="g"><b>' + o.no + '</b>' +
+              '<div class="s">' + (o.status==='paid'?'商家 8 分未接单':'二段无人接续 10 分') + ' · ' + o.addr.building + '</div></div>' +
+              '<button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：联系商家\')">联系</button>' +
+              '<button class="btn btn--sm btn--ink" onclick="selectOrder(\'' + o.no + '\')">看单</button></div>';
+          }).join('')
         : '<div class="empty-mini">当前没有待处理异常。超时未接、无人接续、骑手上报都会进入这里。</div>') +
-      '<div class="ghost-row"><span class="flag" style="color:var(--amber)">' + UI.ic('clock',13) + '提醒</span><div class="g"><b>A7-1202-0178</b>' +
-        '<div class="s">出餐慢 12 分 · 湘味小炒</div></div><button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：已提醒商家\')">提醒</button></div>' +
     '</div></div>' +
     '<div class="panel"><div class="panel-h"><b>改派</b><span class="right">取餐后需登记交接</span></div><div style="padding:14px">' +
-      '<div class="kv"><span class="l">当前单</span><b>' + S.order.no + '</b></div>' +
-      '<div class="kv"><span class="l">当前负责人</span><b>' + (S.order.seg2.rider?Store.RIDERS[S.order.seg2.rider].name:'待分配') + '</b></div>' +
-      '<div class="kv"><span class="l">是否已取餐</span><b>' + (S.order.seg1.pickedOff!=null?'已取餐':'未取餐') + '</b></div>' +
+      '<div class="kv"><span class="l">当前单</span><b>' + cur.no + '</b></div>' +
+      '<div class="kv"><span class="l">当前负责人</span><b>' + (cur.seg2.rider?Store.RIDERS[cur.seg2.rider].name:'待分配') + '</b></div>' +
+      '<div class="kv"><span class="l">是否已取餐</span><b>' + (cur.seg1.pickedOff!=null?'已取餐':'未取餐') + '</b></div>' +
       '<div class="form-grid" style="margin-top:12px"><div class="field"><label>交接人</label><input value="王明远"></div>' +
-      '<div class="field"><label>交接时间</label><input value="' + UI.hhmm(S.order.seg1.pickedOff||0) + '"></div></div>' +
+      '<div class="field"><label>交接时间</label><input value="' + UI.hhmm(cur.seg1.pickedOff||0) + '"></div></div>' +
       '<div class="form-grid" style="margin-top:10px"><div class="field"><label>实物位置</label><input value="3 号楼架空层驿站"></div>' +
       '<div class="field"><label>经办人</label><input value="陈立"></div></div>' +
       '<div style="display:flex;gap:8px;margin-top:12px"><button class="btn btn--sm btn--ghost" style="flex:1" onclick="UI.toast(\'演示：已记录\')">仅记录</button>' +
       '<button class="btn btn--sm btn--ink" style="flex:1" onclick="UI.toast(\'已改派，审计记录已写入\')">确认改派</button></div>' +
-      '<p class="hint" style="margin-top:10px">未取餐可直接放回任务池；已取餐必须填写交接人与实物位置。</p>' +
+      '<p class="hint" style="margin-top:10px">改派只作用于「当前单」这一笔（' + cur.no + '）。未取餐可直接放回任务池；已取餐必须填写交接人与实物位置。</p>' +
     '</div></div>' +
   '</div></div>';
 }
@@ -264,43 +303,69 @@ function rfLabel(st){
   return st === 'done' ? '已退款' : st === 'processing' ? '退款处理中' : st === 'pending' ? '待商家处理' : '已撤回';
 }
 function vAfter(){
-  var rl = (S.order && S.order.refunds) || [];
+  var list = Store.ordersOf(S);
+  var rows = [];
+  list.forEach(function (o) {
+    (o.refunds || []).forEach(function (r) { rows.push({ o: o, r: r }); });
+  });
+  var cur = O || list[0] || null;
+  var curT = cur ? Store.totals(S, cur.no) : null;
+
+  /* 逐单一行：哪一单退了多少、还剩多少，一眼能对上，不会把两单的钱混在一起 */
+  var perOrder = list.map(function (o) {
+    var t = Store.totals(S, o.no);
+    return '<div class="ghost-row"><div class="g"><b>' + o.no + ' · ' + o.shopName + '</b>' +
+      '<div class="s">实付 ' + UI.money(t.total) + ' · 已退 ' + UI.money(t.refunded) +
+      (t.refundInFlight ? ' · 处理中 ' + UI.money(t.refundInFlight) : '') +
+      ' · 商家 ' + UI.money(t.merchant) + ' · 平台 ' + UI.money(t.platform) + ' · 配送 ' + UI.money(t.deliveryRevenue) + '</div></div>' +
+      '<span class="tag ' + (t.refunded >= t.total && t.total ? 'tag--ox' : 'tag--jade') + '">' +
+      (t.refunded >= t.total && t.total ? '已全退' : t.refunded ? '部分退' : '无退款') + '</span></div>';
+  }).join('');
+
   UI.$('#view').innerHTML = '<div class="content"><div class="panel">' +
     '<div class="panel-h"><b>售后工单</b><span class="right">按原单可追溯</span></div>' +
-    (rl.length
-      ? '<div style="padding:6px 14px 12px">' + rl.map(function(r){
-          return '<div class="ghost-row"><div class="g"><b>' + (S.order.no) + ' · ' + (r.itemName || '整单拒单') + (r.qty ? ' ×' + r.qty : '') + '</b>' +
+    (rows.length
+      ? '<div style="padding:6px 14px 12px">' + rows.map(function (x) {
+          var r = x.r;
+          return '<div class="ghost-row"><div class="g"><b>' + x.o.no + ' · ' + (r.itemName || '整单拒单') + (r.qty ? ' ×' + r.qty : '') + '</b>' +
             '<div class="s">' + (r.reason || '') + ' · 申请 ' + UI.money(r.amount) + ' · 冲回本店 ' + UI.money(r.merchantClaw) + '、平台 ' + UI.money(r.platformClaw) + '</div></div>' +
             '<span class="tag ' + (r.state==='done'?'tag--jade':'tag--warn') + '">' + rfLabel(r.state) + '</span>' +
-            '<button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：打开原单\')">原单</button></div>';
+            '<button class="btn btn--sm btn--ghost" onclick="selectOrder(\'' + x.o.no + '\')">原单</button></div>';
         }).join('') +
-        '<div class="kv" style="margin-top:8px"><span class="l">实付</span><b>' + UI.money(T.total) + '</b></div>' +
-        '<div class="kv"><span class="l">已退款（累计）</span><b>' + UI.money(T.refunded) + '</b></div>' +
-        '<div class="kv"><span class="l">处理中（钱还没出去）</span><b>' + UI.money(T.refundInFlight) + '</b></div>' +
-        '<div class="kv"><span class="l">剩余可退</span><b>' + UI.money(T.refundable) + '</b></div>' +
+        (curT
+          ? '<div class="kv" style="margin-top:8px"><span class="l">当前单（' + cur.no + '）实付</span><b>' + UI.money(curT.total) + '</b></div>' +
+            '<div class="kv"><span class="l">这一单已退款（累计）</span><b>' + UI.money(curT.refunded) + '</b></div>' +
+            '<div class="kv"><span class="l">这一单处理中（钱还没出去）</span><b>' + UI.money(curT.refundInFlight) + '</b></div>' +
+            '<div class="kv"><span class="l">这一单剩余可退</span><b>' + UI.money(curT.refundable) + '</b></div>'
+          : '') +
         '<div class="kv"><span class="l">配送费处理</span><b>部分退款不退（演示规则）</b></div>' +
         '<div class="kv"><span class="l">审批人</span><b>商家 → 站长兜底</b></div>' +
-        '<p class="hint" style="margin-top:10px">同一商品累计申请不超过可退余额。重复的成功回调只生效一次；回退失败会进入待处理队列，不重复执行。</p></div>'
+        '<p class="hint" style="margin-top:10px">同一商品累计申请不超过该单可退余额。重复的成功回调只生效一次；退款记在原单上，不跨单。</p></div>'
       : '<div class="empty-mini">当前没有售后工单。学生提交少送、漏送后会出现在这里。</div>') +
     '</div>' +
-    (rl.length
+    '<div class="panel" style="margin-top:14px"><div class="panel-h"><b>逐单分账</b><span class="right">每单各自守恒</span></div>' +
+      '<div style="padding:6px 14px 12px">' + (perOrder || '<div class="empty-mini">没有订单。</div>') + '</div></div>' +
+    (curT
       ? '<div class="panel" style="margin-top:14px"><div class="panel-h"><b>金额对照</b><span class="right">实付 − 已退 = 商家 + 平台 + 配送</span></div>' +
         '<div style="padding:14px">' +
-          '<div class="kv"><span class="l">学生实付</span><b>' + UI.money(T.total) + '</b></div>' +
-          '<div class="kv"><span class="l">已退款</span><b>' + UI.money(T.refunded) + '</b></div>' +
-          '<div class="kv"><span class="l">商家应结</span><b>' + UI.money(T.merchant) + '</b></div>' +
-          '<div class="kv"><span class="l">平台净收入</span><b>' + UI.money(T.platform) + '</b></div>' +
-          '<div class="kv"><span class="l">配送收入</span><b>' + UI.money(T.deliveryRevenue) + '</b></div>' +
-          '<div class="kv"><span class="l">三项合计</span><b>' + UI.money(T.balance) + '</b></div>' +
-          '<p class="hint" style="margin-top:10px">三项合计 ' + UI.money(T.balance) + ' 应等于实付减已退 ' + UI.money(T.total - T.refunded) + '。不等就是账错了。</p>' +
+          '<div class="kv"><span class="l">学生实付（' + cur.no + '）</span><b>' + UI.money(curT.total) + '</b></div>' +
+          '<div class="kv"><span class="l">已退款</span><b>' + UI.money(curT.refunded) + '</b></div>' +
+          '<div class="kv"><span class="l">商家应结</span><b>' + UI.money(curT.merchant) + '</b></div>' +
+          '<div class="kv"><span class="l">平台净收入</span><b>' + UI.money(curT.platform) + '</b></div>' +
+          '<div class="kv"><span class="l">配送收入</span><b>' + UI.money(curT.deliveryRevenue) + '</b></div>' +
+          '<div class="kv"><span class="l">三项合计</span><b>' + UI.money(curT.balance) + '</b></div>' +
+          '<p class="hint" style="margin-top:10px">三项合计 ' + UI.money(curT.balance) + ' 应等于实付减已退 ' + UI.money(curT.total - curT.refunded) + '。不等就是账错了。</p>' +
         '</div></div>'
       : '') +
   '</div>';
 }
 
 /* ---------------- 财务 ---------------- */
+/* 逐单一行 + 合计：每单自己的流水、实收、三笔分账、退款冲回。
+   合计是加出来的，任何一单漏算或重复都会让合计不等于各单之和。 */
 function vFinance(){
-  if (!Store.hasOrder(S)) {
+  var list = Store.ordersOf(S);
+  if (!list.length) {
     UI.$('#view').innerHTML = '<div class="content">' +
       '<div class="kpis">' + kpi('今日实收','¥0.00','还没有订单',false) + kpi('分账成功','¥0.00','—',false) +
         kpi('待结算','¥0.00','T+1',false) + kpi('差异','¥0.00','可解释',false) + '</div>' +
@@ -308,31 +373,55 @@ function vFinance(){
       '<div class="empty-mini" style="padding:36px">学生支付成功后，这里会出现渠道流水、三笔分账与退款冲回。</div></div></div>';
     return;
   }
-  var fee = Math.round(T.total * 0.006);
-  var net = T.total - fee;
+  var cur = O || list[0];
+  var curT = Store.totals(S, cur.no);
+  var tot = list.reduce(function (a, o) {
+    var t = Store.totals(S, o.no);
+    a.paid += t.total; a.refunded += t.refunded; a.inFlight += t.refundInFlight;
+    a.merchant += t.merchant; a.platform += t.platform; a.delivery += t.deliveryRevenue;
+    a.fee += Math.round(t.total * 0.006);
+    return a;
+  }, { paid: 0, refunded: 0, inFlight: 0, merchant: 0, platform: 0, delivery: 0, fee: 0 });
+  var curFee = Math.round(curT.total * 0.006);
+
   UI.$('#view').innerHTML = '<div class="content">' +
-    '<div class="kpis">' + kpi('今日实收','¥8,412.00','支付成功 47 笔',false) +
-      kpi('分账成功','¥8,109.20','送达触发',false) + kpi('待结算','¥302.80','T+1',false) +
+    '<div class="kpis">' + kpi('今日实收', UI.money(tot.paid), '支付成功 ' + list.length + ' 笔', false) +
+      kpi('分账合计', UI.money(tot.merchant + tot.platform + tot.delivery), '退款后余额', false) +
+      kpi('已退款', UI.money(tot.refunded), tot.inFlight ? '另有处理中 ' + UI.money(tot.inFlight) : '无处理中', false) +
       kpi('差异','¥0.00','可解释',false) + '</div>' +
-    '<div class="panel" style="margin-top:14px"><div class="panel-h"><b>汇付对账样例</b><span class="right">当前这一单 · 渠道流水可追</span></div>' +
-      '<table class="tbl"><colgroup><col style="width:150px"><col><col style="width:110px"><col style="width:110px"><col style="width:110px"><col style="width:90px"></colgroup>' +
-      '<thead><tr><th>渠道流水</th><th>原单</th><th class="r">实收</th><th class="r">手续费</th><th class="r">净额</th><th class="r">差异</th></tr></thead><tbody>' +
-      '<tr><td class="no" style="font-size:11.5px">' + S.pay.no + '</td><td>' + S.order.no + '</td>' +
-      '<td class="r">' + UI.num(T.total) + '</td><td class="r">' + UI.num(fee) + '</td><td class="r">' + UI.num(net) + '</td><td class="r">0.00</td></tr>' +
+    '<div class="panel" style="margin-top:14px"><div class="panel-h"><b>逐单对账</b><span class="right">按单号核，不合并</span></div>' +
+      '<table class="tbl"><colgroup><col style="width:150px"><col><col style="width:96px"><col style="width:96px"><col style="width:90px"><col style="width:88px"><col style="width:88px"></colgroup>' +
+      '<thead><tr><th>渠道流水</th><th>原单</th><th class="r">实收</th><th class="r">已退</th><th class="r">商家</th><th class="r">平台</th><th class="r">配送</th></tr></thead><tbody>' +
+      list.map(function (o) {
+        var t = Store.totals(S, o.no);
+        return '<tr class="' + (o.no === cur.no ? 'sel' : '') + '" onclick="selectOrder(\'' + o.no + '\')">' +
+          '<td class="no" style="font-size:11px">' + (o.payNo || '—') + '</td>' +
+          '<td><div class="no">' + o.no + '</div><div class="sub">' + o.shopName + '</div></td>' +
+          '<td class="r">' + UI.num(t.total) + '</td><td class="r">' + UI.num(t.refunded) + '</td>' +
+          '<td class="r">' + UI.num(t.merchant) + '</td><td class="r">' + UI.num(t.platform) + '</td><td class="r">' + UI.num(t.deliveryRevenue) + '</td></tr>';
+      }).join('') +
+      '<tr style="background:var(--inset)"><td><b>合计</b></td><td><b>' + list.length + ' 笔</b></td>' +
+      '<td class="r"><b>' + UI.num(tot.paid) + '</b></td><td class="r"><b>' + UI.num(tot.refunded) + '</b></td>' +
+      '<td class="r"><b>' + UI.num(tot.merchant) + '</b></td><td class="r"><b>' + UI.num(tot.platform) + '</b></td>' +
+      '<td class="r"><b>' + UI.num(tot.delivery) + '</b></td></tr>' +
       '</tbody></table>' +
-      '<div style="padding:14px 16px"><div class="kv"><span class="l">商户应结</span><b>' + UI.money(T.merchant) + '</b></div>' +
-      '<div class="kv"><span class="l">平台服务费</span><b>' + UI.money(T.platform) + '</b></div>' +
-      '<div class="kv"><span class="l">配送费</span><b>' + UI.money(T.deliveryRevenue) + '</b></div>' +
-      (T.refundInFlight ? '<div class="kv"><span class="l">退款处理中（未计入）</span><b>' + UI.money(T.refundInFlight) + '</b></div>' : '') +
-      (T.refunded ? '<div class="kv"><span class="l">已退款</span><b>−' + UI.money(T.refunded) + '</b></div>' : '') +
-      '<div class="kv"><span class="l">合计</span><b>' + UI.money(T.balance) + '</b></div>' +
-      '<p class="hint" style="margin-top:10px">实付 = 商户应结 + 平台服务费 + 配送费 + 已退款。首单券由平台出资，已在服务费中扣除。</p></div>' +
+      '<div style="padding:14px 16px"><div class="kv"><span class="l">当前单（' + cur.no + '）实收</span><b>' + UI.money(curT.total) + '</b></div>' +
+      '<div class="kv"><span class="l">手续费 0.6%</span><b>' + UI.money(curFee) + '</b></div>' +
+      '<div class="kv"><span class="l">商户应结</span><b>' + UI.money(curT.merchant) + '</b></div>' +
+      '<div class="kv"><span class="l">平台服务费</span><b>' + UI.money(curT.platform) + '</b></div>' +
+      '<div class="kv"><span class="l">配送费</span><b>' + UI.money(curT.deliveryRevenue) + '</b></div>' +
+      (curT.refundInFlight ? '<div class="kv"><span class="l">退款处理中（未计入）</span><b>' + UI.money(curT.refundInFlight) + '</b></div>' : '') +
+      (curT.refunded ? '<div class="kv"><span class="l">已退款</span><b>−' + UI.money(curT.refunded) + '</b></div>' : '') +
+      '<div class="kv"><span class="l">这一单合计</span><b>' + UI.money(curT.balance) + '</b></div>' +
+      '<p class="hint" style="margin-top:10px">单笔：实收 − 已退 = 商户应结 + 平台服务费 + 配送费。全站合计 = 各单相加，逐格可对。</p></div>' +
     '</div>' +
     '<div class="grid2" style="margin-top:14px">' +
       '<div class="panel"><div class="panel-h"><b>结算批次</b></div><div style="padding:14px">' +
-        '<div class="kv"><span class="l">支付成功</span><b>47 / 47</b></div><div class="kv"><span class="l">分账成功</span><b>46</b></div>' +
-        '<div class="kv"><span class="l">结算处理中</span><b>1</b></div><div class="kv"><span class="l">渠道确认</span><b>46</b></div>' +
-        '<p class="hint" style="margin-top:10px">站点级演示值，不随下面这一单变化。</p></div></div>' +
+        '<div class="kv"><span class="l">支付成功</span><b>' + list.length + ' / ' + list.length + '</b></div>' +
+        '<div class="kv"><span class="l">全额退</span><b>' + list.filter(function (o) { var t = Store.totals(S, o.no); return t.refunded >= t.total && t.total; }).length + '</b></div>' +
+        '<div class="kv"><span class="l">退款处理中</span><b>' + list.filter(function (o) { return Store.totals(S, o.no).refundInFlight > 0; }).length + '</b></div>' +
+        '<div class="kv"><span class="l">渠道确认</span><b>' + list.length + '</b></div>' +
+        '<p class="hint" style="margin-top:10px">只统计当前这几笔，不掺站点级演示值。</p></div></div>' +
       '<div class="panel"><div class="panel-h"><b>待处理</b></div><div style="padding:14px">' +
         '<div class="kv"><span class="l">退款回退失败</span><b>0</b></div><div class="kv"><span class="l">通知重复</span><b>0</b></div>' +
         '<div class="kv"><span class="l">超时未查单</span><b>0</b></div><p class="hint" style="margin-top:10px">任一项不为 0 会在总览顶部提醒。</p></div></div>' +
@@ -341,18 +430,23 @@ function vFinance(){
 
 /* ---------------- 薪酬 ---------------- */
 function vPayroll(){
-  if (!Store.hasOrder(S)) {
+  var list = Store.ordersOf(S);
+  if (!list.length) {
     UI.$('#view').innerHTML = emptyView('薪酬', '还没有订单，也就没有计件与工作量。骑手完成一段或二段后，这里会出现应付。');
     return;
   }
-  var o = S.order;
-  var aPay = (o.seg1.rider === 'A' && o.status !== 'seg1Claimed') ? 200 : 0;
-  var bWork = (o.seg2.rider === 'B' && o.seg2.deliveredOff != null) ? 1 : 0;
+  /* 计件按单累加：两笔单就是两段，不会并成一段 */
+  var seg1Done = list.filter(function (x) { return x.seg1.rider === 'A' && x.seg1.stationOff != null; });
+  var seg2Done = list.filter(function (x) { return x.seg2.rider === 'B' && x.seg2.deliveredOff != null; });
+  var aPay = seg1Done.length * 200;
+  var bWork = seg2Done.length;
   UI.$('#view').innerHTML = '<div class="content">' +
     '<div class="grid2">' +
       '<div class="panel"><div class="panel-h"><b>兼职计件 · 李佳</b><span class="right">按段结算</span></div>' +
         '<table class="tbl"><thead><tr><th>原单</th><th>段次</th><th>触发</th><th class="r">应付</th></tr></thead><tbody>' +
-        (aPay ? '<tr><td>' + o.no + '</td><td>一段</td><td class="sub">入站 ' + UI.hhmm(o.seg1.stationOff||24) + '</td><td class="r">2.00</td></tr>' :
+        (seg1Done.length ? seg1Done.map(function (x) {
+            return '<tr><td>' + x.no + '</td><td>一段</td><td class="sub">入站 ' + UI.hhmm(x.seg1.stationOff||24) + '</td><td class="r">2.00</td></tr>';
+          }).join('') :
           '<tr><td colspan="4"><div class="empty-mini">还没有一段应付。确认入站后才产生。</div></td></tr>') +
         '</tbody></table>' +
         '<div style="padding:12px 14px"><div class="kv"><span class="l">本期应付</span><b>' + UI.money(aPay) + '</b></div>' +
@@ -361,7 +455,8 @@ function vPayroll(){
       '<div class="panel"><div class="panel-h"><b>全职月薪 · 王明远</b><span class="right">固定月薪</span></div>' +
         '<div style="padding:14px"><div class="kv"><span class="l">约定月薪</span><b>¥4,500.00</b></div>' +
         '<div class="kv"><span class="l">本月完成工作量</span><b>' + (17 + bWork) + ' 次</b></div>' +
-        '<div class="kv"><span class="l">本单增加</span><b>' + (bWork ? '二段 +1（不计件）' : '—') + '</b></div>' +
+        '<div class="kv"><span class="l">本演示订单</span><b>' + seg2Done.map(function (x) { return x.no.slice(-4); }).join('、') + '</b></div>' +
+        '<div class="kv"><span class="l">本单增加</span><b>' + (bWork ? '二段 +' + bWork + '（不计件）' : '—') + '</b></div>' +
         '<div class="kv"><span class="l">本月应发</span><b>¥4,500.00</b></div>' +
         '<p class="hint" style="margin-top:10px">全职一段、二段都只增加工作量，月薪按约定值发放。</p></div></div>' +
     '</div>' +

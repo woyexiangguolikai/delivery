@@ -1,7 +1,14 @@
-/* 演示状态机：四端共用一份「已付订单快照」与一条「资金流水」。
+/* 演示状态机：四端共用一份「订单集合」与一条「资金流水」。
    所有金额用「分」存储，显示时统一走 money()。
 
    本轮（#4）立的三条不变式，改任何一处都要先读这三条：
+
+   0) 订单按号存放，一笔一笔都是独立的。
+      s.orders 是数组，每笔自带商品与地址快照、支付流水（payNo）、履约状态、退款流水。
+      支付只 push，不覆盖上一笔；第二单不会顶掉第一单。
+      要用哪一单必须显式指定：current(s, no) 或先 focus(no)。
+      **没有「取最新一笔」的兜底** —— 学生、商家、骑手、站长的每个动作都带订单号，
+      否则处理 A 单的动作会落到 B 单上。
 
    1) 已付订单只读。
       支付成功那一刻把门店、楼栋、交付点、商品规格/数量/单价、包装费、配送费、
@@ -185,8 +192,12 @@
       /* 草稿：只有 id + qty，价格实时取 */
       cart: { shopId: 'xiang', items: [] },
       note: DEMO_NOTE,
-      /* 已付订单：null 表示还没下过单。一旦生成就只读，见文件头不变式 1 */
-      order: null,
+      /* 已付订单按订单号存放：每笔都带自己的商品与地址快照、支付流水、履约状态、退款流水。
+         支付只追加，不覆盖；查看或操作哪一单由 activeNo 显式决定（见文件头不变式 1）。
+         不提供「取最新一笔」的入口——那正是串单的来源。 */
+      orders: [],
+      activeNo: null,
+      /* 最近一次支付，只给「支付结果页」用；每笔订单另有自己的 payNo，账单不以它为准 */
       pay: { state: 'none', no: null },
       menu: [],
       notices: []
@@ -245,6 +256,8 @@
       commission: commission,
       rate: FEE.rate,
       paidTotal: paidTotal,
+      /* 这一笔自己的支付流水，按订单号可以单独核回来 */
+      payNo: opt.payNo || null,
       refunds: [],
       seg1: { rider: null, claimedOff: null, pickedOff: null, stationOff: null },
       seg2: { rider: null, claimedOff: null, pickedOff: null, deliveredOff: null },
@@ -258,7 +271,8 @@
 
   /* ---------- 单步动作（演示脚本用） ---------- */
   function apply(s, i) {
-    var o = s.order;
+    var o = current(s);
+    if (!o) return s;
     if (i === 1) { o.status = 'accepted'; o.acceptedOff = 1; }
     if (i === 2) { o.status = 'ready'; o.cookedOff = 11; o.print = 'ok'; }
     if (i === 3) { o.status = 'seg1Claimed'; o.seg1.rider = 'A'; o.seg1.claimedOff = 12; }
@@ -276,15 +290,19 @@
     var s = seed({ scenario: opt.scenario, demo: true, area: opt.area });
     s.cart = { shopId: 'xiang', items: DEMO_ITEMS.map(function (c) { return { id: c.id, qty: c.qty }; }) };
     var ct = cartTotals(s);
-    s.order = makeOrder(s, ct, { no: 'A7-' + md() + '-0186', createdOff: -1, note: DEMO_NOTE });
-    s.pay = { state: 'paid', no: 'HF' + Date.now().toString().slice(-10) };
+    var demoNo = 'A7-' + md() + '-0186';
+    var demoPay = 'HF' + String(Date.now()).slice(-10);
+    var o = makeOrder(s, ct, { no: demoNo, createdOff: -1, note: DEMO_NOTE, payNo: demoPay });
+    s.orders = [o];
+    s.activeNo = o.no;
+    s.pay = { state: 'paid', no: demoPay };
     /* 演示入口也不留「已付订单和草稿购物车混在一起」的假象 */
     s.cart = { shopId: 'xiang', items: [] };
     s.step = 0;
     for (var i = 1; i <= step; i++) apply(s, i);
     s.step = step;
     if (opt.scenario === 'refund' && step >= 8) {
-      pushRefund(s, { itemId: 'rice', qty: 1, reason: '少送' }, 'processing');
+      pushRefund(s, o, { itemId: 'rice', qty: 1, reason: '少送' }, 'processing');
     }
     return s;
   }
@@ -298,17 +316,26 @@
   function zeroTotals() {
     return Object.assign({}, ZERO_TOTALS, { items: [], refunds: [] });
   }
-  function hasOrder(s) {
-    return !!(s && s.order && s.order.status && s.order.status !== 'none' && s.order.items);
+  /* 按订单号取单。找不到就返回 null，不回落、不取最近一笔。 */
+  function orderBy(s, no) {
+    if (!s || !no) return null;
+    return (s.orders || []).filter(function (o) { return o.no === no; })[0] || null;
   }
+  /* 当前订单 = 显式选中的那一笔（s.activeNo）。
+     没有选中就没有订单——绝不按数组顺序兜底，否则商家/骑手/站长的操作会落到另一单上。 */
+  function current(s, no) {
+    if (no) return orderBy(s, no);
+    return orderBy(s, s && s.activeNo);
+  }
+  function hasOrder(s, no) { return !!current(s, no); }
   /* 订单的账：全部来自快照 + 退款流水，不读实时菜单。
      merchant  → 商家应结
      platform  → 平台净收入（抽成 − 平台出资的优惠 − 已退部分应冲回的）
      deliveryRevenue → 配送收入（站长/骑手侧）
      三者相加必须等于 paidTotal − refunded，见 balance 与 refundAgg 的守恒式。 */
-  function totals(s) {
-    if (!hasOrder(s)) return zeroTotals();
-    var o = s.order;
+  function totals(s, no) {
+    var o = current(s, no);
+    if (!o) return zeroTotals();
     var its = o.items.map(function (i) {
       return {
         id: i.id, name: i.name, spec: i.spec, qty: i.qty, price: i.price, sum: i.sum,
@@ -342,9 +369,13 @@
       refunds: (o.refunds || []).slice()
     };
   }
-  function lineItems(s) {
-    return hasOrder(s) ? totals(s).items : [];
+  function lineItems(s, no) {
+    var o = current(s, no);
+    return o ? totals(s, no).items : [];
   }
+  /* 订单列表：按支付时间正序返回，供「按单号找单」的页面用。
+     只给列表，不给「默认打开哪一笔」——那是 activeNo 的事。 */
+  function ordersOf(s) { return (s.orders || []).slice(); }
 
   function refundAgg(o) {
     var out = { refunded: 0, inFlight: 0, merchantClaw: 0, platformClaw: 0, deliveryClaw: 0 };
@@ -385,9 +416,10 @@
     var platformClaw = comm - coupon;
     return { amount: amount, merchantClaw: amount - platformClaw, platformClaw: platformClaw, deliveryClaw: 0 };
   }
-  /* 在 state 上直接追加一笔退款（不写盘），供 build()/reject() 内部复用 */
-  function pushRefund(s, req, state) {
-    var o = s.order;
+  /* 在 state 上直接追加一笔退款（不写盘），供 build()/reject() 内部复用。
+     order 必须显式传：退款落到哪一笔单上不能靠默认值。 */
+  function pushRefund(s, o, req, state) {
+    if (!o) return null;
     var it = o.items.filter(function (i) { return i.id === req.itemId; })[0];
     if (!it) return null;
     var reserved = lineReserved(o, req.itemId).qty;
@@ -585,9 +617,10 @@
     return { open: open, rest: rest, all: open.concat(rest) };
   }
 
-  function studentState(s) {
-    if (!hasOrder(s)) return { label: '还没有订单', key: 'none' };
-    var st = s.order.status;
+  function studentState(s, no) {
+    var o = current(s, no);
+    if (!o) return { label: '还没有订单', key: 'none' };
+    var st = o.status;
     if (st === 'paid') return { label: '等待商家接单', key: 'wait' };
     if (st === 'accepted') return { label: '商家制作中', key: 'cook' };
     if (st === 'ready' || st === 'seg1Claimed') return { label: '已出餐，等待取餐', key: 'ready' };
@@ -597,9 +630,10 @@
     if (st === 'rejected') return { label: '商家已拒单', key: 'reject' };
     return { label: '—', key: 'none' };
   }
-  function studentTimeline(s) {
-    if (!hasOrder(s)) return [];
-    var o = s.order, out = [];
+  function studentTimeline(s, no) {
+    var o = current(s, no);
+    if (!o) return [];
+    var out = [];
     out.push({ t: o.createdOff || -1, label: '订单已提交', done: true });
     out.push({ t: 0, label: '支付成功', done: true });
     if (o.acceptedOff != null) out.push({ t: o.acceptedOff, label: '商家已接单', done: true });
@@ -609,9 +643,11 @@
     if (o.receivedOff != null) out.push({ t: o.receivedOff, label: '已取餐', done: true });
     return out;
   }
-  function riderTask(s) {
-    if (!hasOrder(s)) return null;
-    var o = s.order, st = o.status;
+  /* 单笔订单的骑手任务。no 不传就看当前选中的那一单，不看「最新」。 */
+  function riderTask(s, no) {
+    var o = current(s, no);
+    if (!o) return null;
+    var st = o.status;
     if (st === 'ready' && !o.seg1.rider) return { kind: 'seg1', state: 'open' };
     if (st === 'seg1Claimed' && o.seg1.rider === 'A') return { kind: 'seg1', state: 'todo' };
     if (st === 'picked' && o.seg1.rider === 'A') return { kind: 'seg1', state: 'todo' };
@@ -620,6 +656,13 @@
     if (st === 'seg2Picked' && o.seg2.rider === 'B') return { kind: 'seg2', state: 'todo' };
     if (st === 'delivered' && o.seg2.rider === 'B') return { kind: 'seg2', state: 'done' };
     return null;
+  }
+  /* 任务大厅：把每笔订单里「骑手该看到的那一段」列出来，每条都带单号 */
+  function riderTasks(s) {
+    return (s.orders || []).map(function (o) {
+      var t = riderTask(s, o.no);
+      return t ? { no: o.no, kind: t.kind, state: t.state, order: o } : null;
+    }).filter(Boolean);
   }
 
   /* ---------- 存取 ---------- */
@@ -639,6 +682,15 @@
     /* 旧版（无快照的订单）不猜、不修补：快照是这一轮的核心，
        拼出来的快照一定是假的，不如从干净状态开始 */
     if (r.order && r.order.status !== 'none' && !r.order.items) return null;
+    /* 上一版把已付订单放在 r.order 上（单订单）。这里升成订单集合，不丢单：
+       旧数据只有一笔，就变成集合里的一笔，并把它设为当前单。 */
+    if (!Array.isArray(r.orders)) {
+      r.orders = (r.order && r.order.items) ? [r.order] : [];
+      if (r.orders.length && !r.activeNo) r.activeNo = r.orders[r.orders.length - 1].no;
+    }
+    delete r.order;
+    r.orders.forEach(function (o) { if (!o.payNo && r.pay && r.pay.no) o.payNo = r.pay.no; });
+    if (!r.orders.some(function (o) { return o.no === r.activeNo; })) r.activeNo = null;
     if (!r.cart) r.cart = { shopId: 'xiang', items: [] };
     if (!r.soldOut) r.soldOut = {};
     if (!r.paused) r.paused = {};
@@ -682,6 +734,26 @@
   function next() { goto((get().step == null ? 0 : get().step) + 1); }
   function prev() { goto((get().step == null ? 0 : get().step) - 1); }
   function patch(fn) { var s = get(); fn(s); write(s); return s; }
+  /* 按订单号改一笔单。找不到就什么都不做并返回 false——
+     绝不退化成「改当前选中的那笔」，那是串单的起点。 */
+  function patchOrder(no, fn) {
+    var s = get();
+    var o = current(s, no);
+    if (!o) return false;
+    fn(o, s);
+    write(s);
+    return true;
+  }
+  /* 显式选单：把 activeNo 指到某一笔上。只认存在的订单号，不做「最近一笔」兜底。
+     页面从路由拿到 ?no= 后调用；这里不广播重渲染，避免 render 里再触发 render。 */
+  function focus(no) {
+    var s = get();
+    if (!no || !orderBy(s, no)) return false;
+    if (s.activeNo === no) return true;
+    s.activeNo = no;
+    try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (e) {}
+    return true;
+  }
 
   var lastV = 0;
   setInterval(function () {
@@ -702,8 +774,10 @@
     build: build, totals: totals, lineItems: lineItems, cartTotals: cartTotals,
     shopsAt: shopsAt, feeAt: feeAt, shopOf: shopOf, areaOf: areaOf, dishOf: dishOf,
     shopState: shopState, isOpen: isOpen, stockOf: stockOf, hasOrder: hasOrder,
+    orderBy: orderBy, current: current, ordersOf: ordersOf, focus: focus,
     money: money, blockInfo: blockInfo, validate: validate,
     studentState: studentState, studentTimeline: studentTimeline, riderTask: riderTask,
+    riderTasks: riderTasks,
     on: function (f) { subs.push(f); },
     setArea: function (id) { patch(function (s) { s.area = id; }); },
     setNote: function (v) { patch(function (s) { s.note = v; }); },
@@ -711,35 +785,39 @@
       var s = get();
       write(build(s.step == null ? 0 : s.step, { scenario: sc, area: s.area }));
     },
-    accept: function () { patch(function (s) { s.order.status = 'accepted'; s.order.acceptedOff = 1; }); },
+    accept: function (no) { return patchOrder(no, function (o) { o.status = 'accepted'; o.acceptedOff = 1; }); },
     /* 商家拒单且未履约 → 全额退款（商品 + 包装 + 配送，优惠由平台冲销）。
-       金额直接取当前的三个余额，冲完必然归零，不会留下商家负应结。 */
-    reject: function (reason) {
+       金额直接取那一单当前的三个余额，冲完必然归零，不会留下商家负应结。
+       传两个参数是 reject(订单号, 原因)；传一个参数是 reject(原因)，作用于当前选中的单。 */
+    reject: function (a, b) {
+      var no = b !== undefined ? a : null;
+      var reason = b !== undefined ? b : a;
       var s = get();
-      if (!hasOrder(s)) return { ok: false, block: 'no-order' };
-      if (['paid', 'accepted', 'ready'].indexOf(s.order.status) < 0) return { ok: false, block: 'not-rejectable' };
-      var t0 = totals(s);
-      if ((s.order.refunds || []).some(function (r) { return r.state !== 'cancelled'; })) {
+      var o = current(s, no);
+      if (!o) return { ok: false, block: 'no-order' };
+      if (['paid', 'accepted', 'ready'].indexOf(o.status) < 0) return { ok: false, block: 'not-rejectable' };
+      if ((o.refunds || []).some(function (r) { return r.state !== 'cancelled'; })) {
         return { ok: false, block: 'refund-exists' };
       }
+      var t0 = totals(s, o.no);
       var r = {
-        id: nextRefundId(s.order), kind: 'full', itemId: null, itemName: null, qty: 0,
+        id: nextRefundId(o), kind: 'full', itemId: null, itemName: null, qty: 0,
         amount: t0.total, merchantClaw: t0.merchant, platformClaw: t0.platform, deliveryClaw: t0.deliveryRevenue,
         state: 'processing', reason: reason || '商家拒单', at: Date.now(), settledAt: null, channelRef: null
       };
-      patch(function (s2) {
-        s2.order.status = 'rejected';
-        s2.order.rejectReason = reason || '商家拒单';
-        s2.order.refunds.push(r);
-      });
-      return { ok: true, id: r.id, amount: r.amount };
+      o.status = 'rejected';
+      o.rejectReason = reason || '商家拒单';
+      o.refunds.push(r);
+      write(s);
+      return { ok: true, no: o.no, id: r.id, amount: r.amount };
     },
-    /* 部分退款：按这一行的实付分摊额切，同商品累计不超过购买件数 */
+    /* 部分退款：按这一行的实付分摊额切，同商品累计不超过购买件数。
+       req.no 指定哪一单；不传就是当前选中的那一单。 */
     requestRefund: function (req) {
       req = req || {};
       var s = get();
-      if (!hasOrder(s)) return { ok: false, block: 'no-order' };
-      var o = s.order;
+      var o = current(s, req.no || req.orderNo || null);
+      if (!o) return { ok: false, block: 'no-order' };
       var it = o.items.filter(function (i) { return i.id === req.itemId; })[0];
       if (!it) return { ok: false, block: 'no-item' };
       var qty = Math.max(1, parseInt(req.qty, 10) || 1);
@@ -751,71 +829,85 @@
       var dup = (o.refunds || []).filter(function (r) {
         return r.itemId === it.id && r.qty === qty && (r.state === 'pending' || r.state === 'processing');
       })[0];
-      if (dup) return { ok: true, dup: true, id: dup.id, amount: dup.amount, state: dup.state };
+      if (dup) return { ok: true, dup: true, no: o.no, id: dup.id, amount: dup.amount, state: dup.state };
 
-      var r = null;
-      patch(function (s2) { r = pushRefund(s2, { itemId: it.id, qty: qty, reason: req.reason }, 'pending'); });
-      return { ok: true, dup: false, id: r.id, amount: r.amount, state: r.state };
+      var r = pushRefund(s, o, { itemId: it.id, qty: qty, reason: req.reason }, 'pending');
+      write(s);
+      return { ok: true, dup: false, no: o.no, id: r.id, amount: r.amount, state: r.state };
     },
-    approveRefund: function (id) {
+    approveRefund: function (a, b) {
       var s = get();
-      var r = hasOrder(s) ? findRefund(s.order, id) : null;
+      var o = current(s, b !== undefined ? a : null);
+      var r = o ? findRefund(o, b !== undefined ? b : a) : null;
       if (!r) return { ok: false, block: 'not-found' };
       if (r.state === 'done') return { ok: true, dup: true, state: 'done' };
       if (r.state === 'processing') return { ok: true, dup: true, state: 'processing' };
       if (r.state !== 'pending') return { ok: false, block: 'state', state: r.state };
-      patch(function () { r.state = 'processing'; });
-      return { ok: true, state: 'processing' };
+      r.state = 'processing';
+      write(s);
+      return { ok: true, no: o.no, state: 'processing' };
     },
-    /* 渠道到账。重复通知只生效一次：已经 done 的直接返回 dup，不重复加钱。 */
-    settleRefund: function (id, channelRef) {
+    /* 渠道到账。重复通知只生效一次：已经 done 的直接返回 dup，不重复加钱。
+       订单号以 A7- 开头、退款号以订单尾号开头，两者不会撞，所以两种签名可以共存：
+       settleRefund(退款号, 渠道号) / settleRefund(订单号, 退款号)。 */
+    settleRefund: function (a, b) {
       var s = get();
-      var r = hasOrder(s) ? findRefund(s.order, id) : null;
+      var byNo = typeof a === 'string' && /^A7-/.test(a);
+      var o = current(s, byNo ? a : null);
+      var id = byNo ? b : a;
+      var r = o ? findRefund(o, id) : null;
       if (!r) return { ok: false, block: 'not-found' };
       if (r.state === 'done') return { ok: true, dup: true, state: 'done', amount: r.amount };
       if (r.state === 'cancelled') return { ok: false, block: 'cancelled' };
-      patch(function () {
-        r.state = 'done';
-        r.settledAt = Date.now();
-        r.channelRef = channelRef || ('HF' + String(Date.now()).slice(-10));
-      });
-      return { ok: true, dup: false, state: 'done', amount: r.amount };
+      r.state = 'done';
+      r.settledAt = Date.now();
+      r.channelRef = (!byNo && b) || ('HF' + String(Date.now()).slice(-10));
+      write(s);
+      return { ok: true, no: o.no, dup: false, state: 'done', amount: r.amount };
     },
-    cancelRefund: function (id) {
+    cancelRefund: function (a, b) {
       var s = get();
-      var r = hasOrder(s) ? findRefund(s.order, id) : null;
+      var o = current(s, b !== undefined ? a : null);
+      var r = o ? findRefund(o, b !== undefined ? b : a) : null;
       if (!r) return { ok: false, block: 'not-found' };
       if (r.state === 'done') return { ok: false, block: 'settled' };
       if (r.state === 'cancelled') return { ok: true, dup: true };
-      patch(function () { r.state = 'cancelled'; });
-      return { ok: true };
+      r.state = 'cancelled';
+      write(s);
+      return { ok: true, no: o.no };
     },
-    /* 兼容旧调用：不传 id 时操作最近一笔未结清的申请 */
+    /* 兼容旧调用：不传 id 时操作当前这一单最近一笔未结清的申请 */
     refund: function (itemId, qty, reason) { return Store.requestRefund({ itemId: itemId, qty: qty, reason: reason }); },
     refundApprove: function (id) {
       var s = get();
-      var r = id ? findRefund(s.order, id) : (s.order.refunds || []).filter(function (x) { return x.state === 'pending'; }).pop();
-      return r ? Store.approveRefund(r.id) : { ok: false, block: 'not-found' };
+      var o = current(s);
+      if (!o) return { ok: false, block: 'not-found' };
+      var r = id ? findRefund(o, id) : (o.refunds || []).filter(function (x) { return x.state === 'pending'; }).pop();
+      return r ? Store.approveRefund(o.no, r.id) : { ok: false, block: 'not-found' };
     },
     refundDone: function (id) {
       var s = get();
-      var r = id ? findRefund(s.order, id) : (s.order.refunds || []).filter(function (x) { return x.state === 'processing'; }).pop();
-      return r ? Store.settleRefund(r.id) : { ok: false, block: 'not-found' };
+      var o = current(s);
+      if (!o) return { ok: false, block: 'not-found' };
+      var r = id ? findRefund(o, id) : (o.refunds || []).filter(function (x) { return x.state === 'processing'; }).pop();
+      return r ? Store.settleRefund(o.no, r.id) : { ok: false, block: 'not-found' };
     },
     refundCancel: function (id) {
       var s = get();
-      var r = id ? findRefund(s.order, id) : (s.order.refunds || []).filter(function (x) { return x.state === 'pending'; }).pop();
-      return r ? Store.cancelRefund(r.id) : { ok: false, block: 'not-found' };
+      var o = current(s);
+      if (!o) return { ok: false, block: 'not-found' };
+      var r = id ? findRefund(o, id) : (o.refunds || []).filter(function (x) { return x.state === 'pending'; }).pop();
+      return r ? Store.cancelRefund(o.no, r.id) : { ok: false, block: 'not-found' };
     },
-    cook: function () { patch(function (s) { s.order.status = 'ready'; s.order.cookedOff = 11; }); },
-    print: function (ok) { patch(function (s) { s.order.print = ok ? 'ok' : 'fail'; }); },
-    claimSeg1: function () { patch(function (s) { s.order.status = 'seg1Claimed'; s.order.seg1.rider = 'A'; s.order.seg1.claimedOff = 12; }); },
-    pickup: function () { patch(function (s) { s.order.status = 'picked'; s.order.seg1.pickedOff = 19; }); },
-    station: function () { patch(function (s) { s.order.status = 'atStation'; s.order.seg1.stationOff = 24; }); },
-    claimSeg2: function () { patch(function (s) { s.order.status = 'seg2Claimed'; s.order.seg2.rider = 'B'; s.order.seg2.claimedOff = 25; }); },
-    leave: function () { patch(function (s) { s.order.status = 'seg2Picked'; s.order.seg2.pickedOff = 28; }); },
-    deliver: function () { patch(function (s) { s.order.status = 'delivered'; s.order.seg2.deliveredOff = 36; }); },
-    receive: function () { patch(function (s) { s.order.status = 'received'; s.order.receivedOff = 38; }); },
+    cook: function (no) { return patchOrder(no, function (o) { o.status = 'ready'; o.cookedOff = 11; }); },
+    print: function (ok, no) { return patchOrder(no, function (o) { o.print = ok ? 'ok' : 'fail'; }); },
+    claimSeg1: function (no) { return patchOrder(no, function (o) { o.status = 'seg1Claimed'; o.seg1.rider = 'A'; o.seg1.claimedOff = 12; }); },
+    pickup: function (no) { return patchOrder(no, function (o) { o.status = 'picked'; o.seg1.pickedOff = 19; }); },
+    station: function (no) { return patchOrder(no, function (o) { o.status = 'atStation'; o.seg1.stationOff = 24; }); },
+    claimSeg2: function (no) { return patchOrder(no, function (o) { o.status = 'seg2Claimed'; o.seg2.rider = 'B'; o.seg2.claimedOff = 25; }); },
+    leave: function (no) { return patchOrder(no, function (o) { o.status = 'seg2Picked'; o.seg2.pickedOff = 28; }); },
+    deliver: function (no) { return patchOrder(no, function (o) { o.status = 'delivered'; o.seg2.deliveredOff = 36; }); },
+    receive: function (no) { return patchOrder(no, function (o) { o.status = 'received'; o.receivedOff = 38; }); },
     setOpen: function (v) { Store.setShopOpen('xiang', v); },
     /* 商家营业开关：只改这家店的接单状态，不动购物车、不删店、不动演示数据 */
     setShopOpen: function (shopId, v) {
@@ -902,9 +994,13 @@
         return { ok: false, block: v.block, reason: v.info ? v.info.why : '', quote: v.ct ? v.ct.quote : null };
       }
       var ct = v.ct;
-      var o = makeOrder(s, ct, {});
-      s.order = o;
-      s.pay = { state: 'paid', no: 'HF' + String(Date.now()).slice(-10) };
+      /* 每一笔付款都追加成独立订单，绝不覆盖上一笔：
+         两笔同时未完成时，各自有自己的商品快照、支付流水、履约状态和退款流水。 */
+      var payNo = 'HF' + String(Date.now()).slice(-10) + String(s.orders.length + 1);
+      var o = makeOrder(s, ct, { payNo: payNo });
+      s.orders.push(o);
+      s.activeNo = o.no;
+      s.pay = { state: 'paid', no: payNo };
       /* 草稿在这里清空：已付的进了订单，购物车从零开始 */
       s.cart = { shopId: ct.shop.id, items: [] };
       s.step = 0;
@@ -913,7 +1009,7 @@
         s.stockUsed[it.id] = (s.stockUsed[it.id] || 0) + it.qty;
       });
       write(s);
-      return { ok: true, no: o.no, paid: o.paidTotal };
+      return { ok: true, no: o.no, paid: o.paidTotal, payNo: payNo, count: s.orders.length };
     }
   };
 })(window);

@@ -36,7 +36,7 @@ await hash('#/cart');
 check('0.4 空车结算页写「购物车是空的」', await has('购物车是空的'));
 
 await goto(`${BASE}/app/student.html?step=0#/order`);
-const demo = await S('return {order:Store.hasOrder(s),no:s.order.no,paid:t.total,items:s.order.items.map(i=>[i.name,i.qty,i.price]),cart:s.cart.items.length}');
+const demo = await S('return {order:Store.hasOrder(s),no:Store.current(s).no,paid:t.total,items:Store.current(s).items.map(i=>[i.name,i.qty,i.price]),cart:s.cart.items.length}');
 check('0.5 演示入口载入 36 元已付订单', demo.order === true && demo.paid === 3600, JSON.stringify(demo));
 check('0.6 演示订单有单价快照（不是只存 id/数量）',
   Array.isArray(demo.items) && demo.items.every(x => typeof x[2] === 'number') && demo.items.length === 3,
@@ -61,7 +61,7 @@ await click('.bar .btn', '去支付');
 await click('.bar .btn', '确认支付');
 await t.cdp.send('Runtime.evaluate', { expression: '1' });
 await new Promise(r => setTimeout(r, 1900));
-const paid = await S('return {no:s.order.no,paid:t.total,shop:s.order.shopId,area:s.order.areaName,building:s.order.addr.building,point:s.order.point,cart:s.cart.items.length,items:s.order.items.map(i=>({id:i.id,name:i.name,spec:i.spec,qty:i.qty,price:i.price,sum:i.sum,net:i.net}))}');
+const paid = await S('return {no:Store.current(s).no,paid:t.total,shop:Store.current(s).shopId,area:Store.current(s).areaName,building:Store.current(s).addr.building,point:Store.current(s).point,cart:s.cart.items.length,items:Store.current(s).items.map(i=>({id:i.id,name:i.name,spec:i.spec,qty:i.qty,price:i.price,sum:i.sum,net:i.net}))}');
 check('1.2 支付成功生成订单，实付 36.00', paid.paid === 3600, JSON.stringify(paid));
 check('1.3 支付后购物车清空（草稿与订单分开）', paid.cart === 0, 'cart=' + paid.cart);
 check('1.4 快照保存门店 / 楼栋 / 交付点',
@@ -77,14 +77,14 @@ check('1.5 快照保存规格 / 数量 / 单价 / 行金额',
 /* 1.6 加一份 2 元米饭 */
 await hash('#/shop/xiang');
 await click('#dish-rice .addbtn');
-const afterRice = await S('return {paid:t.total,no:s.order.no,cart:s.cart.items.slice(),no2:s.order.no}');
+const afterRice = await S('return {paid:t.total,no:Store.current(s).no,cart:s.cart.items.slice(),no2:Store.current(s).no}');
 check('1.6 付完 36 元再加米饭，旧订单仍是 36.00', afterRice.paid === 3600, JSON.stringify(afterRice));
 check('1.7 新加的是草稿购物车，不是旧订单的一部分',
   afterRice.cart.length === 1 && afterRice.cart[0].id === 'rice', JSON.stringify(afterRice.cart));
 
 /* 1.8 改菜单价格 */
 await evaluate("Store.setPrice('beef', 3600)");
-const afterPrice = await S('return {paid:t.total,price:s.order.items.filter(i=>i.id==="beef")[0].price,live:Store.dishOf("beef",s).price,sum:s.order.items.filter(i=>i.id==="beef")[0].sum}');
+const afterPrice = await S('return {paid:t.total,price:Store.current(s).items.filter(i=>i.id==="beef")[0].price,live:Store.dishOf("beef",s).price,sum:Store.current(s).items.filter(i=>i.id==="beef")[0].sum}');
 check('1.8 菜单改价后旧订单金额不变', afterPrice.paid === 3600, JSON.stringify(afterPrice));
 check('1.9 旧订单行单价与行金额仍是付款时的值',
   afterPrice.price === 2600 && afterPrice.sum === 2600, JSON.stringify(afterPrice));
@@ -92,7 +92,7 @@ check('1.10 菜单本身确实已经改价（不是没改成功）', afterPrice.
 
 /* 1.11 换楼栋 */
 await evaluate("Store.setArea('a11')");
-const afterArea = await S('return {area:s.area,orderArea:s.order.areaName,building:s.order.addr.building,paid:t.total,no:s.order.no}');
+const afterArea = await S('return {area:s.area,orderArea:Store.current(s).areaName,building:Store.current(s).addr.building,paid:t.total,no:Store.current(s).no}');
 check('1.11 换楼栋不影响已付订单的交付点',
   afterArea.area === 'a11' && afterArea.building === '7 号楼 2 单元 201', JSON.stringify(afterArea));
 check('1.12 换楼栋不产生新订单号', afterArea.no === paid.no, JSON.stringify(afterArea));
@@ -100,24 +100,24 @@ check('1.12 换楼栋不产生新订单号', afterArea.no === paid.no, JSON.stri
 /* 1.13 换店 */
 await hash('#/shop/mai');
 await click('#dish-bao .addbtn');
-const afterShop = await S('return {cartShop:s.cart.shopId,orderShop:s.order.shopId,paid:t.total,shopName:s.order.shopName}');
+const afterShop = await S('return {cartShop:s.cart.shopId,orderShop:Store.current(s).shopId,paid:t.total,shopName:Store.current(s).shopName}');
 check('1.13 换店加购不改写已付订单门店',
   afterShop.cartShop === 'mai' && afterShop.orderShop === 'xiang' && afterShop.paid === 3600, JSON.stringify(afterShop));
 
 /* 1.14 四端同号同额 */
 await hash('#/order');
-const stuPage = await store('return {no:s.order.no,paid:t.total,refunded:t.refunded}');
+const stuPage = await store('return {no:Store.current(s).no,paid:t.total,refunded:t.refunded}');
 check('1.14 学生订单页显示单号与实付', await has(stuPage.no) && await has('36.00'), stuPage.no);
 if (WITH_SHOTS) await shot('issue4-student-order.png');
 
 await goto(`${BASE}/app/merchant.html#/bill`);
-const merPage = await store('return {no:s.order.no,paid:t.total,merchant:t.merchant,platform:t.platform,delivery:t.deliveryRevenue}');
+const merPage = await store('return {no:Store.current(s).no,paid:t.total,merchant:t.merchant,platform:t.platform,delivery:t.deliveryRevenue}');
 check('1.15 商家账单显示同一单号', await has(merPage.no), merPage.no);
 check('1.16 商家应结 31.16（36.00 − 抽成 6.84 + 包装 2.00 口径）', merPage.merchant === 3116, 'merchant=' + merPage.merchant);
 if (WITH_SHOTS) await shot('issue4-merchant-bill.png');
 
 await goto(`${BASE}/app/admin.html#/finance`);
-const admPage = await store('return {no:s.order.no,paid:t.total,merchant:t.merchant,platform:t.platform,delivery:t.deliveryRevenue,balance:t.balance}');
+const admPage = await store('return {no:Store.current(s).no,paid:t.total,merchant:t.merchant,platform:t.platform,delivery:t.deliveryRevenue,balance:t.balance}');
 check('1.17 站长财务显示同一单号', await has(admPage.no), admPage.no);
 check('1.18 站长三笔分账合计等于实付',
   admPage.merchant + admPage.platform + admPage.delivery === 3600, JSON.stringify(admPage));
@@ -125,7 +125,7 @@ if (WITH_SHOTS) await shot('issue4-admin-finance.png');
 
 /* 1.19 刷新后仍一致 */
 await goto(`${BASE}/app/student.html#/order`);
-const afterReload = await S('return {no:s.order.no,paid:t.total,items:s.order.items.length,price:s.order.items.filter(i=>i.id==="beef")[0].price}');
+const afterReload = await S('return {no:Store.current(s).no,paid:t.total,items:Store.current(s).items.length,price:Store.current(s).items.filter(i=>i.id==="beef")[0].price}');
 check('1.20 刷新后订单号 / 金额 / 单价快照都不变',
   afterReload.no === stuPage.no && afterReload.paid === 3600 && afterReload.price === 2600, JSON.stringify(afterReload));
 
@@ -226,14 +226,14 @@ check('2.32 库存不足时 Store.pay() 拒绝', payShort.ok === false && paySho
    ================================================================== */
 console.log('\n== 3a. 商家拒单：全退 36.00，不留负应结 ==');
 await goto(`${BASE}/app/student.html?step=0#/order`);
-const before = await S('return {no:s.order.no,paid:t.total,refunds:s.order.refunds.length}');
+const before = await S('return {no:Store.current(s).no,paid:t.total,refunds:Store.current(s).refunds.length}');
 check('3.1 演示订单实付 36.00 且没有退款记录', before.paid === 3600 && before.refunds === 0, JSON.stringify(before));
 
 await goto(`${BASE}/app/merchant.html#/desk`);
 await click('.btn', '拒单');
 await click('.opt', '门店太忙，暂时接不了');
 await new Promise(r => setTimeout(r, 300));
-const rejected = await store('return {status:s.order.status,refunds:s.order.refunds.map(r=>({id:r.id,state:r.state,amount:r.amount,kind:r.kind})),refunded:t.refunded,inFlight:t.refundInFlight,refundable:t.refundable}');
+const rejected = await store('return {status:Store.current(s).status,refunds:Store.current(s).refunds.map(r=>({id:r.id,state:r.state,amount:r.amount,kind:r.kind})),refunded:t.refunded,inFlight:t.refundInFlight,refundable:t.refundable}');
 check('3.2 拒单产生一笔全额退款，状态不是已退款而是处理中',
   rejected.status === 'rejected' && rejected.refunds.length === 1 &&
   rejected.refunds[0].state === 'processing' && rejected.refunds[0].amount === 3600,
@@ -251,7 +251,7 @@ check('3.5 处理中的这一笔没有被写成已到账',
 if (WITH_SHOTS) await shot('issue4-refund-processing.png');
 await click('.bar .btn', '模拟渠道到账');
 await new Promise(r => setTimeout(r, 300));
-const settled = await store('return {refunds:s.order.refunds.map(r=>({id:r.id,state:r.state,amount:r.amount,channelRef:r.channelRef})),refunded:t.refunded,inFlight:t.refundInFlight,refundable:t.refundable,merchant:t.merchant,platform:t.platform,delivery:t.deliveryRevenue,balance:t.balance,paid:t.total}');
+const settled = await store('return {refunds:Store.current(s).refunds.map(r=>({id:r.id,state:r.state,amount:r.amount,channelRef:r.channelRef})),refunded:t.refunded,inFlight:t.refundInFlight,refundable:t.refundable,merchant:t.merchant,platform:t.platform,delivery:t.deliveryRevenue,balance:t.balance,paid:t.total}');
 expect('E3.6 累计已退', 3600, settled.refunded);
 expect('E3.7 剩余可退', 0, settled.refundable);
 expect('E3.8 商家应结', 0, settled.merchant);
@@ -265,11 +265,11 @@ if (WITH_SHOTS) await shot('issue4-refund-done.png');
 /* 重复收到成功通知，只生效一次 */
 await evaluate(`Store.settleRefund(${JSON.stringify(settled.refunds[0].id)})`);
 await evaluate(`Store.settleRefund(${JSON.stringify(settled.refunds[0].id)})`);
-const again = await store('return {n:s.order.refunds.length,refunded:t.refunded,refundable:t.refundable}');
+const again = await store('return {n:Store.current(s).refunds.length,refunded:t.refunded,refundable:t.refundable}');
 check('3.14 重复告诉同一笔已到账不会退第二次', again.n === 1 && again.refunded === 3600, JSON.stringify(again));
 
 await goto(`${BASE}/app/merchant.html#/bill`);
-const merRefund = await store('return {merchant:t.merchant,refunded:t.refunded,no:s.order.no}');
+const merRefund = await store('return {merchant:t.merchant,refunded:t.refunded,no:Store.current(s).no}');
 check('3.15 商家账单应结 0.00 且显示已退 36.00', merRefund.merchant === 0 && merRefund.refunded === 3600, JSON.stringify(merRefund));
 check('3.16 商家账单上应结写 0.00，不出现负应结', await has('0.00'), (await text()).slice(0, 200));
 if (WITH_SHOTS) await shot('issue4-merchant-bill-refunded.png');
@@ -285,7 +285,7 @@ if (WITH_SHOTS) await shot('issue4-admin-finance-refunded.png');
    ================================================================== */
 console.log('\n== 3b. 部分退款：按分摊金额，两笔不覆盖 ==');
 await goto(`${BASE}/app/student.html?step=8#/order`);
-const partBase = await S('return {paid:t.total,refunds:s.order.refunds.length,status:s.order.status}');
+const partBase = await S('return {paid:t.total,refunds:Store.current(s).refunds.length,status:Store.current(s).status}');
 check('3.19 已送达订单实付 36.00', partBase.paid === 3600 && partBase.status === 'delivered', JSON.stringify(partBase));
 
 await hash('#/refund');
@@ -299,17 +299,17 @@ await click('#rf-rice .step button:last-of-type');
 check('3.23 页面「本次申请」显示 1.72（按分摊额，不是 2.00 标价）', await has('¥1.72'));
 await click('.bar .btn', '提交申请');
 await new Promise(r => setTimeout(r, 300));
-const req1 = await store('return s.order.refunds.map(r=>({id:r.id,qty:r.qty,amount:r.amount,state:r.state,itemId:r.itemId}))');
+const req1 = await store('return Store.current(s).refunds.map(r=>({id:r.id,qty:r.qty,amount:r.amount,state:r.state,itemId:r.itemId}))');
 check('3.24 提交后生成一条待处理记录，金额 1.72', req1.length === 1 && req1[0].amount === 172 && req1[0].state === 'pending', JSON.stringify(req1));
 const r1 = { id: req1[0].id, amount: req1[0].amount };
 const dup1 = await evaluate("Store.requestRefund({itemId:'rice',qty:1,reason:'少送 / 漏送'})");
 check('3.25 同一申请重复提交只认一条记录（返回同一笔）', dup1.dup === true && dup1.id === r1.id, JSON.stringify(dup1));
-const only1 = await S('return s.order.refunds.length');
+const only1 = await S('return Store.current(s).refunds.length');
 check('3.26 退款记录条数仍为 1', only1 === 1, 'n=' + only1);
 
 await evaluate(`Store.approveRefund(${JSON.stringify(r1.id)})`);
 await evaluate(`Store.settleRefund(${JSON.stringify(r1.id)})`);
-const afterR1 = await store('return {refunds:s.order.refunds.map(r=>({id:r.id,qty:r.qty,amount:r.amount,state:r.state,itemId:r.itemId})),refunded:t.refunded,refundable:t.refundable,merchant:t.merchant,platform:t.platform,delivery:t.deliveryRevenue}');
+const afterR1 = await store('return {refunds:Store.current(s).refunds.map(r=>({id:r.id,qty:r.qty,amount:r.amount,state:r.state,itemId:r.itemId})),refunded:t.refunded,refundable:t.refundable,merchant:t.merchant,platform:t.platform,delivery:t.deliveryRevenue}');
 expect('E3.27 第一笔退款金额', 172, afterR1.refunds[0].amount);
 expect('E3.28 第一笔后累计已退', 172, afterR1.refunded);
 expect('E3.29 第一笔后剩余可退', 3428, afterR1.refundable);
@@ -320,7 +320,7 @@ expect('E3.29d 第一笔后配送收入', 300, afterR1.delivery);
 const r2 = await evaluate("Store.requestRefund({itemId:'rice',qty:1,reason:'少送 / 漏送'})");
 await evaluate(`Store.approveRefund(${JSON.stringify(r2.id)})`);
 await evaluate(`Store.settleRefund(${JSON.stringify(r2.id)})`);
-const afterR2 = await store('return {refunds:s.order.refunds.map(r=>({id:r.id,itemId:r.itemId,qty:r.qty,amount:r.amount,state:r.state,merchantClaw:r.merchantClaw,platformClaw:r.platformClaw})),refunded:t.refunded,refundable:t.refundable,merchant:t.merchant,platform:t.platform,delivery:t.deliveryRevenue,balance:t.balance,paid:t.total}');
+const afterR2 = await store('return {refunds:Store.current(s).refunds.map(r=>({id:r.id,itemId:r.itemId,qty:r.qty,amount:r.amount,state:r.state,merchantClaw:r.merchantClaw,platformClaw:r.platformClaw})),refunded:t.refunded,refundable:t.refundable,merchant:t.merchant,platform:t.platform,delivery:t.deliveryRevenue,balance:t.balance,paid:t.total}');
 check('3.29 第二笔是另一条记录，没有覆盖第一笔',
   afterR2.refunds.length === 2 && afterR2.refunds[0].id === r1.id && afterR2.refunds[0].amount === 172,
   JSON.stringify(afterR2.refunds));

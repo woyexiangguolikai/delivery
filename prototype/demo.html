@@ -193,13 +193,14 @@ function paint() {
   document.getElementById('n-rid').textContent = d.rid;
   document.getElementById('n-adm').textContent = d.adm;
 
+  var O = Store.current(s);
   var st = Store.studentState(s);
   setTag('t-stu', st.label, st.key === 'ship' ? 'signal' : (st.key === 'done' || st.key === 'got' ? 'jade' : ''));
-  var ms = { paid: ['待接单', 'warn'], accepted: ['制作中', 'jade'], ready: ['待取', 'jade'], seg1Claimed: ['待取', 'jade'], picked: ['已交接', ''], atStation: ['已交接', ''], seg2Claimed: ['已交接', ''], seg2Picked: ['已交接', ''], delivered: ['已完成', 'jade'], received: ['已完成', 'jade'], rejected: ['已拒单', 'ox'] }[s.order.status] || ['—', ''];
+  var ms = { paid: ['待接单', 'warn'], accepted: ['制作中', 'jade'], ready: ['待取', 'jade'], seg1Claimed: ['待取', 'jade'], picked: ['已交接', ''], atStation: ['已交接', ''], seg2Claimed: ['已交接', ''], seg2Picked: ['已交接', ''], delivered: ['已完成', 'jade'], received: ['已完成', 'jade'], rejected: ['已拒单', 'ox'] }[O ? O.status : 'none'] || ['—', ''];
   setTag('t-mer', ms[0], ms[1]);
   var rt = Store.riderTask(s);
   setTag('t-rid', rt ? (rt.kind === 'seg1' ? '一段' : '二段') : '空闲', rt && rt.state === 'open' ? 'signal' : '');
-  var rf = (s.order && s.order.refunds) || [];
+  var rf = (O && O.refunds) || [];
   var liveRf = rf.filter(function (r) { return r.state === 'pending' || r.state === 'processing'; }).length;
   setTag('t-adm', liveRf ? '有售后' : '汇总状态', liveRf ? 'ox' : '');
 }

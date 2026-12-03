@@ -103,12 +103,23 @@
 <script src="../assets/store.js"></script>
 <script src="../assets/ui.js"></script>
 <script>
-var S, T, me = ((function(){try{return new URLSearchParams(location.search).get('me')||'A'}catch(e){return 'A'}})()), local = { station: '3 号楼架空层驿站' };
+var S, T, O, me = ((function(){try{return new URLSearchParams(location.search).get('me')||'A'}catch(e){return 'A'}})()), local = { station: '3 号楼架空层驿站' };
 
-function route() { return (location.hash || '#/hall').slice(2).split('/')[0] || 'hall'; }
+function route() { return (location.hash || '#/hall').slice(2).split('?')[0].split('/')[0] || 'hall'; }
+function qno() {
+  var h = location.hash || '', i = h.indexOf('?');
+  if (i < 0) return null;
+  var m = h.slice(i + 1).match(/(?:^|&)no=([^&]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+function openTask(no) { location.hash = '#/task?no=' + encodeURIComponent(no); }
 
 function render() {
-  S = Store.get(); T = Store.totals(S);
+  S = Store.get();
+  var want = qno();
+  if (want) Store.focus(want);
+  O = Store.current(S);
+  T = Store.totals(S);
   var r = route();
   var tabs = [['hall', '大厅', 'nav'], ['task', '进行中', 'bike'], ['earn', '收入', 'wallet'], ['me', '我的', 'user']];
   UI.$('#sb').innerHTML = UI.statusHTML();
@@ -128,63 +139,81 @@ function idBar(title) {
 }
 
 /* ---------------- 任务大厅 ---------------- */
+/* 每一段任务都带单号：两笔订单同时在进行时，各自一张卡，抢哪一段就落到哪一单上。 */
 function vHall() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>任务大厅</h1>' +
     '<button class="icon-btn" onclick="UI.toast(\'演示：刷新任务\')">' + UI.ic('refresh', 19) + '</button></div>';
-  var t = Store.riderTask(S), o = S.order, html = idBar();
+  var all = Store.riderTasks(S);
+  var mine = all.filter(function (x) { return (x.kind === 'seg1' && me === 'A') || (x.kind === 'seg2' && me === 'B'); });
+  var others = all.filter(function (x) { return mine.indexOf(x) < 0; });
+  var html = idBar();
 
-  html += '<p class="small" style="color:var(--n-ink-3);margin:10px 0 0;line-height:1.6">云栖校区站 · 3 号楼架空层驿站<br>抢单后 30 秒内确认，否则释放回池。</p>';
+  html += '<p class="small" style="color:var(--n-ink-3);margin:10px 0 0;line-height:1.6">云栖校区站 · 3 号楼架空层驿站<br>抢单后 30 秒内确认，否则释放回池。同时有多单时按单号分开抢。</p>';
 
-  if (!t) {
+  if (!mine.length) {
     html += '<div class="center" style="padding:52px 10px">' + UI.ic('box', 34) +
       '<div style="font-size:14px;font-weight:650;margin-top:12px">暂时没有可接的任务</div>' +
-      '<div class="small" style="color:var(--n-ink-3);margin-top:6px;line-height:1.6">新任务出现会推送到这里。<br>当前这一单在商家手里。</div></div>';
-  } else if (me === 'A' && t.kind === 'seg1') {
-    html += '<div class="hallcard"><div class="t"><b>一段 · 送到中转站</b><span class="tag tag--night">' +
-      (t.state === 'open' ? '待抢' : '已接') + '</span></div>' +
-      '<div class="p"><span class="k2">取</span><span>湘味小炒（云栖店）· 一层 B-12</span></div>' +
-      '<div class="p"><span class="k2">存</span><span>3 号楼架空层驿站</span></div>' +
-      '<div class="p"><span class="k2">件</span><span>' + T.items.reduce(function (a, b) { return a + b.qty; }, 0) + ' 件 · 约 1.2 km</span></div>' +
-      '<div class="ft"><span class="m">本段计件<b>¥2.00</b></span>' +
-      (t.state === 'open'
-        ? '<button class="btn btn--sm btn--signal" onclick="Store.claimSeg1();UI.toast(\'抢单成功\');location.hash=\'#/task\'">抢这一段</button>'
-        : '<button class="btn btn--sm btn--ghost" onclick="location.hash=\'#/task\'">继续任务</button>') +
-      '</div></div>';
-  } else if (me === 'B' && t.kind === 'seg2') {
-    var taken = t.state === 'taken';
-    html += '<div class="hallcard"><div class="t"><b>二段 · 从中转站送达</b><span class="tag ' + (taken ? 'tag--ox' : 'tag--night') + '">' +
-      (taken ? '已被接走' : t.state === 'open' ? '待抢' : '已接') + '</span></div>' +
-      '<div class="p"><span class="k2">取</span><span>3 号楼架空层驿站 · 凭取餐标识</span></div>' +
-      '<div class="p"><span class="k2">送</span><span>' + o.addr.building + ' · ' + o.addr.point + '</span></div>' +
-      '<div class="p"><span class="k2">时</span><span>承诺 ' + UI.hhmm(44) + ' 前送达</span></div>' +
-      (taken
-        ? '<div class="split" style="margin-top:10px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4m0 4h.01"/></svg><p>这一段在 12 秒前被 <b>周强</b> 接走。同站同时抢只会有一个人成功，刷新后任务会消失。</p></div>' +
-           '<div class="ft"><span class="m">本段计件<b>¥3.00</b></span><button class="btn btn--sm btn--ghost" onclick="location.hash=\'#/hall\';UI.toast(\'已刷新，任务已被接走\')">刷新任务</button></div>'
-        : '<div class="ft"><span class="m">本段计件<b>¥3.00</b></span>' +
-          (t.state === 'open'
-            ? '<button class="btn btn--sm btn--signal" onclick="Store.claimSeg2();UI.toast(\'抢单成功\');location.hash=\'#/task\'">抢这一段</button>'
-            : '<button class="btn btn--sm btn--ghost" onclick="location.hash=\'#/task\'">继续任务</button>') + '</div>') +
-      '</div>';
+      '<div class="small" style="color:var(--n-ink-3);margin-top:6px;line-height:1.6">新任务出现会推送到这里。' +
+      (others.length ? '<br>另有 ' + others.length + ' 段是别的段次，不归当前身份。' : '<br>当前订单在商家手里。') + '</div></div>';
   } else {
-    var other = me === 'A' ? '二段' : '一段';
-    html += '<div class="center" style="padding:46px 10px">' + UI.ic('box', 32) +
-      '<div style="font-size:14px;font-weight:650;margin-top:12px">这一单的' + other + '不归你</div>' +
-      '<div class="small" style="color:var(--n-ink-3);margin-top:6px;line-height:1.6">当前身份是' + Store.RIDERS[me].tag + '骑手，<br>切换身份或等待其他任务。</div></div>';
+    html += mine.map(function (x) {
+      var o = x.order, t = Store.totals(S, o.no);
+      var qty = t.items.reduce(function (a, b) { return a + b.qty; }, 0);
+      if (x.kind === 'seg1') {
+        return '<div class="hallcard"><div class="t"><b>一段 · 送到中转站</b><span class="tag tag--night">' +
+          (x.state === 'open' ? '待抢' : '已接') + '</span></div>' +
+          '<div class="p"><span class="k2">单</span><span class="mono">' + o.no + '</span></div>' +
+          '<div class="p"><span class="k2">取</span><span>湘味小炒（云栖店）· 一层 B-12</span></div>' +
+          '<div class="p"><span class="k2">存</span><span>3 号楼架空层驿站</span></div>' +
+          '<div class="p"><span class="k2">件</span><span>' + qty + ' 件 · 约 1.2 km</span></div>' +
+          '<div class="ft"><span class="m">本段计件<b>¥2.00</b></span>' +
+          (x.state === 'open'
+            ? '<button class="btn btn--sm btn--signal" id="take-' + o.no + '" onclick="Store.claimSeg1(\'' + o.no + '\');UI.toast(\'抢单成功\');openTask(\'' + o.no + '\')">抢这一段</button>'
+            : '<button class="btn btn--sm btn--ghost" onclick="openTask(\'' + o.no + '\')">继续任务</button>') +
+          '</div></div>';
+      }
+      var taken = x.state === 'taken';
+      return '<div class="hallcard"><div class="t"><b>二段 · 从中转站送达</b><span class="tag ' + (taken ? 'tag--ox' : 'tag--night') + '">' +
+        (taken ? '已被接走' : x.state === 'open' ? '待抢' : '已接') + '</span></div>' +
+        '<div class="p"><span class="k2">单</span><span class="mono">' + o.no + '</span></div>' +
+        '<div class="p"><span class="k2">取</span><span>3 号楼架空层驿站 · 凭取餐标识</span></div>' +
+        '<div class="p"><span class="k2">送</span><span>' + o.addr.building + ' · ' + o.addr.point + '</span></div>' +
+        '<div class="p"><span class="k2">件</span><span>' + qty + ' 件</span></div>' +
+        (taken
+          ? '<div class="split" style="margin-top:10px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4m0 4h.01"/></svg><p>这一段在 12 秒前被 <b>周强</b> 接走。同站同时抢只会有一个人成功，刷新后任务会消失。</p></div>' +
+             '<div class="ft"><span class="m">本段计件<b>¥3.00</b></span><button class="btn btn--sm btn--ghost" onclick="location.hash=\'#/hall\';UI.toast(\'已刷新，任务已被接走\')">刷新任务</button></div>'
+          : '<div class="ft"><span class="m">本段计件<b>¥3.00</b></span>' +
+            (x.state === 'open'
+              ? '<button class="btn btn--sm btn--signal" id="take-' + o.no + '" onclick="Store.claimSeg2(\'' + o.no + '\');UI.toast(\'抢单成功\');openTask(\'' + o.no + '\')">抢这一段</button>'
+              : '<button class="btn btn--sm btn--ghost" onclick="openTask(\'' + o.no + '\')">继续任务</button>') + '</div>') +
+        '</div>';
+    }).join('');
   }
   UI.$('#page').innerHTML = html;
   UI.$('#bottom').innerHTML = '';
 }
 
 /* ---------------- 进行中 ---------------- */
+/* 绑在一笔单上：优先用路由里的 ?no=；没给就取「我名下的第一段」，
+   按订单号挑，不按时间取最后一笔——否则处理 A 单会落到 B 单上。 */
 function vTask() {
-  var o = S.order, st = o ? o.status : null;
+  var o = O;
+  if (!o) {
+    o = Store.ordersOf(S).filter(function (x) {
+      return (me === 'A' && x.seg1.rider === 'A' && ['seg1Claimed', 'picked'].indexOf(x.status) >= 0) ||
+             (me === 'B' && x.seg2.rider === 'B' && ['seg2Claimed', 'seg2Picked'].indexOf(x.status) >= 0);
+    })[0] || null;
+  }
+  var st = o ? o.status : null;
+  local.taskNo = o ? o.no : null;
+  var T2 = Store.totals(S, o ? o.no : null);
   var mine = !!o && ((me === 'A' && o.seg1.rider === 'A') || (me === 'B' && o.seg2.rider === 'B'));
 
   if (!mine) {
     UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>进行中</h1><span></span></div>';
     UI.$('#page').innerHTML = idBar() + '<div class="center" style="padding:60px 14px">' + UI.ic('bike', 34) +
       '<div style="font-size:14px;font-weight:650;margin-top:12px">手上没有进行中的任务</div>' +
-      '<div class="small" style="color:var(--n-ink-3);margin-top:6px">去任务大厅抢一段或二段。</div></div>';
+      '<div class="small" style="color:var(--n-ink-3);margin-top:6px">去任务大厅抢一段或二段，页面会绑定到那一单的订单号。</div></div>';
     UI.$('#bottom').innerHTML = '';
     return;
   }
@@ -236,7 +265,7 @@ function vTask() {
     '</ol>' +
     (st === 'picked' ? stationPanel() : '') +
     (st === 'seg2Claimed' ? '<div class="pn"><div class="pn-h"><span>取餐核对</span><span class="ln"></span><span class="tag">#' + o.no.slice(-4) + ' · 4 件</span></div>' +
-      T.items.map(function (i) {
+      T2.items.map(function (i) {
         return '<div style="display:flex;align-items:baseline;gap:8px;padding:5px 0;font-size:12.5px"><span style="flex:1">' + i.name + '</span><span class="mono" style="color:var(--n-ink-2)">×' + i.qty + '</span></div>';
       }).join('') + '</div>' : '') +
     '<div class="split"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3m12 6l6-6"/></svg>' +
@@ -246,17 +275,17 @@ function vTask() {
       '<button onclick="reportSheet()">' + UI.ic('alert', 14) + '上报异常</button>' +
       '<button onclick="UI.toast(\'演示：联系调度\')">' + UI.ic('phone', 14) + '联系调度</button></div>' +
       '<div class="next-hint">' + cfg.hint + '</div>' +
-      '<button class="btn btn--signal btn--lg btn--block" onclick="confirmStep()">' + cfg.btn + '</button></div>';
+      '<button class="btn btn--signal btn--lg btn--block" onclick="confirmStep(\'' + o.no + '\')">' + cfg.btn + '</button></div>';
 }
 
 function remain() {
-  var o = S.order;
+  var o = Store.orderBy(S, local.taskNo) || Store.current(S) || { seg1: {}, seg2: {} };
   var used = o.seg2.claimedOff ? 29 : o.seg1.pickedOff ? 19 : 12;
   var left = Math.max(3, 44 - used);
   return left + ' 分钟';
 }
 function stationPanel() {
-  return '<div class="pn"><div class="pn-h"><span>放到哪个中转站</span><span class="ln"></span><span class="tag">#' + S.order.no.slice(-4) + ' · 4 件</span></div>' +
+  return '<div class="pn"><div class="pn-h"><span>放到哪个中转站</span><span class="ln"></span><span class="tag">#' + ((Store.orderBy(S, local.taskNo) || {}).no || '—').slice(-4) + ' · ' + (Store.totals(S, local.taskNo).items || []).reduce(function (a, b) { return a + b.qty; }, 0) + ' 件</span></div>' +
     ['3 号楼架空层驿站|顺路 240 m · 已有 2 单在此|顺路', '南门驿站|绕行 610 m · 已有 5 单在此|'].map(function (x) {
       var p = x.split('|');
       return '<button class="opt2 ' + (local.station === p[0] ? 'on' : '') + '" onclick="local.station=\'' + p[0] + '\';render()">' +
@@ -264,12 +293,14 @@ function stationPanel() {
         (p[2] ? '<span class="tag tag--signal">' + p[2] + '</span>' : '') + '</button>';
     }).join('') + '</div>';
 }
-function confirmStep() {
-  var st = S.order.status;
-  if (st === 'seg1Claimed') { Store.pickup(); UI.toast('已取餐，开始配送'); }
-  else if (st === 'picked') { Store.station(); UI.toast('已入站，一段完成'); }
-  else if (st === 'seg2Claimed') { Store.leave(); UI.toast('已出站'); }
-  else if (st === 'seg2Picked') { Store.deliver(); UI.toast('已送达'); }
+function confirmStep(no) {
+  var o = Store.orderBy(S, no);
+  if (!o) return;
+  var st = o.status;
+  if (st === 'seg1Claimed') { Store.pickup(o.no); UI.toast('已取餐，开始配送'); }
+  else if (st === 'picked') { Store.station(o.no); UI.toast('已入站，一段完成'); }
+  else if (st === 'seg2Claimed') { Store.leave(o.no); UI.toast('已出站'); }
+  else if (st === 'seg2Picked') { Store.deliver(o.no); UI.toast('已送达'); }
 }
 function reportSheet() {
   var rs = ['餐品洒漏', '商家未出餐', '联系不上学生', '车辆故障', '其他'];
@@ -280,32 +311,37 @@ function reportSheet() {
 }
 
 /* ---------------- 收入 ---------------- */
+/* 按订单逐笔算：一单一段 ¥2.00，多单就多笔，不拿某一单代表全部 */
 function vEarn() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>收入</h1><span></span></div>';
-  var o = S.order || { no: '—', seg1: {}, seg2: {} };
-  var seg1Pay = (o.seg1.rider === 'A' && o.status !== 'seg1Claimed') ? 200 : 0;
-  var seg2Pay = 0;
-  var paidThis = (me === 'A' ? seg1Pay : 0);
+  var list = Store.ordersOf(S);
+  var seg1Done = list.filter(function (o) { return o.seg1.rider === 'A' && o.seg1.stationOff != null; });
+  var seg2Done = list.filter(function (o) { return o.seg2.rider === 'B' && o.seg2.deliveredOff != null; });
+  var paidThis = seg1Done.length * 200;
   var html = idBar() +
     '<div style="margin-top:14px"><div style="font-size:11.5px;color:var(--n-ink-3)">本月已确认</div>' +
     '<div class="big-num" style="margin-top:6px">' + (me === 'A' ? '¥' + (paidThis / 100).toFixed(2) : '¥4,500.00') + '</div>' +
     '<div class="small" style="color:var(--n-ink-3);margin-top:4px">' + (me === 'A' ? '兼职 · 按段计件，线下发放' : '全职 · 固定月薪，按考勤发放') + '</div></div>';
 
   if (me === 'A') {
-    html += '<div class="pn"><div class="pn-h"><span>计件明细</span><span class="ln"></span><span class="tag">本单</span></div>' +
-      (o.seg1.rider === 'A'
-        ? '<div class="earn-row" style="padding-left:0;padding-right:0"><div class="g"><b>一段 · 入站完成</b><div class="s">' + o.no + ' · ' + UI.hhmm(o.seg1.stationOff || 24) + '</div></div><span class="v">¥2.00</span></div>'
+    html += '<div class="pn"><div class="pn-h"><span>计件明细</span><span class="ln"></span><span class="tag">' + seg1Done.length + ' 段</span></div>' +
+      (seg1Done.length
+        ? seg1Done.map(function (o) {
+            return '<div class="earn-row" style="padding-left:0;padding-right:0"><div class="g"><b>一段 · 入站完成</b>' +
+              '<div class="s">' + o.no + ' · ' + UI.hhmm(o.seg1.stationOff || 24) + '</div></div><span class="v">¥2.00</span></div>';
+          }).join('')
         : '<div style="padding:14px 0;font-size:11.5px;color:var(--n-ink-3)">还没有产生计件。抢到一段并确认入站后，这里会增加 ¥2.00。</div>') +
-      '<div class="earn-row" style="padding-left:0;padding-right:0"><div class="g"><b>二段 · 未接</b><div class="s">二段由其他骑手完成，不计你的件</div></div><span class="v" style="color:var(--n-ink-3)">—</span></div>' +
       '</div>' +
       '<div class="split"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5"/></svg><p>重复确认入站不会重复计薪。异常由调度复核后以调整记录补发。</p></div>';
   } else {
     html += '<div class="pn"><div class="pn-h"><span>本月工作量</span><span class="ln"></span></div>' +
-      '<div class="earn-row" style="padding-left:0"><div class="g"><b>二段完成</b><div class="s">' + (o.seg2.rider === 'B' && o.seg2.deliveredOff != null ? '含 ' + o.no : '暂无') + '</div></div><span class="v">' + (o.seg2.rider === 'B' && o.seg2.deliveredOff != null ? '18 次' : '17 次') + '</span></div>' +
+      '<div class="earn-row" style="padding-left:0"><div class="g"><b>二段完成</b><div class="s">' +
+        (seg2Done.length ? '含 ' + seg2Done.map(function (o) { return o.no; }).join('、') : '暂无') + '</div></div>' +
+        '<span class="v">' + (17 + seg2Done.length) + ' 次</span></div>' +
       '<div class="earn-row" style="padding-left:0"><div class="g"><b>一段完成</b><div class="s">按班次统计</div></div><span class="v">9 次</span></div>' +
       '<div class="earn-row" style="padding-left:0;border-bottom:0"><div class="g"><b>月薪</b><div class="s">固定，不随单量变化</div></div><span class="v">¥4,500.00</span></div>' +
       '</div>' +
-      '<div class="split"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg><p>全职只增加工作量，<b>不产生计件</b>。月薪按约定值发放，扣除项由站长在工资表复核。</p></div>';
+      '<div class="split"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg><p>全职只增加工作量，<b>不产生计件</b>。每一单各自计一次工作量，不会并成一次。</p></div>';
   }
   UI.$('#page').innerHTML = html;
   UI.$('#bottom').innerHTML = '';

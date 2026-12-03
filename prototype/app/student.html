@@ -209,18 +209,32 @@
 <script src="../assets/store.js"></script>
 <script src="../assets/ui.js"></script>
 <script>
-var S, T;
+var S, T, O;
 /* 首页的浏览状态：搜索词、分类、排序都只影响列表，不进订单 */
 var local = { q: '', cat: '全部', sort: 'eta', shopCat: null, payState: null, payBlock: null, quote: null, refundQty: {} };
 
 function route() {
-  var h = (location.hash || '#/home').slice(2).split('/');
+  var h = (location.hash || '#/home').slice(2).split('?')[0].split('/');
   return h[0] || 'home';
 }
+/* 订单详情/售后按 ?no= 定位到具体某一笔，不默认打开「最新一笔」 */
+function qno() {
+  var h = location.hash || '';
+  var i = h.indexOf('?');
+  if (i < 0) return null;
+  var m = h.slice(i + 1).match(/(?:^|&)no=([^&]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
 function go(p) { location.hash = '#/' + p; }
+function openOrder(no) { go('order?no=' + encodeURIComponent(no)); }
 
 function render() {
-  S = Store.get(); T = Store.totals(S);
+  S = Store.get();
+  var want = qno();
+  if (want) Store.focus(want);
+  /* O = 当前这一单（按订单号选中）。没有选中就是 null，不拿数组末尾顶替。 */
+  O = Store.current(S);
+  T = Store.totals(S);
   var r = route();
   var tabs = [['home', '首页', 'home'], ['orders', '订单', 'list'], ['msg', '消息', 'msg']];
   UI.$('#sb').innerHTML = UI.statusHTML();
@@ -729,11 +743,11 @@ function vPay() {
     UI.$('#page').innerHTML = '<div class="center" style="padding:30px 4px 0">' +
       UI.ic('check', 40) + '<div style="font-size:22px;font-weight:800;margin-top:12px">支付成功</div>' +
       '<div class="small muted" style="margin-top:6px">商家已收到新单，正在等待接单</div></div>' +
-      '<div class="card" style="margin-top:24px"><div class="row"><div class="grow"><div class="t">' + S.order.no + '</div>' +
+      '<div class="card" style="margin-top:24px"><div class="row"><div class="grow"><div class="t">' + O.no + '</div>' +
       '<div class="s">汇付流水 ' + S.pay.no + ' · 实付 ' + UI.money(T.total) + '</div></div><span class="tag tag--jade">已支付</span></div></div>' +
       '<p class="small muted" style="margin:14px 0;line-height:1.7">这一单的金额、规格和交付点已经存成快照。之后加菜、换楼、改价都不会改动它。</p>';
     UI.$('#bottom').innerHTML = '<div class="bar"><button class="btn btn--ghost" onclick="go(\'home\')">回首页</button>' +
-      '<button class="btn btn--ink" onclick="go(\'order\')">查看订单</button></div>';
+      '<button class="btn btn--ink" onclick="openOrder(O.no)">查看订单</button></div>';
     return;
   }
 
@@ -812,9 +826,11 @@ function doPay() {
 }
 
 /* ---------------- 订单列表 ---------------- */
+/* 一笔订单一张卡，按订单号分开打开：付第二单不会把第一单挤掉。 */
 function vOrders() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>我的订单</h1><span></span></div>';
-  if (!Store.hasOrder(S)) {
+  var list = Store.ordersOf(S);
+  if (!list.length) {
     UI.$('#page').innerHTML = '<div class="empty" style="padding-top:46px">' + UI.ic('receipt', 30) +
       '<b>还没有订单</b><p>下单并支付后，这一单会出现在这里；学生、商家、站长按同一个订单号核对金额。</p>' +
       '<button class="btn btn--ink" style="margin-top:6px" onclick="go(\'home\')">去点餐</button></div>' +
@@ -822,21 +838,25 @@ function vOrders() {
     UI.$('#bottom').innerHTML = '';
     return;
   }
-  var st = Store.studentState(S), o = S.order;
-  var isActive = ['delivered', 'received', 'rejected'].indexOf(o.status) < 0;
-  var card = '<button class="card" style="width:100%;text-align:left;padding:14px 16px;margin-top:10px" onclick="go(\'order\')">' +
-    '<div style="display:flex;align-items:center;gap:8px"><b style="font-size:14px">' + o.shopName + '</b>' +
-    '<span class="tag ' + (st.key === 'ship' ? 'tag--signal' : st.key === 'done' || st.key === 'got' ? 'tag--jade' : '') + '">' + st.label + '</span>' +
-    '<span class="mono small muted" style="margin-left:auto">' + UI.hhmm(0) + '</span></div>' +
-    '<div class="small muted" style="margin-top:7px">' + T.items.map(function (i) { return i.name + ' ×' + i.qty; }).join('、') + '</div>' +
-    '<div style="display:flex;align-items:flex-end;justify-content:space-between;margin-top:9px">' +
-    '<span class="small muted">' + o.no + '</span>' +
-    '<span class="mono" style="font-size:15px;font-weight:600">' + UI.money(T.total) + '</span></div></button>';
+  var cards = list.slice().reverse().map(function (o) {
+    var st = Store.studentState(S, o.no);
+    var t = Store.totals(S, o.no);
+    return '<button class="card" style="width:100%;text-align:left;padding:14px 16px;margin-top:10px" onclick="openOrder(\'' + o.no + '\')">' +
+      '<div style="display:flex;align-items:center;gap:8px"><b style="font-size:14px">' + o.shopName + '</b>' +
+      '<span class="tag ' + (st.key === 'ship' ? 'tag--signal' : st.key === 'done' || st.key === 'got' ? 'tag--jade' : st.key === 'reject' ? 'tag--ox' : '') + '">' + st.label + '</span>' +
+      '<span class="mono small muted" style="margin-left:auto">' + o.no.slice(-4) + '</span></div>' +
+      '<div class="small muted" style="margin-top:7px">' + t.items.map(function (i) { return i.name + ' ×' + i.qty; }).join('、') + '</div>' +
+      '<div style="display:flex;align-items:flex-end;justify-content:space-between;margin-top:9px">' +
+      '<span class="small muted">' + o.no + '</span>' +
+      '<span class="mono" style="font-size:15px;font-weight:600">' + UI.money(t.total) +
+      (t.refunded ? '<span class="small muted" style="margin-left:6px">已退 ' + UI.money(t.refunded) + '</span>' : '') +
+      '</span></div></button>';
+  }).join('');
   UI.$('#page').innerHTML = '<div style="padding-top:6px">' +
-    '<div class="seg2" style="margin-top:6px"><button class="on">进行中</button><button onclick="UI.toast(\'演示只保留当前这一单\')">已完成</button></div>' +
-    card +
-    '<div class="empty" style="padding-top:34px">' + UI.ic('receipt', 30) + '<b>更早的订单在演示里省略</b>' +
-    '<p>原型只保留当前这一笔，用来跨端联动；真实环境按分页加载。</p></div></div>';
+    '<div class="seg2" style="margin-top:6px"><button class="on">全部 ' + list.length + '</button>' +
+    '<button onclick="UI.toast(\'演示不做筛选，两笔都在上面\')">已退款</button></div>' +
+    cards +
+    '<p class="small muted" style="margin:16px 2px;line-height:1.7">两笔订单各自独立：点哪一张就打开哪一笔，退款、履约和金额互不影响。</p></div>';
   UI.$('#bottom').innerHTML = '';
 }
 
@@ -858,7 +878,7 @@ function vOrder() {
     UI.$('#bottom').innerHTML = '';
     return;
   }
-  var st = Store.studentState(S), o = S.order;
+  var st = Store.studentState(S), o = O;
   UI.$('#bar').innerHTML = '<div class="appbar"><button class="icon-btn" onclick="go(\'orders\')" aria-label="返回" style="color:var(--n-ink-1)">' + UI.ic('back', 21) + '</button>' +
     '<h1 style="color:var(--n-ink-1)">订单详情</h1><button class="icon-btn" style="color:var(--n-ink-1)" onclick="UI.toast(\'演示：更多操作\')">' + UI.ic('more', 18) + '</button></div>';
   UI.$('#bar').style.background = 'var(--night)';
@@ -970,7 +990,7 @@ function refundTag(st) {
   return st === 'done' ? 'tag--jade' : st === 'cancelled' ? '' : 'tag--warn';
 }
 function refundSummary() {
-  var rl = (S.order && S.order.refunds) || [];
+  var rl = (O && O.refunds) || [];
   if (!rl.length) return '少送、漏送可按商品申请，金额受可退余额限制';
   var live = rl.filter(function (r) { return r.state === 'pending' || r.state === 'processing'; });
   if (live.length) return '退款处理中 ' + UI.money(live.reduce(function (a, r) { return a + r.amount; }, 0)) +
@@ -978,7 +998,7 @@ function refundSummary() {
   return '已退款 ' + UI.money(T.refunded) + '，剩余可退 ' + UI.money(T.refundable);
 }
 function reservedQty(id) {
-  return ((S.order && S.order.refunds) || []).filter(function (r) {
+  return ((O && O.refunds) || []).filter(function (r) {
     return r.itemId === id && r.state !== 'cancelled';
   }).reduce(function (a, r) { return a + r.qty; }, 0);
 }
@@ -989,7 +1009,7 @@ function refundAmt(it, k) {
 }
 function vRefund() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--left">' +
-    '<button class="icon-btn" onclick="go(\'order\')" aria-label="返回">' + UI.ic('back', 21) + '</button><h1>售后与退款</h1><span></span></div>';
+    '<button class="icon-btn" onclick="openOrder(O.no)" aria-label="返回">' + UI.ic('back', 21) + '</button><h1>售后与退款</h1><span></span></div>';
   UI.$('#bar').style.background = '';
   UI.$('#page').style.padding = '';
   UI.$('#tabs').style.display = 'none';
@@ -1000,7 +1020,7 @@ function vRefund() {
     return;
   }
 
-  var rl = S.order.refunds || [];
+  var rl = O.refunds || [];
   var q = local.refundQty || {};
   var amount = Object.keys(q).filter(function (k) { return q[k] > 0; }).reduce(function (a, id) {
     var it = T.items.filter(function (x) { return x.id === id; })[0];
@@ -1014,8 +1034,9 @@ function vRefund() {
   var head =
     '<div class="card pad" style="margin-top:6px">' +
       '<div style="display:flex;align-items:baseline;justify-content:space-between">' +
-        '<span style="font-size:11.5px;color:var(--ink-3)">可退余额</span>' +
-        '<span class="mono" style="font-size:22px;font-weight:600">' + UI.money(T.refundable) + '</span></div>' +
+        '<span style="font-size:11.5px;color:var(--ink-3)">订单 ' + O.no + ' · ' + Store.studentState(S).label + '</span>' +
+        '<span style="font-size:11.5px;color:var(--ink-3)">可退余额</span></div>' +
+      '<div class="mono" style="font-size:22px;font-weight:600;margin-top:2px">' + UI.money(T.refundable) + '</div>' +
       '<div class="bill" style="padding:0;margin-top:4px">' +
         '<div class="l"><span>实付</span><b>' + UI.num(T.total) + '</b></div>' +
         '<div class="l"><span>已退款</span><b>' + UI.num(T.refunded) + '</b></div>' +
@@ -1073,7 +1094,7 @@ function vRefund() {
 
   UI.$('#page').innerHTML = '<div style="padding:2px 18px 0">' + head + records + apply + rules + '</div>';
   UI.$('#bottom').innerHTML = '<div class="bar">' +
-    '<button class="btn btn--ghost" onclick="go(\'order\')">返回订单</button>' +
+    '<button class="btn btn--ghost" onclick="openOrder(O.no)">返回订单</button>' +
     (lastLive && lastLive.state === 'pending'
       ? '<button class="btn btn--ink" onclick="simApprove(\'' + lastLive.id + '\')">模拟商家同意</button>'
       : lastLive && lastLive.state === 'processing'
@@ -1119,7 +1140,7 @@ function vMsg() {
     UI.$('#bottom').innerHTML = '';
     return;
   }
-  var st = Store.studentState(S), o = S.order, out = [];
+  var st = Store.studentState(S), o = O, out = [];
   out.push({ t: 0, b: '订单已支付', p: '商家正在确认这一单，请稍候。' });
   if (o.acceptedOff != null) out.push({ t: o.acceptedOff, b: '商家已接单', p: '餐品开始制作，出餐后会交给骑手。' });
   if (o.cookedOff != null) out.push({ t: o.cookedOff, b: '已出餐', p: '餐品已打包，等待骑手取餐。' });

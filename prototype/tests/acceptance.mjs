@@ -324,7 +324,7 @@ check('B24 支付页出现确认按钮', await has('确认支付'));
 await click('.bar .btn', '确认支付');
 await sleep(1900);
 check('B25 恢复后支付成功', await has('支付成功'));
-check('B26 订单归属湘味且运费 ¥3', (await evaluate("Store.get().order.shopId")) === 'xiang' && (await evaluate('Store.get().order.delivery')) === 300);
+check('B26 订单归属湘味且运费 ¥3', (await evaluate("Store.current(Store.get()).shopId")) === 'xiang' && (await evaluate('Store.current(Store.get()).delivery')) === 300);
 
 /* ---------------- 收尾 ---------------- */
 /* 全路由巡检：页面改动只碰学生端与商家端，但共用的 store.js 是四端同源，
