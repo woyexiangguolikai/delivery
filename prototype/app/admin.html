@@ -48,6 +48,8 @@
 <script src="../assets/ui.js"></script>
 <script>
 var S, T, O, sel = null;
+/* 薪酬页的浏览状态：看哪个骑手、哪个月。放 local 里，不写进业务数据 */
+var local = { rider: 'A', payPeriod: null };
 
 function route(){ return (location.hash || '#/overview').slice(2).split('?')[0].split('/')[0] || 'overview'; }
 function qno(){
@@ -429,49 +431,124 @@ function vFinance(){
 }
 
 /* ---------------- 薪酬 ---------------- */
+/* 按「骑手 + 工资期间」核：应付、已登记实付、待付余额，逐段能追到原订单。
+   登记发放是写动作，不是弹个成功提示：金额、付款时间、经办人、凭证编号都要落库，
+   同一张凭证只能抵扣一次，全职一个月只有一条基本工资记录。 */
+function payPeriodNow() { return local.payPeriod || Store.periodNow(); }
+function prevPeriod(p) {
+  var y = +p.slice(0, 4), m = +p.slice(5, 7);
+  m -= 1; if (m < 1) { m = 12; y -= 1; }
+  return y + '-' + ('0' + m).slice(-2);
+}
 function vPayroll(){
   var list = Store.ordersOf(S);
   if (!list.length) {
-    UI.$('#view').innerHTML = emptyView('薪酬', '还没有订单，也就没有计件与工作量。骑手完成一段或二段后，这里会出现应付。');
+    UI.$('#view').innerHTML = emptyView('薪酬', '还没有订单，也就没有段次与工作量。骑手完成一段或二段后，这里会出现应付。');
     return;
   }
-  /* 计件按单累加：两笔单就是两段，不会并成一段 */
-  var seg1Done = list.filter(function (x) { return x.seg1.rider === 'A' && x.seg1.stationOff != null; });
-  var seg2Done = list.filter(function (x) { return x.seg2.rider === 'B' && x.seg2.deliveredOff != null; });
-  var aPay = seg1Done.length * 200;
-  var bWork = seg2Done.length;
+  var period = payPeriodNow();
+  var p = Store.payroll(S, local.rider, period);
+  var r = Store.RIDERS[local.rider];
+
+  var tabs = ['A', 'B'].map(function (k) {
+    var x = Store.RIDERS[k];
+    return '<button class="' + (local.rider === k ? 'on' : '') + '" onclick="local.rider=\'' + k + '\';render()">' +
+      x.tag + ' ' + x.name + '</button>';
+  }).join('');
+  var periods = [period, prevPeriod(period)].map(function (x) {
+    return '<option value="' + x + '"' + (x === period ? ' selected' : '') + '>' + x + '</option>';
+  }).join('');
+
+  var detail = p.type === 'part'
+    ? '<table class="tbl"><thead><tr><th>原单</th><th>段次</th><th>完成</th><th class="r">计件</th></tr></thead><tbody>' +
+      (p.rows.length
+        ? p.rows.map(function (x) {
+            return '<tr><td><div class="no">' + x.no + '</div><div class="sub">' + x.shopName + '</div></td>' +
+              '<td>' + (x.seg === 'seg1' ? '一段 · 送到中转站' : '二段 · 从中转站送达') + '</td>' +
+              '<td class="mono">' + UI.hhmm(x.at || 0) + '</td><td class="r">' + UI.num(x.amount) + '</td></tr>';
+          }).join('')
+        : '<tr><td colspan="4"><div class="empty-mini">这一期间还没有完成的段。</div></td></tr>') +
+      '</tbody></table>'
+    : '<table class="tbl"><thead><tr><th>原单</th><th>段次</th><th>完成</th><th class="r">工作量</th></tr></thead><tbody>' +
+      (p.rows.length
+        ? p.rows.map(function (x) {
+            return '<tr><td><div class="no">' + x.no + '</div><div class="sub">' + x.shopName + '</div></td>' +
+              '<td>' + (x.seg === 'seg1' ? '一段 · 送到中转站' : '二段 · 从中转站送达') + '</td>' +
+              '<td class="mono">' + UI.hhmm(x.at || 0) + '</td><td class="r">1 次</td></tr>';
+          }).join('')
+        : '<tr><td colspan="4"><div class="empty-mini">这一期间还没有完成的段。</div></td></tr>') +
+      '</tbody></table>';
+
   UI.$('#view').innerHTML = '<div class="content">' +
-    '<div class="grid2">' +
-      '<div class="panel"><div class="panel-h"><b>兼职计件 · 李佳</b><span class="right">按段结算</span></div>' +
-        '<table class="tbl"><thead><tr><th>原单</th><th>段次</th><th>触发</th><th class="r">应付</th></tr></thead><tbody>' +
-        (seg1Done.length ? seg1Done.map(function (x) {
-            return '<tr><td>' + x.no + '</td><td>一段</td><td class="sub">入站 ' + UI.hhmm(x.seg1.stationOff||24) + '</td><td class="r">2.00</td></tr>';
-          }).join('') :
-          '<tr><td colspan="4"><div class="empty-mini">还没有一段应付。确认入站后才产生。</div></td></tr>') +
-        '</tbody></table>' +
-        '<div style="padding:12px 14px"><div class="kv"><span class="l">本期应付</span><b>' + UI.money(aPay) + '</b></div>' +
-        '<div class="kv"><span class="l">调整</span><b>0.00</b></div>' +
-        '<div class="kv"><span class="l">待发放</span><b>' + UI.money(aPay) + '</b></div></div></div>' +
-      '<div class="panel"><div class="panel-h"><b>全职月薪 · 王明远</b><span class="right">固定月薪</span></div>' +
-        '<div style="padding:14px"><div class="kv"><span class="l">约定月薪</span><b>¥4,500.00</b></div>' +
-        '<div class="kv"><span class="l">本月完成工作量</span><b>' + (17 + bWork) + ' 次</b></div>' +
-        '<div class="kv"><span class="l">本演示订单</span><b>' + seg2Done.map(function (x) { return x.no.slice(-4); }).join('、') + '</b></div>' +
-        '<div class="kv"><span class="l">本单增加</span><b>' + (bWork ? '二段 +' + bWork + '（不计件）' : '—') + '</b></div>' +
-        '<div class="kv"><span class="l">本月应发</span><b>¥4,500.00</b></div>' +
-        '<p class="hint" style="margin-top:10px">全职一段、二段都只增加工作量，月薪按约定值发放。</p></div></div>' +
+    '<div class="kpis">' +
+      kpi('应付', UI.money(p.due), p.type === 'full' ? '当月月薪' : '一段 ' + UI.money(Store.PAY.seg1) + ' · 二段 ' + UI.money(Store.PAY.seg2), false) +
+      kpi('已登记实付', UI.money(p.paid), p.payouts.length + ' 笔登记', false) +
+      kpi('待付余额', UI.money(p.remain), p.remain ? '未结清' : '已结清', p.remain > 0) +
+      kpi('工作量', p.workload.total + ' 段', '一段 ' + p.workload.seg1 + ' · 二段 ' + p.workload.seg2, false) +
     '</div>' +
-    '<div class="panel" style="margin-top:14px"><div class="panel-h"><b>线下发放登记</b><span class="right">已登记不可重复核销</span></div>' +
-      '<div style="padding:14px"><div class="form-grid" style="grid-template-columns:repeat(4,1fr)">' +
-        '<div class="field"><label>金额</label><input value="' + (aPay/100).toFixed(2) + '"></div>' +
-        '<div class="field"><label>发放时间</label><input value="' + dateStr().slice(0,10) + '"></div>' +
-        '<div class="field"><label>经办人</label><input value="陈立"></div>' +
-        '<div class="field"><label>凭证编号</label><input value="PAY-' + String(Date.now()).slice(-6) + '"></div></div>' +
-      '<div style="display:flex;gap:8px;margin-top:12px"><button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：导出清单\')">导出清单</button>' +
-      '<button class="btn btn--sm btn--ink" onclick="UI.toast(\'已登记，待付差额同步更新\')">登记实付</button></div>' +
-      '<p class="hint" style="margin-top:10px">登记错误不删除原记录，追加更正记录并保留追溯。</p></div>' +
-      '<table class="tbl"><thead><tr><th>日期</th><th>骑手</th><th>类型</th><th class="r">金额</th><th>凭证</th><th>经办</th></tr></thead><tbody>' +
-      '<tr><td>演示</td><td>李佳</td><td>兼职计件</td><td class="r">—</td><td class="mono">—</td><td>陈立</td></tr></tbody></table>' +
-    '</div></div>';
+    '<div class="panel" style="margin-top:14px">' +
+      '<div class="panel-h"><b>应付明细</b><span class="right">' + r.tag + ' · ' + r.name + ' · ' + period + '</span></div>' +
+      '<div style="padding:10px 14px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+        '<div class="tabs" style="margin:0;border:0">' + tabs + '</div>' +
+        '<select onchange="local.payPeriod=this.value;render()" style="height:28px;border:1px solid var(--border-2);border-radius:7px;font:inherit;font-size:12px;padding:0 8px;background:var(--bg)">' + periods + '</select>' +
+        '<span class="small muted" style="margin-left:auto">' + p.dueNote + '</span>' +
+      '</div>' +
+      detail +
+      '<div style="padding:12px 14px;border-top:1px solid var(--border)"><div class="kv"><span class="l">应付</span><b>' + UI.money(p.due) + '</b></div>' +
+      '<div class="kv"><span class="l">已登记实付</span><b>' + UI.money(p.paid) + '</b></div>' +
+      '<div class="kv"><span class="l">待付余额</span><b>' + UI.money(p.remain) + '</b></div>' +
+      (p.type === 'full' ? '<div class="kv"><span class="l">本月基本工资记录</span><b>' + p.baseCount + ' 条</b></div>' : '') +
+      '</div>' +
+    '</div>' +
+    '<div class="panel" style="margin-top:14px"><div class="panel-h"><b>登记线下发放</b><span class="right">录入即改动待付，重复凭证不重复抵扣</span></div>' +
+      '<div style="padding:14px"><div class="form-grid">' +
+        '<div class="field"><label>金额（元）</label><input id="pay-amount" value="' + (p.remain / 100).toFixed(2) + '"></div>' +
+        '<div class="field"><label>付款时间</label><input id="pay-date" value="' + dateStr().slice(0, 10) + '"></div>' +
+      '</div>' +
+      '<div class="form-grid" style="margin-top:10px">' +
+        '<div class="field"><label>经办人</label><input id="pay-handler" value="陈立"></div>' +
+        '<div class="field"><label>凭证编号</label><input id="pay-voucher" placeholder="如 PAY-' + period.replace('-', '') + '-001"></div>' +
+      '</div>' +
+      '<div style="display:flex;gap:8px;margin-top:12px"><button class="btn btn--sm btn--ghost" style="flex:1" onclick="UI.toast(\'演示：导出工资表\')">导出工资表</button>' +
+      '<button class="btn btn--sm btn--ink" style="flex:1" onclick="registerPay()">登记实付</button></div>' +
+      '<p class="hint" style="margin-top:10px">登记后立即更新待付余额并留档；同一凭证重复提交只认第一次，余额不变。</p></div>' +
+    '</div>' +
+    '<div class="panel" style="margin-top:14px"><div class="panel-h"><b>发放记录</b><span class="right">' + p.payouts.length + ' 笔 · 可对凭证</span></div>' +
+      '<table class="tbl"><thead><tr><th>付款时间</th><th>类型</th><th>凭证</th><th>经办</th><th class="r">金额</th></tr></thead><tbody>' +
+      (p.payouts.length
+        ? p.payouts.map(function (x) {
+            return '<tr><td class="mono">' + x.paidAt + '</td><td>' + (x.kind === 'base' ? '月薪' : '计件') + '</td>' +
+              '<td class="mono">' + x.voucher + '</td><td>' + x.handler + '</td><td class="r">' + UI.num(x.amount) + '</td></tr>';
+          }).join('')
+        : '<tr><td colspan="5"><div class="empty-mini">还没有登记发放。登记后会在这里留档。</div></td></tr>') +
+      '</tbody></table>' +
+      '<p class="hint" style="margin:12px 14px;line-height:1.7">发放记录按「骑手 + 工资期间」存，刷新后仍在；金额为分，显示时两位小数。</p>' +
+    '</div>' +
+  '</div>';
+}
+
+function registerPay() {
+  var r = Store.registerPayout({
+    riderId: local.rider,
+    period: payPeriodNow(),
+    amount: (UI.$('#pay-amount') || {}).value,
+    paidAt: (UI.$('#pay-date') || {}).value,
+    handler: (UI.$('#pay-handler') || {}).value,
+    voucher: (UI.$('#pay-voucher') || {}).value
+  });
+  if (r.ok) {
+    UI.toast(r.dup
+      ? '这张凭证已经登记过，待付不变'
+      : '已登记 ' + UI.money(r.amount) + '，待付 ' + UI.money(r.remain));
+  } else {
+    UI.toast(
+      r.block === 'over' ? '超过待付余额 ' + UI.money(r.remain) :
+      r.block === 'voucher' ? '请填写凭证编号' :
+      r.block === 'amount' ? '请填写有效金额' :
+      r.block === 'base-exists' ? '本月基本工资已经登记过一条' :
+      r.block === 'settled' ? '这一期间已经结清' : '登记失败');
+  }
+  render();
 }
 
 /* ---------------- 营销 ---------------- */

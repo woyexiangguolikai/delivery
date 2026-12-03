@@ -143,18 +143,16 @@ function idBar(title) {
 function vHall() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>任务大厅</h1>' +
     '<button class="icon-btn" onclick="UI.toast(\'演示：刷新任务\')">' + UI.ic('refresh', 19) + '</button></div>';
-  var all = Store.riderTasks(S);
-  var mine = all.filter(function (x) { return (x.kind === 'seg1' && me === 'A') || (x.kind === 'seg2' && me === 'B'); });
-  var others = all.filter(function (x) { return mine.indexOf(x) < 0; });
+  /* 段次不绑人：开放的一段、二段谁都能抢；已经接走的只会回到接单那个人的列表里 */
+  var mine = Store.riderTasks(S, me);
   var html = idBar();
 
-  html += '<p class="small" style="color:var(--n-ink-3);margin:10px 0 0;line-height:1.6">云栖校区站 · 3 号楼架空层驿站<br>抢单后 30 秒内确认，否则释放回池。同时有多单时按单号分开抢。</p>';
+  html += '<p class="small" style="color:var(--n-ink-3);margin:10px 0 0;line-height:1.6">云栖校区站 · 3 号楼架空层驿站<br>抢单后 30 秒内确认，否则释放回池。一段二段谁都能接，按单号分开抢。</p>';
 
   if (!mine.length) {
     html += '<div class="center" style="padding:52px 10px">' + UI.ic('box', 34) +
       '<div style="font-size:14px;font-weight:650;margin-top:12px">暂时没有可接的任务</div>' +
-      '<div class="small" style="color:var(--n-ink-3);margin-top:6px;line-height:1.6">新任务出现会推送到这里。' +
-      (others.length ? '<br>另有 ' + others.length + ' 段是别的段次，不归当前身份。' : '<br>当前订单在商家手里。') + '</div></div>';
+      '<div class="small" style="color:var(--n-ink-3);margin-top:6px;line-height:1.6">新任务出现会推送到这里。<br>当前订单可能还在商家手里，或已被其他骑手接走。</div></div>';
   } else {
     html += mine.map(function (x) {
       var o = x.order, t = Store.totals(S, o.no);
@@ -168,7 +166,7 @@ function vHall() {
           '<div class="p"><span class="k2">件</span><span>' + qty + ' 件 · 约 1.2 km</span></div>' +
           '<div class="ft"><span class="m">本段计件<b>¥2.00</b></span>' +
           (x.state === 'open'
-            ? '<button class="btn btn--sm btn--signal" id="take-' + o.no + '" onclick="Store.claimSeg1(\'' + o.no + '\');UI.toast(\'抢单成功\');openTask(\'' + o.no + '\')">抢这一段</button>'
+            ? '<button class="btn btn--sm btn--signal" id="take-' + o.no + '" onclick="claim(\'' + o.no + '\',\'seg1\')">抢这一段</button>'
             : '<button class="btn btn--sm btn--ghost" onclick="openTask(\'' + o.no + '\')">继续任务</button>') +
           '</div></div>';
       }
@@ -184,7 +182,7 @@ function vHall() {
              '<div class="ft"><span class="m">本段计件<b>¥3.00</b></span><button class="btn btn--sm btn--ghost" onclick="location.hash=\'#/hall\';UI.toast(\'已刷新，任务已被接走\')">刷新任务</button></div>'
           : '<div class="ft"><span class="m">本段计件<b>¥3.00</b></span>' +
             (x.state === 'open'
-              ? '<button class="btn btn--sm btn--signal" id="take-' + o.no + '" onclick="Store.claimSeg2(\'' + o.no + '\');UI.toast(\'抢单成功\');openTask(\'' + o.no + '\')">抢这一段</button>'
+              ? '<button class="btn btn--sm btn--signal" id="take-' + o.no + '" onclick="claim(\'' + o.no + '\',\'seg2\')">抢这一段</button>'
               : '<button class="btn btn--sm btn--ghost" onclick="openTask(\'' + o.no + '\')">继续任务</button>') + '</div>') +
         '</div>';
     }).join('');
@@ -200,16 +198,24 @@ function vTask() {
   var o = O;
   if (!o) {
     o = Store.ordersOf(S).filter(function (x) {
-      return (me === 'A' && x.seg1.rider === 'A' && ['seg1Claimed', 'picked'].indexOf(x.status) >= 0) ||
-             (me === 'B' && x.seg2.rider === 'B' && ['seg2Claimed', 'seg2Picked'].indexOf(x.status) >= 0);
+      return (x.seg1.rider === me && x.seg1.stationOff == null && ['seg1Claimed', 'picked'].indexOf(x.status) >= 0) ||
+             (x.seg2.rider === me && x.seg2.deliveredOff == null && ['seg2Claimed', 'seg2Picked'].indexOf(x.status) >= 0);
     })[0] || null;
   }
   var st = o ? o.status : null;
   local.taskNo = o ? o.no : null;
   var T2 = Store.totals(S, o ? o.no : null);
-  var mine = !!o && ((me === 'A' && o.seg1.rider === 'A') || (me === 'B' && o.seg2.rider === 'B'));
+  /* 我在这单上是哪一段：先看没做完的，再看做完的。
+     段次不按身份预设——A 也可能在二段，B 也可能在一段。 */
+  var seg = null;
+  if (o) {
+    if (o.seg2.rider === me && o.seg2.deliveredOff == null) seg = 'seg2';
+    else if (o.seg1.rider === me && o.seg1.stationOff == null) seg = 'seg1';
+    else if (o.seg2.rider === me) seg = 'seg2done';
+    else if (o.seg1.rider === me) seg = 'seg1done';
+  }
 
-  if (!mine) {
+  if (!seg) {
     UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>进行中</h1><span></span></div>';
     UI.$('#page').innerHTML = idBar() + '<div class="center" style="padding:60px 14px">' + UI.ic('bike', 34) +
       '<div style="font-size:14px;font-weight:650;margin-top:12px">手上没有进行中的任务</div>' +
@@ -225,8 +231,8 @@ function vTask() {
     seg2Picked: { k: '下一步 · 送达', dest: o.addr.building, m: [o.addr.point + ' · 电话 138****6621', '承诺 ' + UI.hhmm(44) + ' 前'], btn: '确认送达', hint: '送达后由学生确认取餐', step: 3 }
   }[st];
 
-  if (!cfg) {
-    var aDone = me === 'A';
+  if (!cfg || seg === 'seg1done' || seg === 'seg2done') {
+    var aDone = seg === 'seg1done';
     UI.$('#bar').innerHTML = '<div class="appbar appbar--plain"><h1>' + (aDone ? '一段完成' : '任务完成') + '</h1><span></span></div>';
     UI.$('#page').innerHTML = idBar() +
       '<div class="center" style="padding:38px 14px">' + UI.ic('check', 38) +
@@ -236,11 +242,13 @@ function vTask() {
       '<div class="pn"><div class="pn-h"><span>本单记录</span><span class="ln"></span></div>' +
       '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">单号</span><span class="mono">' + o.no + '</span></div>' +
       (aDone
-        ? '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">你的段次</span><span>一段 · 李佳</span></div>' +
-          '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">本段计件</span><span class="mono" style="color:var(--n-jade)">¥2.00</span></div>' +
+        ? '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">你的段次</span><span>一段 · ' + Store.RIDERS[me].name + '</span></div>' +
+          '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">' + (Store.RIDERS[me].type === 'full' ? '工作量' : '本段计件') + '</span><span class="mono" style="color:var(--n-jade)">' +
+            (Store.RIDERS[me].type === 'full' ? '全职 +1 次（不另计件）' : UI.money(Store.PAY.seg1)) + '</span></div>' +
           '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">二段</span><span>' + (o.seg2.rider ? '已由 ' + Store.RIDERS[o.seg2.rider].name + ' 接走' : '已开放给同站骑手') + '</span></div>'
-        : '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">你的段次</span><span>二段 · 王明远</span></div>' +
-          '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">工作量</span><span>全职 +1 次（不另计件）</span></div>') +
+        : '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">你的段次</span><span>二段 · ' + Store.RIDERS[me].name + '</span></div>' +
+          '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">' + (Store.RIDERS[me].type === 'full' ? '工作量' : '本段计件') + '</span><span class="mono" style="color:var(--n-jade)">' +
+            (Store.RIDERS[me].type === 'full' ? '全职 +1 次（不另计件）' : UI.money(Store.PAY.seg2)) + '</span></div>') +
       '</div>' +
       (aDone ? '<div class="split" style="margin-top:12px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5"/></svg><p>去大厅看看有没有新任务。<b>重复确认入站不会重复计薪。</b></p></div>' : '');
     UI.$('#bottom').innerHTML = '';
@@ -248,14 +256,14 @@ function vTask() {
   }
 
   UI.$('#bar').innerHTML = '<div class="appbar appbar--left"><button class="icon-btn" onclick="location.hash=\'#/hall\'" aria-label="回大厅">' + UI.ic('back', 21) + '</button><h1>配送中</h1>' +
-    '<span class="tag tag--signal" style="justify-self:end;margin-right:6px">' + (me === 'A' ? '一段' : '二段') + '</span></div>';
+    '<span class="tag tag--signal" style="justify-self:end;margin-right:6px">' + (seg === 'seg1' ? '一段' : '二段') + '</span></div>';
 
   UI.$('#page').innerHTML =
     '<p class="k">' + cfg.k + '</p>' +
     '<h2 class="dest">' + cfg.dest + '</h2>' +
     '<p class="dest-m"><span>' + cfg.m[0] + '</span><span style="color:rgba(var(--light-rgb),.28)">·</span><span>' + cfg.m[1] + '</span></p>' +
     '<div class="timebox"><div><div class="lb">承诺送达</div><div class="big">' + UI.hhmm(44) + '</div></div>' +
-      '<div class="due">剩余<b>' + remain() + '</b>' + (me === 'A' ? '一段已用 ' : '二段已用 ') + (st === 'seg1Claimed' ? '12' : st === 'picked' ? '19' : st === 'seg2Claimed' ? '2' : '5') + ' 分</div>' +
+      '<div class="due">剩余<b>' + remain() + '</b>' + (seg === 'seg1' ? '一段已用 ' : '二段已用 ') + (st === 'seg1Claimed' ? '12' : st === 'picked' ? '19' : st === 'seg2Claimed' ? '2' : '5') + ' 分</div>' +
       '<div class="meter"><i style="width:' + (st === 'seg1Claimed' ? 30 : st === 'picked' ? 48 : st === 'seg2Claimed' ? 62 : 80) + '%"></i></div></div>' +
     '<ol class="steps">' +
       '<li class="done"><i></i><b>取餐</b><time>' + UI.hhmm(19) + '</time></li>' +
@@ -269,7 +277,7 @@ function vTask() {
         return '<div style="display:flex;align-items:baseline;gap:8px;padding:5px 0;font-size:12.5px"><span style="flex:1">' + i.name + '</span><span class="mono" style="color:var(--n-ink-2)">×' + i.qty + '</span></div>';
       }).join('') + '</div>' : '') +
     '<div class="split"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3m12 6l6-6"/></svg>' +
-      '<p>' + (me === 'A' ? '入站后一段结束，系统只开<b>一条二段任务</b>。<br>二段由同站骑手接走，你不用等餐。' : '你接的是二段。<b>学生看不到段次</b>，全程只显示配送中。') + '</p></div>';
+      '<p>' + (seg === 'seg1' ? '入站后一段结束，系统只开<b>一条二段任务</b>。<br>二段由同站骑手接走，你不用等餐。' : '你接的是二段。<b>学生看不到段次</b>，全程只显示配送中。') + '</p></div>';
 
   UI.$('#bottom').innerHTML = '<div class="actions"><div class="act-row">' +
       '<button onclick="reportSheet()">' + UI.ic('alert', 14) + '上报异常</button>' +
@@ -293,14 +301,32 @@ function stationPanel() {
         (p[2] ? '<span class="tag tag--signal">' + p[2] + '</span>' : '') + '</button>';
     }).join('') + '</div>';
 }
+/* 确认动作带身份：只有这一段记录在案的骑手才改得动。
+   重复点只会得到 dup，不会重复计工作量，也不会再开一条二段任务。 */
+function claim(no, seg) {
+  var r = seg === 'seg1' ? Store.claimSeg1(no, me) : Store.claimSeg2(no, me);
+  if (!r.ok) {
+    UI.toast(r.block === 'taken'
+      ? '这一段已经被 ' + (r.by && Store.RIDERS[r.by] ? Store.RIDERS[r.by].name : '别人') + ' 接走'
+      : '现在还不能接这一段');
+    render();
+    return;
+  }
+  UI.toast('抢单成功');
+  openTask(no);
+}
 function confirmStep(no) {
   var o = Store.orderBy(S, no);
   if (!o) return;
-  var st = o.status;
-  if (st === 'seg1Claimed') { Store.pickup(o.no); UI.toast('已取餐，开始配送'); }
-  else if (st === 'picked') { Store.station(o.no); UI.toast('已入站，一段完成'); }
-  else if (st === 'seg2Claimed') { Store.leave(o.no); UI.toast('已出站'); }
-  else if (st === 'seg2Picked') { Store.deliver(o.no); UI.toast('已送达'); }
+  var st = o.status, r = null;
+  if (st === 'seg1Claimed') { r = Store.pickup(o.no, me); if (r.ok) UI.toast(r.dup ? '这一单已经取过餐' : '已取餐，开始配送'); }
+  else if (st === 'picked') { r = Store.station(o.no, me); if (r.ok) UI.toast(r.dup ? '已经入过站，二段不会重复开' : '已入站，一段完成'); }
+  else if (st === 'seg2Claimed') { r = Store.leave(o.no, me); if (r.ok) UI.toast(r.dup ? '已经出过站' : '已出站'); }
+  else if (st === 'seg2Picked') { r = Store.deliver(o.no, me); if (r.ok) UI.toast(r.dup ? '已经确认过送达，不重复计工作量' : '已送达'); }
+  if (r && !r.ok) {
+    UI.toast(r.block === 'not-yours' ? '这一段不是你的，操作没有生效' : '当前状态不能确认');
+    render();
+  }
 }
 function reportSheet() {
   var rs = ['餐品洒漏', '商家未出餐', '联系不上学生', '车辆故障', '其他'];
@@ -311,38 +337,55 @@ function reportSheet() {
 }
 
 /* ---------------- 收入 ---------------- */
-/* 按订单逐笔算：一单一段 ¥2.00，多单就多笔，不拿某一单代表全部 */
+/* 按「人 + 工资期间」读薪酬：明细逐段列出、每段都能追到原订单号。
+   兼职按段计件，全职只记工作量、按当月月薪。发放记录来自站长登记的那几张凭证。 */
 function vEarn() {
   UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>收入</h1><span></span></div>';
-  var list = Store.ordersOf(S);
-  var seg1Done = list.filter(function (o) { return o.seg1.rider === 'A' && o.seg1.stationOff != null; });
-  var seg2Done = list.filter(function (o) { return o.seg2.rider === 'B' && o.seg2.deliveredOff != null; });
-  var paidThis = seg1Done.length * 200;
+  var p = Store.payroll(S, me);
+  var r = Store.RIDERS[me];
   var html = idBar() +
-    '<div style="margin-top:14px"><div style="font-size:11.5px;color:var(--n-ink-3)">本月已确认</div>' +
-    '<div class="big-num" style="margin-top:6px">' + (me === 'A' ? '¥' + (paidThis / 100).toFixed(2) : '¥4,500.00') + '</div>' +
-    '<div class="small" style="color:var(--n-ink-3);margin-top:4px">' + (me === 'A' ? '兼职 · 按段计件，线下发放' : '全职 · 固定月薪，按考勤发放') + '</div></div>';
+    '<div style="margin-top:14px"><div style="font-size:11.5px;color:var(--n-ink-3)">' + p.period + ' 应付</div>' +
+    '<div class="big-num" style="margin-top:6px">' + UI.money(p.due) + '</div>' +
+    '<div class="small" style="color:var(--n-ink-3);margin-top:4px">' + p.dueNote + '</div></div>';
 
-  if (me === 'A') {
-    html += '<div class="pn"><div class="pn-h"><span>计件明细</span><span class="ln"></span><span class="tag">' + seg1Done.length + ' 段</span></div>' +
-      (seg1Done.length
-        ? seg1Done.map(function (o) {
-            return '<div class="earn-row" style="padding-left:0;padding-right:0"><div class="g"><b>一段 · 入站完成</b>' +
-              '<div class="s">' + o.no + ' · ' + UI.hhmm(o.seg1.stationOff || 24) + '</div></div><span class="v">¥2.00</span></div>';
+  if (r.type === 'part') {
+    html += '<div class="pn"><div class="pn-h"><span>计件明细</span><span class="ln"></span><span class="tag">' + p.workload.total + ' 段</span></div>' +
+      (p.rows.length
+        ? p.rows.map(function (x) {
+            return '<div class="earn-row" style="padding-left:0;padding-right:0"><div class="g"><b>' + x.label + '</b>' +
+              '<div class="s">' + x.no + ' · ' + UI.hhmm(x.at || 0) + '</div></div><span class="v">' + UI.money(x.amount) + '</span></div>';
           }).join('')
-        : '<div style="padding:14px 0;font-size:11.5px;color:var(--n-ink-3)">还没有产生计件。抢到一段并确认入站后，这里会增加 ¥2.00。</div>') +
+        : '<div style="padding:14px 0;font-size:11.5px;color:var(--n-ink-3)">还没有完成的段。确认入站（一段）或确认送达（二段）后才会记账。</div>') +
       '</div>' +
-      '<div class="split"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5"/></svg><p>重复确认入站不会重复计薪。异常由调度复核后以调整记录补发。</p></div>';
+      '<div class="pn"><div class="pn-h"><span>本月结算</span><span class="ln"></span></div>' +
+      '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">应付</span><span class="mono">' + UI.money(p.due) + '</span></div>' +
+      '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">已登记实付</span><span class="mono">' + UI.money(p.paid) + '</span></div>' +
+      '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">待付</span><span class="mono">' + UI.money(p.remain) + '</span></div></div>';
   } else {
     html += '<div class="pn"><div class="pn-h"><span>本月工作量</span><span class="ln"></span></div>' +
-      '<div class="earn-row" style="padding-left:0"><div class="g"><b>二段完成</b><div class="s">' +
-        (seg2Done.length ? '含 ' + seg2Done.map(function (o) { return o.no; }).join('、') : '暂无') + '</div></div>' +
-        '<span class="v">' + (17 + seg2Done.length) + ' 次</span></div>' +
-      '<div class="earn-row" style="padding-left:0"><div class="g"><b>一段完成</b><div class="s">按班次统计</div></div><span class="v">9 次</span></div>' +
-      '<div class="earn-row" style="padding-left:0;border-bottom:0"><div class="g"><b>月薪</b><div class="s">固定，不随单量变化</div></div><span class="v">¥4,500.00</span></div>' +
-      '</div>' +
-      '<div class="split"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg><p>全职只增加工作量，<b>不产生计件</b>。每一单各自计一次工作量，不会并成一次。</p></div>';
+      '<div class="earn-row" style="padding-left:0"><div class="g"><b>一段完成</b><div class="s">送到中转站</div></div><span class="v">' + p.workload.seg1 + ' 次</span></div>' +
+      '<div class="earn-row" style="padding-left:0"><div class="g"><b>二段完成</b><div class="s">从中转站送达</div></div><span class="v">' + p.workload.seg2 + ' 次</span></div>' +
+      '<div class="earn-row" style="padding-left:0"><div class="g"><b>月薪</b><div class="s">固定，不随段数变化</div></div><span class="v">' + UI.money(p.due) + '</span></div>' +
+      (p.rows.length
+        ? '<div style="padding:10px 0 0;font-size:11px;color:var(--n-ink-3);line-height:1.7">明细：' +
+          p.rows.map(function (x) { return x.no.slice(-4) + ' ' + (x.seg === 'seg1' ? '一段' : '二段'); }).join('、') + '</div>'
+        : '') +
+      '</div>';
   }
+
+  html += '<div class="pn"><div class="pn-h"><span>发放记录</span><span class="ln"></span><span class="tag">' + p.payouts.length + ' 笔</span></div>' +
+    (p.payouts.length
+      ? p.payouts.map(function (x) {
+          return '<div class="earn-row" style="padding-left:0;padding-right:0"><div class="g"><b>' +
+            (x.kind === 'base' ? '月薪发放' : '计件发放') + '</b><div class="s">' + x.paidAt + ' · 凭证 ' + x.voucher + ' · 经办 ' + x.handler + '</div></div>' +
+            '<span class="v">' + UI.money(x.amount) + '</span></div>';
+        }).join('')
+      : '<div style="padding:14px 0;font-size:11.5px;color:var(--n-ink-3)">站长还没有登记发放。登记后会出现在这里，可直接对凭证。</div>') +
+    '</div>' +
+    '<div class="split"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg><p>' +
+      (r.type === 'part' ? '一段与二段谁接就记谁：同一个人两天里可以既跑一段又跑二段。重复确认不会重复计薪。' :
+        '全职只增加工作量，<b>不产生计件</b>；同一月份只有一条基本工资记录。') + '</p></div>';
+
   UI.$('#page').innerHTML = html;
   UI.$('#bottom').innerHTML = '';
 }

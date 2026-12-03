@@ -1150,7 +1150,7 @@ function vMsg() {
   UI.$('#page').innerHTML = out.reverse().map(function (m) {
     return '<div class="msgcard"><time>' + UI.hhmm(m.t) + '</time><b>' + m.b + '</b><p>' + m.p + '</p></div>';
   }).join('') +
-  '<p class="small muted" style="margin:16px 0;line-height:1.7">骑手入站、二段交接不对学生发消息。当前状态：' + st.label + '。</p>';
+  '<p class="small muted" style="margin:16px 0;line-height:1.7">骑手在中转与交接环节不单独给学生发消息，配送期间只更新「配送中」。当前状态：' + st.label + '。</p>';
   UI.$('#bottom').innerHTML = '';
 }
 

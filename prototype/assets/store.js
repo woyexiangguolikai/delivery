@@ -36,6 +36,8 @@
     B: { id: 'B', name: '王明远', type: 'full', tag: '全职' }
   };
   var FEE = { packing: 200, coupon: 500, rate: 0.18, couponName: '首单券' };
+  /* 段次单价与月薪：本轮验收数据，仅作测试用，不代表正式经营政策 */
+  var PAY = { seg1: 200, seg2: 300, base: 450000 };
 
   /* ---------- 楼栋：配送条件各不相同 ---------- */
   var AREAS = [
@@ -197,6 +199,8 @@
          不提供「取最新一笔」的入口——那正是串单的来源。 */
       orders: [],
       activeNo: null,
+      /* 线下发放记录：一张凭证一条，重复凭证不重复抵扣 */
+      payouts: [],
       /* 最近一次支付，只给「支付结果页」用；每笔订单另有自己的 payNo，账单不以它为准 */
       pay: { state: 'none', no: null },
       menu: [],
@@ -638,31 +642,109 @@
     out.push({ t: 0, label: '支付成功', done: true });
     if (o.acceptedOff != null) out.push({ t: o.acceptedOff, label: '商家已接单', done: true });
     if (o.cookedOff != null) out.push({ t: o.cookedOff, label: '已出餐', done: true });
-    if (o.seg1.pickedOff != null) out.push({ t: o.seg1.pickedOff, label: '骑手已取餐，配送中', done: true });
+    /* 「已取餐」留给学生自己取餐那一步；骑手从商家拿走只写「已出发」，
+       否则学生以为饭已经到自己手里了 */
+    if (o.seg1.pickedOff != null) out.push({ t: o.seg1.pickedOff, label: '骑手已出发，配送中', done: true });
     if (o.seg2.deliveredOff != null) out.push({ t: o.seg2.deliveredOff, label: '已送达', done: true });
     if (o.receivedOff != null) out.push({ t: o.receivedOff, label: '已取餐', done: true });
     return out;
   }
-  /* 单笔订单的骑手任务。no 不传就看当前选中的那一单，不看「最新」。 */
+  /* 单笔订单的骑手任务。段次与「谁来做」无关：
+     seg1 open  = 商家已出餐、还没人接
+     seg1 todo  = 已被某骑手接走，正在取餐/送站
+     seg2 open  = 已入站、还没人接（一段入站后最多只有这一条）
+     seg2 todo  = 已被某骑手接走，正在送
+     rider 字段永远记「实际做这一段的人」，不是排班表上的 A/B。 */
   function riderTask(s, no) {
     var o = current(s, no);
     if (!o) return null;
     var st = o.status;
-    if (st === 'ready' && !o.seg1.rider) return { kind: 'seg1', state: 'open' };
-    if (st === 'seg1Claimed' && o.seg1.rider === 'A') return { kind: 'seg1', state: 'todo' };
-    if (st === 'picked' && o.seg1.rider === 'A') return { kind: 'seg1', state: 'todo' };
-    if (st === 'atStation') return { kind: 'seg2', state: s.scenario === 'seg2taken' ? 'taken' : 'open' };
-    if (st === 'seg2Claimed' && o.seg2.rider === 'B') return { kind: 'seg2', state: 'todo' };
-    if (st === 'seg2Picked' && o.seg2.rider === 'B') return { kind: 'seg2', state: 'todo' };
-    if (st === 'delivered' && o.seg2.rider === 'B') return { kind: 'seg2', state: 'done' };
+    if (!o.seg1.rider) {
+      if (st === 'ready') return { kind: 'seg1', state: 'open', rider: null, no: o.no };
+      return null;
+    }
+    if (o.seg1.stationOff == null) {
+      if (st === 'seg1Claimed' || st === 'picked') return { kind: 'seg1', state: 'todo', rider: o.seg1.rider, no: o.no };
+      return null;
+    }
+    if (st === 'atStation' && !o.seg2.rider) {
+      return { kind: 'seg2', state: s.scenario === 'seg2taken' ? 'taken' : 'open', rider: null, no: o.no };
+    }
+    if (o.seg2.rider) {
+      if (st === 'seg2Claimed' || st === 'seg2Picked') return { kind: 'seg2', state: 'todo', rider: o.seg2.rider, no: o.no };
+      if (st === 'delivered') return { kind: 'seg2', state: 'done', rider: o.seg2.rider, no: o.no };
+    }
     return null;
   }
-  /* 任务大厅：把每笔订单里「骑手该看到的那一段」列出来，每条都带单号 */
-  function riderTasks(s) {
+  /* 任务大厅：开放中的段谁都能抢；已接的只回到接单的那个骑手名下。
+     riderId 只决定「我该看到什么」，不决定「这一段该由谁做」。 */
+  function riderTasks(s, riderId) {
     return (s.orders || []).map(function (o) {
       var t = riderTask(s, o.no);
-      return t ? { no: o.no, kind: t.kind, state: t.state, order: o } : null;
+      if (!t) return null;
+      if (t.state === 'open' || t.state === 'taken') {
+        return { no: o.no, kind: t.kind, state: t.state, rider: null, order: o };
+      }
+      if (t.state === 'todo' && t.rider === riderId) {
+        return { no: o.no, kind: t.kind, state: 'todo', rider: riderId, order: o };
+      }
+      return null;
     }).filter(Boolean);
+  }
+
+  /* ---------- 薪酬与线下发放 ---------- */
+  function periodOf(ms) {
+    var d = new Date(ms || Date.now());
+    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2);
+  }
+  function periodNow() { return periodOf(Date.now()); }
+  /* 某骑手在某个期间实际完成的段。来源是订单上的段次记录，不是排班表：
+     一段入站完成算一段，二段送达完成算二段。重复确认不会多出一条。 */
+  function segmentRows(s, riderId, period) {
+    var out = [];
+    (s.orders || []).forEach(function (o) {
+      if (period && periodOf(o.paidAt) !== period) return;
+      if (o.seg1.rider === riderId && o.seg1.stationOff != null) {
+        out.push({ no: o.no, seg: 'seg1', label: '一段 · 送到中转站', amount: PAY.seg1, at: o.seg1.stationOff, shopName: o.shopName, building: o.addr.building });
+      }
+      if (o.seg2.rider === riderId && o.seg2.deliveredOff != null) {
+        out.push({ no: o.no, seg: 'seg2', label: '二段 · 从中转站送达', amount: PAY.seg2, at: o.seg2.deliveredOff, shopName: o.shopName, building: o.addr.building });
+      }
+    });
+    return out;
+  }
+  function payoutsOf(s, riderId, period) {
+    return (s.payouts || []).filter(function (p) {
+      return (!riderId || p.riderId === riderId) && (!period || p.period === period);
+    });
+  }
+  /* 一个人的应付、已登记实付、待付余额，以及每一段的来源订单。
+     兼职按段累加；全职按当月约定月薪，段数只记工作量、不计件。 */
+  function payroll(s, riderId, period) {
+    period = period || periodNow();
+    var rider = RIDERS[riderId];
+    if (!rider) return null;
+    var rows = segmentRows(s, riderId, period);
+    var piece = rows.reduce(function (a, r) { return a + r.amount; }, 0);
+    var wl = {
+      seg1: rows.filter(function (r) { return r.seg === 'seg1'; }).length,
+      seg2: rows.filter(function (r) { return r.seg === 'seg2'; }).length
+    };
+    wl.total = wl.seg1 + wl.seg2;
+    var due = rider.type === 'full' ? PAY.base : piece;
+    var paid = payoutsOf(s, riderId, period).reduce(function (a, p) { return a + p.amount; }, 0);
+    return {
+      riderId: riderId, name: rider.name, tag: rider.tag, type: rider.type, period: period,
+      rows: rows, workload: wl, piece: piece,
+      due: due,
+      dueNote: rider.type === 'full'
+        ? '当月约定月薪，不随段数变化；段数只计工作量'
+        : '按段计件：一段 ' + money(PAY.seg1) + ' · 二段 ' + money(PAY.seg2),
+      paid: paid,
+      remain: Math.max(0, due - paid),
+      payouts: payoutsOf(s, riderId, period),
+      baseCount: payoutsOf(s, riderId, period).filter(function (p) { return p.kind === 'base'; }).length
+    };
   }
 
   /* ---------- 存取 ---------- */
@@ -694,6 +776,7 @@
     if (!r.cart) r.cart = { shopId: 'xiang', items: [] };
     if (!r.soldOut) r.soldOut = {};
     if (!r.paused) r.paused = {};
+    if (!Array.isArray(r.payouts)) r.payouts = [];
     if (!r.stock) r.stock = {};
     if (!r.stockUsed) r.stockUsed = {};
     if (!r.area) r.area = 'a7';
@@ -769,12 +852,14 @@
   }, 500);
 
   global.Store = {
-    KEY: KEY, RIDERS: RIDERS, FEE: FEE, SHOPS: SHOPS, AREAS: AREAS, CATS: CATS,
+    KEY: KEY, RIDERS: RIDERS, FEE: FEE, PAY: PAY, SHOPS: SHOPS, AREAS: AREAS, CATS: CATS,
     get: get, reset: reset, goto: goto, next: next, prev: prev, patch: patch,
     build: build, totals: totals, lineItems: lineItems, cartTotals: cartTotals,
     shopsAt: shopsAt, feeAt: feeAt, shopOf: shopOf, areaOf: areaOf, dishOf: dishOf,
     shopState: shopState, isOpen: isOpen, stockOf: stockOf, hasOrder: hasOrder,
     orderBy: orderBy, current: current, ordersOf: ordersOf, focus: focus,
+    payroll: payroll, payoutsOf: payoutsOf, segmentRows: segmentRows,
+    periodOf: periodOf, periodNow: periodNow,
     money: money, blockInfo: blockInfo, validate: validate,
     studentState: studentState, studentTimeline: studentTimeline, riderTask: riderTask,
     riderTasks: riderTasks,
@@ -901,13 +986,125 @@
     },
     cook: function (no) { return patchOrder(no, function (o) { o.status = 'ready'; o.cookedOff = 11; }); },
     print: function (ok, no) { return patchOrder(no, function (o) { o.print = ok ? 'ok' : 'fail'; }); },
-    claimSeg1: function (no) { return patchOrder(no, function (o) { o.status = 'seg1Claimed'; o.seg1.rider = 'A'; o.seg1.claimedOff = 12; }); },
-    pickup: function (no) { return patchOrder(no, function (o) { o.status = 'picked'; o.seg1.pickedOff = 19; }); },
-    station: function (no) { return patchOrder(no, function (o) { o.status = 'atStation'; o.seg1.stationOff = 24; }); },
-    claimSeg2: function (no) { return patchOrder(no, function (o) { o.status = 'seg2Claimed'; o.seg2.rider = 'B'; o.seg2.claimedOff = 25; }); },
-    leave: function (no) { return patchOrder(no, function (o) { o.status = 'seg2Picked'; o.seg2.pickedOff = 28; }); },
-    deliver: function (no) { return patchOrder(no, function (o) { o.status = 'delivered'; o.seg2.deliveredOff = 36; }); },
-    receive: function (no) { return patchOrder(no, function (o) { o.status = 'received'; o.receivedOff = 38; }); },
+    /* ---------- 骑手动作：段次不绑人，谁接就记谁 ---------- */
+    /* 抢一段：商家已出餐（ready）且还没人接。并发抢单只有第一个写入成功。 */
+    claimSeg1: function (no, rider) {
+      var s = get(), o = current(s, no);
+      if (!o) return { ok: false, block: 'no-order' };
+      if (o.seg1.rider) return { ok: false, block: 'taken', by: o.seg1.rider };
+      if (o.status !== 'ready') return { ok: false, block: 'not-open', status: o.status };
+      o.seg1.rider = rider || 'A';
+      o.seg1.claimedOff = 12;
+      o.status = 'seg1Claimed';
+      write(s);
+      return { ok: true, no: o.no, seg: 'seg1', rider: o.seg1.rider };
+    },
+    /* 抢二段：一段已入站（atStation）且还没人接。一段入站后最多只有这一条。 */
+    claimSeg2: function (no, rider) {
+      var s = get(), o = current(s, no);
+      if (!o) return { ok: false, block: 'no-order' };
+      if (o.seg2.rider) return { ok: false, block: 'taken', by: o.seg2.rider };
+      if (o.status !== 'atStation') return { ok: false, block: 'not-open', status: o.status };
+      o.seg2.rider = rider || 'B';
+      o.seg2.claimedOff = 25;
+      o.status = 'seg2Claimed';
+      write(s);
+      return { ok: true, no: o.no, seg: 'seg2', rider: o.seg2.rider };
+    },
+    /* 以下确认类动作都要求「你是这一段记录在案的骑手」：
+       切换查看另一单、或换一个身份点确认，都不会改到别人的段。 */
+    pickup: function (no, rider) {
+      var s = get(), o = current(s, no);
+      if (!o) return { ok: false, block: 'no-order' };
+      if (rider && o.seg1.rider !== rider) return { ok: false, block: 'not-yours', by: o.seg1.rider };
+      if (o.seg1.pickedOff != null) return { ok: true, dup: true };
+      if (o.status !== 'seg1Claimed') return { ok: false, block: 'not-ready', status: o.status };
+      o.status = 'picked'; o.seg1.pickedOff = 19;
+      write(s);
+      return { ok: true, dup: false };
+    },
+    /* 入站：重复确认只认一次，二段任务始终只有一条（由状态派生，不靠计数） */
+    station: function (no, rider) {
+      var s = get(), o = current(s, no);
+      if (!o) return { ok: false, block: 'no-order' };
+      if (rider && o.seg1.rider !== rider) return { ok: false, block: 'not-yours', by: o.seg1.rider };
+      if (o.seg1.stationOff != null) return { ok: true, dup: true };
+      if (o.status !== 'picked') return { ok: false, block: 'not-ready', status: o.status };
+      o.status = 'atStation'; o.seg1.stationOff = 24;
+      write(s);
+      return { ok: true, dup: false };
+    },
+    leave: function (no, rider) {
+      var s = get(), o = current(s, no);
+      if (!o) return { ok: false, block: 'no-order' };
+      if (rider && o.seg2.rider !== rider) return { ok: false, block: 'not-yours', by: o.seg2.rider };
+      if (o.seg2.pickedOff != null) return { ok: true, dup: true };
+      if (o.status !== 'seg2Claimed') return { ok: false, block: 'not-ready', status: o.status };
+      o.status = 'seg2Picked'; o.seg2.pickedOff = 28;
+      write(s);
+      return { ok: true, dup: false };
+    },
+    /* 送达：重复确认不重复计工作量（工作量由 deliveredOff 派生，不是计数器） */
+    deliver: function (no, rider) {
+      var s = get(), o = current(s, no);
+      if (!o) return { ok: false, block: 'no-order' };
+      if (rider && o.seg2.rider !== rider) return { ok: false, block: 'not-yours', by: o.seg2.rider };
+      if (o.seg2.deliveredOff != null) return { ok: true, dup: true };
+      if (o.status !== 'seg2Picked') return { ok: false, block: 'not-ready', status: o.status };
+      o.status = 'delivered'; o.seg2.deliveredOff = 36;
+      write(s);
+      return { ok: true, dup: false };
+    },
+    receive: function (no) {
+      var s = get(), o = current(s, no);
+      if (!o) return { ok: false, block: 'no-order' };
+      if (o.receivedOff != null) return { ok: true, dup: true };
+      o.status = 'received'; o.receivedOff = 38;
+      write(s);
+      return { ok: true, dup: false };
+    },
+    /* ---------- 线下发放：按人 + 工资期间登记 ---------- */
+    registerPayout: function (req) {
+      req = req || {};
+      var s = get();
+      var rider = RIDERS[req.riderId];
+      if (!rider) return { ok: false, block: 'no-rider' };
+      var period = req.period || periodNow();
+      var amount = Math.round(Number(req.amount) * 100);
+      if (!(amount > 0)) return { ok: false, block: 'amount' };
+      var voucher = String(req.voucher || '').trim();
+      if (!voucher) return { ok: false, block: 'voucher' };
+      /* 同一张凭证只能抵扣一次：重复提交直接返回原记录，余额不动 */
+      var dup = (s.payouts || []).filter(function (p) { return p.voucher === voucher; })[0];
+      if (dup) return { ok: true, dup: true, id: dup.id, amount: dup.amount, riderId: dup.riderId, period: dup.period };
+      var pl = payroll(s, req.riderId, period);
+      if (pl.remain <= 0) return { ok: false, block: 'settled', remain: 0 };
+      if (amount > pl.remain) return { ok: false, block: 'over', remain: pl.remain };
+      /* 全职一个月只有一条基本工资记录 */
+      if (rider.type === 'full' && pl.baseCount >= 1) return { ok: false, block: 'base-exists', remain: pl.remain };
+      var rec = {
+        id: 'PY' + period.replace('-', '') + '-' + ((s.payouts || []).length + 1),
+        riderId: req.riderId, period: period,
+        kind: rider.type === 'full' ? 'base' : 'piece',
+        amount: amount,
+        paidAt: String(req.paidAt || new Date().toISOString().slice(0, 10)),
+        handler: String(req.handler || '').trim() || '陈立',
+        voucher: voucher,
+        at: Date.now()
+      };
+      s.payouts = s.payouts || [];
+      s.payouts.push(rec);
+      write(s);
+      return { ok: true, dup: false, id: rec.id, amount: amount, remain: pl.remain - amount };
+    },
+    cancelPayout: function (id) {
+      var s = get();
+      var p = (s.payouts || []).filter(function (x) { return x.id === id; })[0];
+      if (!p) return { ok: false, block: 'not-found' };
+      s.payouts = s.payouts.filter(function (x) { return x.id !== id; });
+      write(s);
+      return { ok: true };
+    },
     setOpen: function (v) { Store.setShopOpen('xiang', v); },
     /* 商家营业开关：只改这家店的接单状态，不动购物车、不删店、不动演示数据 */
     setShopOpen: function (shopId, v) {
