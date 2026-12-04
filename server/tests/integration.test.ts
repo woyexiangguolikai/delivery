@@ -16,6 +16,8 @@ import { openDb } from '../src/db.ts';
 import { migrate } from '../src/migrate.ts';
 import { seed } from '../src/seed.ts';
 import { createApp } from '../src/app.ts';
+import { resolveMode } from '../src/mode.ts';
+import type { Db } from '../src/db.ts';
 import type { ShopCard } from '../src/repo.ts';
 
 const CHECKS: { name: string; ok: boolean; detail?: string }[] = [];
@@ -41,10 +43,38 @@ const mig1 = await migrate(db);
 const s1 = await seed(db);
 const mig2 = await migrate(db);   // 再跑一次，验证幂等
 
-const app = createApp(db);
-const server = app.listen(0, '127.0.0.1');
-await new Promise<void>(r => server.once('listening', () => r()));
-const BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+/* 三个模式各起一个实例，共用同一份数据库。
+   这样「默认模式没写进去」这类结论才是真的对同一份数据说的。 */
+const MODE_DEFAULT = resolveMode({ nodeEnv: 'development', demoOps: '' });
+const MODE_DEMO = resolveMode({ nodeEnv: 'development', demoOps: '1' });
+const MODE_PROD = resolveMode({ nodeEnv: 'production', demoOps: '1' });
+
+function listen(app: ReturnType<typeof createApp>) {
+  const s = app.listen(0, '127.0.0.1');
+  return s;
+}
+async function baseOf(s: ReturnType<typeof listen>) {
+  await new Promise<void>(r => s.once('listening', () => r()));
+  return `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+}
+
+/* 一～八节沿用 #6 的验收口径，跑在本机演示模式下（原来的 59 项原样保留） */
+const server = listen(createApp(db, {
+  demoEnabled: MODE_DEMO.demoEnabled, isProd: MODE_DEMO.isProd, serveStatic: true
+}));
+const BASE = await baseOf(server);
+
+const serverDefault = listen(createApp(db, {
+  demoEnabled: MODE_DEFAULT.demoEnabled, isProd: MODE_DEFAULT.isProd, serveStatic: true
+}));
+const BASE_DEFAULT = await baseOf(serverDefault);
+
+/* 生产模式 + 误把演示开关打开：isProd 为真，demoEnabled 也照传 true，
+   要验证的就是「服务端仍然关掉」 */
+const serverProd = listen(createApp(db, {
+  demoEnabled: true, isProd: true, serveStatic: true, allowLoopbackOrigin: false
+}));
+const BASE_PROD = await baseOf(serverProd);
 
 type Res<T> = { status: number; body: T };
 
@@ -57,6 +87,30 @@ async function post<T = any>(p: string, payload: unknown): Promise<Res<T>> {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
   });
   return { status: r.status, body: (await r.json()) as T };
+}
+
+/* 指定 base 的同名辅助，用于另外两个模式 */
+async function getAt<T = any>(base: string, p: string, headers: Record<string, string> = {}): Promise<Res<T>> {
+  const r = await fetch(base + p, { headers });
+  const text = await r.text();
+  let body: any = text;
+  try { body = JSON.parse(text); } catch { /* 非 JSON 就保留原文 */ }
+  return { status: r.status, body };
+}
+async function postAt<T = any>(base: string, p: string, payload: unknown, headers: Record<string, string> = {}): Promise<Res<T>> {
+  const r = await fetch(base + p, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(payload)
+  });
+  const text = await r.text();
+  let body: any = text;
+  try { body = JSON.parse(text); } catch { /* 非 JSON 就保留原文 */ }
+  return { status: r.status, body };
+}
+async function headersAt(base: string, p: string, headers: Record<string, string>) {
+  const r = await fetch(base + p, { headers });
+  return r.headers;
 }
 
 try {
@@ -219,6 +273,198 @@ try {
   check('8.1 跨校 shop_buildings 插入被拒', triggerBlocked);
   eq('8.2 SQLSTATE 23514（CHECK 约束）', '23514', sqlState);
 
+  /* ================= Issue #8：模式隔离 ================= */
+
+  const priceOf = async () =>
+    Number((await db.query(`select price_cents from dishes where id = 'xh-xiang-beef'`))[0].price_cents);
+  const statusOf = async (id: string) =>
+    String((await db.query(`select status from shops where id = $1`, [id]))[0].status);
+
+  /* ---------------- 九、模式判定 ---------------- */
+
+  console.log('\n九、模式判定的唯一规则');
+  eq('9.1 什么都不设 → 演示能力关闭',
+    { demoEnabled: false, reason: 'not-requested' },
+    { demoEnabled: MODE_DEFAULT.demoEnabled, reason: MODE_DEFAULT.reason });
+  eq('9.2 DEMO_OPS=1 → 显式开启',
+    { demoEnabled: true, reason: 'explicit' },
+    { demoEnabled: MODE_DEMO.demoEnabled, reason: MODE_DEMO.reason });
+  eq('9.3 生产模式 + DEMO_OPS=1 → 仍然关闭',
+    { demoEnabled: false, reason: 'production' },
+    { demoEnabled: MODE_PROD.demoEnabled, reason: MODE_PROD.reason });
+  eq('9.4 生产模式未开开关 → 关闭',
+    { demoEnabled: false, isProd: true },
+    { demoEnabled: resolveMode({ nodeEnv: 'production', demoOps: '' }).demoEnabled, isProd: MODE_PROD.isProd });
+
+  /* ---------------- 十、默认模式 ---------------- */
+
+  console.log('\n十、默认模式：公开查询可用，演示入口关闭且写不进去');
+  const dShops = await getAt(BASE_DEFAULT, '/api/shops?siteId=xh&buildingId=xh-b7');
+  eq('10.1 默认模式仍能查门店', 200, dShops.status);
+  eq('10.2 门店数与演示模式一致', 3, dShops.body.deliverableCount);
+
+  const dMenu = await getAt(BASE_DEFAULT, '/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7');
+  eq('10.3 默认模式仍能查菜单', 200, dMenu.status);
+  eq('10.4 菜单价格正常返回', 2600, dMenu.body.dishes[0].priceCents);
+
+  const dHealth = await getAt(BASE_DEFAULT, '/api/health');
+  eq('10.5 健康检查自报演示能力关闭', false, dHealth.body.mode.demoEnabled);
+
+  const dOverview = await getAt(BASE_DEFAULT, '/api/demo/overview');
+  eq('10.6 演示总览 → 403', 403, dOverview.status);
+  eq('10.7 错误码 DEMO_DISABLED', 'DEMO_DISABLED', dOverview.body.error.code);
+
+  const dStatus = await postAt(BASE_DEFAULT, '/api/demo/shops/xh-mai/status', { status: 'paused' });
+  eq('10.8 暂停营业接口 → 403', 403, dStatus.status);
+  eq('10.9 错误码 DEMO_DISABLED', 'DEMO_DISABLED', dStatus.body.error.code);
+
+  const dPrice = await postAt(BASE_DEFAULT, '/api/demo/dishes/xh-xiang-beef/price', { priceCents: 9900 });
+  eq('10.10 改价接口 → 403', 403, dPrice.status);
+  eq('10.11 错误码 DEMO_DISABLED', 'DEMO_DISABLED', dPrice.body.error.code);
+
+  eq('10.12 库里的价格没被改动', 2600, await priceOf());
+  eq('10.13 库里的营业状态没被改动', 'open', await statusOf('xh-mai'));
+
+  const dConsole = await getAt(BASE_DEFAULT, '/console.html');
+  eq('10.14 演示控制台不对外提供 → 404', 404, dConsole.status);
+  check('10.15 返回的是说明文字而不是页面',
+    typeof dConsole.body === 'string' && !dConsole.body.includes('<!DOCTYPE'), typeof dConsole.body);
+
+  const dHome = await getAt(BASE_DEFAULT, '/');
+  eq('10.16 学生首页照常可访问', 200, dHome.status);
+
+  /* ---------------- 十一、生产模式误开演示开关 ---------------- */
+
+  console.log('\n十一、生产模式即使误设 DEMO_OPS=1 也必须关闭');
+  const pHealth = await getAt(BASE_PROD, '/api/health');
+  eq('11.1 自报生产模式', true, pHealth.body.mode.prod);
+  eq('11.2 演示能力仍为关闭', false, pHealth.body.mode.demoEnabled);
+  eq('11.3 原因是生产模式', 'production', pHealth.body.mode.reason);
+
+  eq('11.4 演示总览 → 403', 403, (await getAt(BASE_PROD, '/api/demo/overview')).status);
+  eq('11.5 暂停营业 → 403',
+    403, (await postAt(BASE_PROD, '/api/demo/shops/xh-mai/status', { status: 'paused' })).status);
+  eq('11.6 改价 → 403',
+    403, (await postAt(BASE_PROD, '/api/demo/dishes/xh-xiang-beef/price', { priceCents: 9900 })).status);
+
+  eq('11.7 库里的价格仍是 2600', 2600, await priceOf());
+  eq('11.8 库里的营业状态仍是 open', 'open', await statusOf('xh-mai'));
+  eq('11.9 演示控制台不对外提供 → 404', 404, (await getAt(BASE_PROD, '/console.html')).status);
+  eq('11.10 公开查询仍然正常', 200, (await getAt(BASE_PROD, '/api/shops?siteId=xh&buildingId=xh-b7')).status);
+
+  /* ---------------- 十二、本机演示模式 ---------------- */
+
+  console.log('\n十二、显式开启本机演示模式后，写接口可用');
+  const demoHealth = await get('/api/health');
+  eq('12.1 自报演示能力开启', true, demoHealth.body.mode.demoEnabled);
+
+  eq('12.2 演示总览可用', 200, (await get('/api/demo/overview')).status);
+  eq('12.3 演示控制台可访问', 200, (await getAt(BASE, '/console.html')).status);
+
+  const priceBefore = await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7`);
+  const priceRes = await post(`/api/demo/dishes/xh-xiang-beef/price`, { priceCents: 2900 });
+  eq('12.4 改价接口返回 29.00', 2900, priceRes.body.priceCents);
+
+  const afterChange = await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7`);
+  eq('12.5 公开查询读到新价', 2900, afterChange.body.dishes[0].priceCents);
+  check('12.6 改价前是 26.00', priceBefore.body.dishes[0].priceCents === 2600);
+
+  await post(`/api/demo/shops/xh-mai/status`, { status: 'paused' });
+  eq('12.7 暂停营业生效', 2, (await get(`/api/shops?siteId=xh&buildingId=xh-b7`)).body.deliverableCount);
+  await post(`/api/demo/shops/xh-mai/status`, { status: 'open' });
+  eq('12.8 恢复营业生效', 3, (await get(`/api/shops?siteId=xh&buildingId=xh-b7`)).body.deliverableCount);
+
+  await post(`/api/demo/dishes/xh-xiang-beef/price`, { priceCents: 2600 });
+  eq('12.9 已复原 26.00', 2600, await priceOf());
+
+  /* ---------------- 十三、跨域来源 ---------------- */
+
+  console.log('\n十三、跨域来源只放行本机与白名单');
+  const loop = await headersAt(BASE_DEFAULT, '/api/sites', { Origin: 'http://127.0.0.1:4321' });
+  eq('13.1 127.0.0.1 任意端口被回写', 'http://127.0.0.1:4321', loop.get('access-control-allow-origin'));
+
+  const local = await headersAt(BASE_DEFAULT, '/api/sites', { Origin: 'http://localhost:4321' });
+  eq('13.2 localhost 任意端口被回写', 'http://localhost:4321', local.get('access-control-allow-origin'));
+
+  const evil = await headersAt(BASE_DEFAULT, '/api/sites', { Origin: 'https://evil.example' });
+  eq('13.3 外站来源不回写', null, evil.get('access-control-allow-origin'));
+  eq('13.4 但仍然 Vary: Origin', 'Origin', evil.get('vary'));
+
+  const prodLoop = await headersAt(BASE_PROD, '/api/sites', { Origin: 'http://127.0.0.1:4321' });
+  eq('13.5 生产模式不放行回环来源', null, prodLoop.get('access-control-allow-origin'));
+
+  const preOk = await fetch(BASE_DEFAULT + '/api/sites', {
+    method: 'OPTIONS', headers: { Origin: 'http://127.0.0.1:4321', 'Access-Control-Request-Method': 'GET' }
+  });
+  eq('13.6 允许来源的预检 → 204', 204, preOk.status);
+
+  const preBad = await fetch(BASE_DEFAULT + '/api/sites', {
+    method: 'OPTIONS', headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'GET' }
+  });
+  eq('13.7 外站预检 → 403', 403, preBad.status);
+  eq('13.8 预检错误码 ORIGIN_NOT_ALLOWED', 'ORIGIN_NOT_ALLOWED',
+    ((await preBad.json()) as any).error.code);
+
+  /* 生产模式可以显式写白名单，写进去的才放行 */
+  const whitelistServer = listen(createApp(db, {
+    demoEnabled: false, isProd: true, serveStatic: false, corsOrigins: ['https://ops.example']
+  }));
+  const BASE_WHITE = await baseOf(whitelistServer);
+  eq('13.9 生产模式显式白名单被放行', 'https://ops.example',
+    (await headersAt(BASE_WHITE, '/api/sites', { Origin: 'https://ops.example' })).get('access-control-allow-origin'));
+  eq('13.10 白名单之外的仍然不放行', null,
+    (await headersAt(BASE_WHITE, '/api/sites', { Origin: 'https://other.example' })).get('access-control-allow-origin'));
+
+  /* ---------------- 十四、错误响应 ---------------- */
+
+  console.log('\n十四、对外错误只说人话，数据库细节留在日志');
+  const unknownApi = await getAt(BASE_DEFAULT, '/api/nope');
+  eq('14.1 未知接口 → 404 NOT_FOUND', { s: 404, c: 'NOT_FOUND' },
+    { s: unknownApi.status, c: unknownApi.body.error.code });
+
+  const badJson = await fetch(BASE_DEFAULT + '/api/demo/dishes/x1/price', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{oops'
+  });
+  eq('14.2 非法 JSON → 400 BAD_JSON', 400, badJson.status);
+  eq('14.3 错误码 BAD_JSON', 'BAD_JSON', ((await badJson.json()) as any).error.code);
+
+  /* 造一个「数据库炸了」的实例：只换 db，别的都一样 */
+  const boom = new Error('relation "sites" does not exist');
+  (boom as any).code = '42P01';
+  const brokenDb = {
+    driver: 'pglite' as const,
+    query: async () => { throw boom; },
+    exec: async () => { throw boom; },
+    withTransaction: async () => { throw boom; },
+    serverVersion: async () => { throw boom; },
+    close: async () => {}
+  } as unknown as Db;
+  const brokenServer = listen(createApp(brokenDb, { demoEnabled: false, isProd: false, serveStatic: false }));
+  const BASE_BROKEN = await baseOf(brokenServer);
+
+  const logged: string[] = [];
+  const origError = console.error;
+  console.error = (...args: any[]) => { logged.push(args.map(String).join(' ')); };
+  let boomRes: { status: number; body: any } = { status: 0, body: null };
+  try {
+    boomRes = await getAt(BASE_BROKEN, '/api/sites');
+  } finally {
+    console.error = origError;
+  }
+
+  eq('14.4 数据库异常 → 500', 500, boomRes!.status);
+  eq('14.5 稳定错误码 INTERNAL', 'INTERNAL', boomRes!.body.error.code);
+  check('14.6 带 requestId 便于对日志', typeof boomRes!.body.error.requestId === 'string'
+    && boomRes!.body.error.requestId.length === 8, String(boomRes!.body.error.requestId));
+  const bodyText = JSON.stringify(boomRes!.body);
+  check('14.7 响应体不含表名与 SQL 原文',
+    !/relation|sites|does not exist|42P01/i.test(bodyText), bodyText);
+  check('14.8 响应体给的是用户能看懂的一句话',
+    boomRes!.body.error.message === '服务暂时不可用，请稍后重试', boomRes!.body.error.message);
+  check('14.9 数据库细节写进了服务端日志',
+    logged.some(l => l.includes('42P01') || l.includes('relation "sites"')),
+    logged.join(' | ').slice(0, 200));
+
   /* ---------------- 汇总 ---------------- */
 
   const failed = CHECKS.filter(c => !c.ok);
@@ -227,7 +473,9 @@ try {
     console.log('失败：\n' + failed.map(f => ' - ' + f.name + (f.detail ? ' :: ' + f.detail : '')).join('\n'));
   }
 
-  await new Promise<void>(r => server.close(() => r()));
+  for (const s of [server, serverDefault, serverProd, whitelistServer, brokenServer]) {
+    await new Promise<void>(r => s.close(() => r()));
+  }
   await db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 
@@ -235,6 +483,8 @@ try {
 } catch (e) {
   console.error('\n[致命] 测试中断：', e);
   try { server.close(); } catch {}
+  try { serverDefault.close(); } catch {}
+  try { serverProd.close(); } catch {}
   try { await db.close(); } catch {}
   fs.rmSync(tmpDir, { recursive: true, force: true });
   process.exit(1);

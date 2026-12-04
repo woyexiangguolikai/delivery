@@ -3,12 +3,17 @@
  * 默认 127.0.0.1:5178，同时提供
  *   /              服务端驱动的学生首页（选校 → 选楼 → 门店）
  *   /shop.html     门店菜单
- *   /console.html  演示数据控制台（改营业状态、改菜价）
+ *   /console.html  演示数据控制台（仅在 DEMO_OPS=1 且非生产模式下提供）
  *   /prototype/    原型的独立回归入口（不经过服务端）
  */
 import { createApp } from './app.ts';
-import { DATABASE_URL, DATA_DIR, DRIVER, HOST, PORT, SERVE_STATIC } from './config.ts';
+import {
+  ALLOW_LOOPBACK_ORIGIN, CORS_ORIGINS, DATABASE_URL, DATA_DIR, DEMO_OPS, DRIVER, HOST, PORT, SERVE_STATIC
+} from './config.ts';
 import { openDb } from './db.ts';
+import { resolveMode } from './mode.ts';
+
+const mode = resolveMode();
 
 const db = await openDb();
 const app = createApp(db);
@@ -18,10 +23,27 @@ const server = app.listen(PORT, HOST, () => {
   console.log(`[server] 驱动 ${DRIVER}` + (DRIVER === 'pglite'
     ? `（PGlite，数据目录 ${DATA_DIR}）`
     : `（PostgreSQL ${DATABASE_URL.replace(/:[^:@]*@/, ':***@')}）`));
+  console.log(`[server] 运行模式 ${mode.nodeEnv}（${mode.reason}）：${mode.note}`);
+
+  /* 生产模式又设了 DEMO_OPS：说清楚是被忽略，而不是悄悄失效 */
+  if (mode.isProd && DEMO_OPS === '1') {
+    console.warn('[server] 检测到 DEMO_OPS=1，但当前是生产模式，演示接口与演示控制台不会被开启。');
+  }
+
+  const origins = [
+    ...CORS_ORIGINS,
+    ...(ALLOW_LOOPBACK_ORIGIN && !mode.isProd ? ['http://127.0.0.1:<任意端口>', 'http://localhost:<任意端口>'] : [])
+  ];
+  console.log(`[server] 允许的跨域来源：${origins.length ? origins.join('、') : '仅同源'}`);
+
   if (SERVE_STATIC) {
     console.log(`[server] 学生首页 ${base}/`);
-    console.log(`[server] 演示控制台 ${base}/console.html`);
     console.log(`[server] 原型回归入口 ${base}/prototype/index.html`);
+    if (mode.demoEnabled) {
+      console.log(`[server] 演示控制台 ${base}/console.html（演示接口 /api/demo/* 已开启）`);
+    } else {
+      console.log('[server] 演示控制台与 /api/demo/* 已关闭');
+    }
   } else {
     console.log(`[server] 仅 API（SERVE_STATIC=0）${base}/api/health`);
   }

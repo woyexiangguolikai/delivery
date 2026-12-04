@@ -298,6 +298,19 @@
       '&shop=' + encodeURIComponent(id);
   }
 
+  /* 演示控制台的入口只在服务端说「演示模式开着」时才露出来。
+     藏起来只是少个点不开的按钮；接口能不能用由服务端判定，不靠这里。 */
+  async function syncConsoleEntry() {
+    var btn = $('#console-btn');
+    if (!btn) return;
+    try {
+      var h = await Api.call('/api/health');
+      btn.style.display = h && h.mode && h.mode.demoEnabled ? 'inline-grid' : 'none';
+    } catch (e) {
+      btn.style.display = 'none';
+    }
+  }
+
   /* ---------------- 启动 ---------------- */
 
   $('#status').innerHTML = UI.statusHTML();
@@ -305,5 +318,6 @@
   g.retry = retry; g.onSearch = onSearch; g.clearQ = clearQ;
   g.setCat = setCat; g.toggleSort = toggleSort; g.openShop = openShop;
 
+  syncConsoleEntry();
   boot();
 })(window);
