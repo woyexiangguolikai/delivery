@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>校园外卖 · 选楼点餐（服务端版）</title>
+<link rel="stylesheet" href="/prototype/assets/tokens.css">
+<link rel="stylesheet" href="/prototype/assets/app.css">
+<link rel="stylesheet" href="./pages.css">
+</head>
+<body class="app-body">
+<div class="app" id="app">
+  <div id="status"></div>
+  <div class="appbar appbar--plain" id="bar">
+    <h1>点餐</h1>
+    <button class="icon-btn" onclick="location.href='/console.html'" aria-label="演示数据控制台" title="演示数据控制台">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M14 17H5M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>
+    </button>
+  </div>
+  <div class="page" id="page"></div>
+  <div id="bottom"></div>
+  <div class="scrim" id="scrim" onclick="closeBldg()"></div>
+  <div class="sheet" id="bldg">
+    <div class="grab"></div>
+    <h3>选择校区与楼栋</h3>
+    <p class="lead">两个校区都有「7 号楼」，可送门店不同。切换后会重新向服务端请求门店列表。</p>
+    <div id="bldgBody"></div>
+  </div>
+  <div class="toast" id="toast"></div>
+</div>
+<script src="/prototype/assets/ui.js"></script>
+<script src="./api.js"></script>
+<script src="./home.js"></script>
+</body>
+</html>

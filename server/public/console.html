@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>演示数据控制台 · Issue #6</title>
+<link rel="stylesheet" href="/prototype/assets/tokens.css">
+<link rel="stylesheet" href="/prototype/assets/app.css">
+<link rel="stylesheet" href="./pages.css">
+</head>
+<body class="console-body">
+<div class="wrap">
+  <div class="head">
+    <h1>演示数据控制台</h1>
+    <span class="tag tag--signal">仅本地验收用</span>
+  </div>
+  <p class="lead">
+    改的是数据库里的真数据：营业状态写 <code>shops.status</code>，菜价写 <code>dishes.price_cents</code>。
+    改完回到学生首页或门店页刷新，页面会跟着变。这里没有登录与权限，只用于本地复现验收场景。
+  </p>
+
+  <div class="panel" style="margin-bottom:14px">
+    <div class="panel-h"><b>当前数据</b><span class="right" id="counts">读取中…</span></div>
+    <div style="padding:12px 14px" id="summary"></div>
+  </div>
+
+  <div class="grid" id="grid"></div>
+
+  <p class="small muted" style="margin-top:16px;line-height:1.7">
+    所有校区、门店、菜品均为虚构数据。恢复初始状态：<code class="mono">npm run db:reset</code>
+  </p>
+</div>
+<div class="toast" id="toast"></div>
+<script src="/prototype/assets/ui.js"></script>
+<script src="./api.js"></script>
+<script src="./console.js"></script>
+</body>
+</html>
