@@ -302,9 +302,20 @@ try {
     await sleep(200);
   }
   async function shot(name) {
-    await evaluate("(()=>{var t=document.getElementById('toast');if(t)t.classList.remove('on');})()");
-    await sleep(220);
-    const { data } = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    /* 截图只截真机视口：页面内滚动不影响 document，但窗口比模拟视口高，
+       不裁剪会把 .app 之外的内容（例如被 translateY 推下去的弹层）也拍进来 */
+    await evaluate("(()=>{window.scrollTo(0,0);"
+      + "var t=document.getElementById('toast');if(t)t.classList.remove('on');"
+      + "document.querySelectorAll('.sheet').forEach(function(s){s.classList.remove('on')});"
+      + "var sc=document.getElementById('scrim');if(sc)sc.classList.remove('on');"
+      + "var p=document.getElementById('page');if(p)p.scrollTop=0;})()");
+    await sleep(240);
+    /* clip 固定成模拟视口：窗口比视口高，不裁剪会把 .app 之外的内容拍进来 */
+    const { data } = await cdp.send('Page.captureScreenshot', {
+      format: 'png',
+      captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width: 390, height: 844, scale: 2 }
+    });
     await fsp.writeFile(path.join(SHOTS, name), Buffer.from(data, 'base64'));
   }
   const count = sel => evaluate(`document.querySelectorAll(${JSON.stringify(sel)}).length`);
@@ -571,9 +582,8 @@ try {
     (await count('#rules li')) === 6);
   await shot('11-checkout-free-delivery.png');
 
-  await click('#confirm-btn');
-  await waitFor("!!document.querySelector('#confirmed')");
-  check('9.8 可以确认报价', (await evaluate("document.querySelector('#confirmed').innerText")).includes('¥25.00'));
+  check('9.8 报价可以提交（确认按钮可用）',
+    await evaluate("(()=>{var b=document.querySelector('#confirm-btn');return !!b&&!b.disabled&&b.innerText.indexOf('确认报价')>=0})()"));
 
   /* 换到 3 号楼：同一辆车，配送费从 0 变 2 元 */
   await click('#pick-btn');
@@ -687,7 +697,140 @@ try {
   await settleQuote();
   eq('9.30 复原后合计回到 ¥25.00', '¥25.00', await totalText());
 
-  check('9.31 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+  /* ============ 十、确认报价 → 创建待支付订单 ============ */
+
+  console.log('\n十、确认后创建待支付订单');
+
+  async function apiOrders(stu) {
+    const r = await fetch(API_BASE + '/api/orders', { headers: { 'X-Student-Id': stu } });
+    const j = await r.json();
+    return j.orders || [];
+  }
+
+  const beforeOrders = await apiOrders('stu-a');
+  /* 连点两次：第一次把按钮变成「提交中…」，第二次点不出请求。
+     服务端那层幂等由接口测试并发打；这里验的是点了不会产生两笔。 */
+  await click('#confirm-btn');
+  try { await click('#confirm-btn'); } catch { /* 按钮已禁用，点不动是预期 */ }
+  check('10.1 确认后进入订单详情页',
+    await waitFor("location.pathname === '/order.html'", 10000));
+
+  const orderNo = await evaluate("(document.querySelector('#order-no')||{}).innerText || ''");
+  check('10.2 页面上有订单号', /^SO\d{8}-\d{4}$/.test(orderNo), orderNo);
+  eq('10.3 状态是待支付', 'pending_payment', await attr('#order-hero', 'data-status'));
+  eq('10.4 订单合计 ¥25.00', '¥25.00', await evaluate("document.querySelector('#order-total').innerText"));
+  check('10.5 明细里是小炒黄牛肉',
+    (await evaluate("document.querySelector('#order-items').innerText")).includes('小炒黄牛肉'));
+  check('10.6 说明支付还没接',
+    (await text()).includes('支付通道留到后续'), (await text()).slice(0, 120));
+  await shot('15-order-pending.png');
+
+  const afterOrders = await apiOrders('stu-a');
+  eq('10.7 连点两次只产生一笔订单', beforeOrders.length + 1, afterOrders.length);
+  eq('10.8 页面上的订单号就是库里那一笔', orderNo, afterOrders[0].no);
+  eq('10.9 订单归属当前学生', 'stu-a', afterOrders[0].studentId);
+
+  /* 换一个学生身份打开同一个订单号 */
+  await goto(`${WEB}/order.html?no=${encodeURIComponent(orderNo)}&stu=stu-b`);
+  await waitFor("!!document.querySelector('#order-not-found')");
+  check('10.10 另一个学生打开同一订单号被拒',
+    (await text()).includes('看不到这个订单') && (await text()).includes('看不到别人的订单'),
+    (await text()).slice(0, 120));
+  await shot('16-order-other-student.png');
+
+  await goto(`${WEB}/order.html?no=${encodeURIComponent(orderNo)}&stu=stu-a`);
+  await waitFor("!!document.querySelector('#order-no')");
+  eq('10.11 切回本人仍能打开', '¥25.00',
+    await evaluate("document.querySelector('#order-total').innerText"));
+
+  /* 改菜单价格：订单金额与单价都不能变 */
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  await type('#price-xh-xiang-beef', '40.00');
+  await click('#save-xh-xiang-beef');
+  await waitFor("document.querySelector('#price-xh-xiang-beef').value === '40.00'");
+
+  await goto(`${WEB}/order.html?no=${encodeURIComponent(orderNo)}&stu=stu-a`);
+  await waitFor("!!document.querySelector('#order-total')");
+  eq('10.12 改菜价后订单合计不变', '¥25.00',
+    await evaluate("document.querySelector('#order-total').innerText"));
+  check('10.13 订单明细仍是成交价 ¥26.00',
+    (await evaluate("document.querySelector('#order-items').innerText")).includes('¥26.00'));
+
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  await type('#price-xh-xiang-beef', '26.00');
+  await click('#save-xh-xiang-beef');
+  await waitFor("document.querySelector('#price-xh-xiang-beef').value === '26.00'");
+
+  /* 再下一单：应当是新的订单号 */
+  await goto(SHOP_X);
+  await evaluate("localStorage.removeItem('dshServerCart');localStorage.removeItem('dshQuoteSeen')");
+  await reload();
+  await waitFor("!!document.querySelector('#add-xh-xiang-beef')");
+  await click('#add-xh-xiang-beef');
+  await waitFor("!!document.querySelector('#step-xh-xiang-beef')");
+  await click('#checkout');
+  await settleQuote();
+  await click('#confirm-btn');
+  check('10.14 第二单也进入订单详情页',
+    await waitFor("location.pathname === '/order.html'", 10000));
+  const orderNo2 = await evaluate("document.querySelector('#order-no').innerText");
+  check('10.15 独立下单拿到新的订单号', orderNo2 !== orderNo, orderNo2 + ' vs ' + orderNo);
+  eq('10.16 库里多了第二笔', afterOrders.length + 1, (await apiOrders('stu-a')).length);
+
+  /* ============ 十一、确认那一刻价格变了 ============ */
+
+  console.log('\n十一、确认时服务端发现价格变了');
+
+  await goto(SHOP_X);
+  await evaluate("localStorage.removeItem('dshServerCart');localStorage.removeItem('dshQuoteSeen')");
+  await reload();
+  await waitFor("!!document.querySelector('#add-xh-xiang-beef')");
+  await click('#add-xh-xiang-beef');
+  await waitFor("!!document.querySelector('#step-xh-xiang-beef')");
+  await click('#checkout');
+  await settleQuote();
+  eq('11.0 页面先拿到 ¥25.00 的报价', '¥25.00', await totalText());
+
+  /* 绕过页面直接改价：模拟「学生看着报价，商家同时改了价」 */
+  await fetch(API_BASE + '/api/demo/dishes/xh-xiang-beef/price', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ priceCents: 3000 })
+  });
+
+  const beforeConfirm = (await apiOrders('stu-a')).length;
+  await click('#confirm-btn');
+  await waitFor("!!document.querySelector('#quote-changed')", 10000);
+  check('11.1 确认时发现价格变了，页面停下来', (await count('#quote-changed')) === 1);
+  const changedText = await evaluate("document.querySelector('#quote-changed').innerText");
+  check('11.2 写清了哪一项变了（26.00 → 30.00）',
+    changedText.includes('26.00') && changedText.includes('30.00'), changedText.replace(/\n/g, ' | '));
+  eq('11.3 金额已按新价更新为 ¥27.00', '¥27.00', await totalText());
+  eq('11.4 这一次没有创建订单', beforeConfirm, (await apiOrders('stu-a')).length);
+
+  const sheetInfo = await evaluate("(()=>{var s=document.querySelector('#bldg');"
+    + "var r=s.getBoundingClientRect();var cs=getComputedStyle(s);"
+    + "return {top:Math.round(r.top),h:Math.round(r.height),vh:window.innerHeight,"
+    + "on:s.classList.contains('on'),visibility:cs.visibility}})()");
+  check('11.5 没点换楼时，楼栋选择器不可见',
+    sheetInfo.visibility === 'hidden', JSON.stringify(sheetInfo));
+  await shot('17-checkout-quote-changed.png');
+
+  await click('#confirm-btn');
+  check('11.5 重新确认后才进订单页',
+    await waitFor("location.pathname === '/order.html'", 10000));
+  eq('11.6 新单按新价 ¥27.00 记账', '¥27.00',
+    await evaluate("document.querySelector('#order-total').innerText"));
+  eq('11.7 库里只多了一笔', beforeConfirm + 1, (await apiOrders('stu-a')).length);
+
+  /* 复原菜价 */
+  await fetch(API_BASE + '/api/demo/dishes/xh-xiang-beef/price', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ priceCents: 2600 })
+  });
+
+  check('11.8 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */
 

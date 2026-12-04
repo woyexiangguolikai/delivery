@@ -3,8 +3,8 @@
  * 归属校验放在这一层而不是路由层，因为路由只负责取参数，
  * 而「这个楼栋属不属于这个校区」「这家店送不送这栋楼」是数据问题。
  */
-import type { Db } from './db.ts';
-import { bad, conflict, notFound } from './errors.ts';
+import type { Db, Tx } from './db.ts';
+import { ApiError, bad, conflict, notFound } from './errors.ts';
 
 export type ShopStatus = 'open' | 'paused' | 'closed';
 
@@ -477,6 +477,241 @@ export async function quote(db: Db, input: QuoteInput): Promise<QuoteResult> {
     rules,
     quotedAt: new Date().toISOString()
   };
+}
+
+/* ---------------- 待支付订单 ----------------
+ *
+ * 创建订单 = 再算一次价 + 与学生对过的价对比 + 落快照。
+ * 不对就拒绝并说明哪里变了，让页面重新确认；对了才写库。
+ * 同一学生 + 同一 clientToken 只会有一笔订单（唯一约束兜底）。
+ */
+
+export interface OrderItemInput { dishId: string; qty: number }
+
+export interface ExpectedQuote {
+  totalCents: number;
+  subtotalCents?: number;
+  packingCents?: number;
+  deliveryCents?: number;
+  discountCents?: number;
+  items?: { dishId: string; unitPriceCents: number }[];
+}
+
+export interface CreateOrderInput {
+  siteId: string;
+  buildingId: string;
+  shopId: string;
+  items: OrderItemInput[];
+  clientToken: string;
+  expected: ExpectedQuote;
+}
+
+export interface QuoteChange {
+  field: 'dish-price' | 'packing-fee' | 'delivery-fee' | 'discount' | 'subtotal';
+  dishId?: string;
+  name?: string;
+  from: number;
+  to: number;
+}
+
+export interface OrderItemView {
+  dishId: string; name: string; spec: string;
+  qty: number; unitPriceCents: number; lineTotalCents: number;
+}
+
+export interface OrderView {
+  no: string;
+  status: string;
+  createdAt: string;
+  studentId: string;
+  siteId: string;
+  siteName: string;
+  buildingId: string;
+  buildingName: string;
+  shopId: string;
+  shopName: string;
+  items: OrderItemView[];
+  amounts: {
+    subtotalCents: number; packingCents: number;
+    deliveryCents: number; discountCents: number; totalCents: number;
+  };
+  discount: { ruleId: string | null; ruleName: string | null; totalCents: number };
+  quoteSnapshot: unknown;
+}
+
+export async function requireStudent(db: Db, studentId: string) {
+  const rows = await db.query(`select id, name from students where id = $1`, [studentId]);
+  if (!rows[0]) {
+    throw new ApiError(401, 'STUDENT_UNKNOWN', `没有这个本地测试学生：${studentId}`);
+  }
+  return { id: rows[0].id, name: rows[0].name };
+}
+
+/** 把「学生确认的价」与「此刻服务端算出的价」逐项比，说出差在哪 */
+function diffQuote(expected: ExpectedQuote, q: QuoteResult): QuoteChange[] {
+  const changes: QuoteChange[] = [];
+  const expItems = new Map((expected.items || []).map(i => [i.dishId, i.unitPriceCents]));
+
+  for (const it of q.items) {
+    const from = expItems.get(it.dishId);
+    if (typeof from === 'number' && from !== it.unitPriceCents) {
+      changes.push({
+        field: 'dish-price', dishId: it.dishId, name: it.name,
+        from, to: it.unitPriceCents
+      });
+    }
+  }
+
+  const pairs: [QuoteChange['field'], number | undefined, number][] = [
+    ['subtotal', expected.subtotalCents, q.amounts.subtotalCents],
+    ['packing-fee', expected.packingCents, q.amounts.packingCents],
+    ['delivery-fee', expected.deliveryCents, q.amounts.deliveryCents],
+    ['discount', expected.discountCents, q.amounts.discountCents]
+  ];
+  for (const [field, from, to] of pairs) {
+    if (typeof from === 'number' && from !== to) {
+      changes.push({ field, from, to });
+    }
+  }
+
+  /* 合计变了但四项都对得上，说明是明细结构变了（例如少了某道菜） */
+  if (!changes.length && expected.totalCents !== q.amounts.totalCents) {
+    changes.push({ field: 'subtotal', from: expected.totalCents, to: q.amounts.totalCents });
+  }
+  return changes;
+}
+
+function toOrderView(row: any, items: any[]): OrderView {
+  return {
+    no: row.no,
+    status: row.status,
+    createdAt: new Date(row.created_at).toISOString(),
+    studentId: row.student_id,
+    siteId: row.site_id,
+    siteName: row.site_name,
+    buildingId: row.building_id,
+    buildingName: row.building_name,
+    shopId: row.shop_id,
+    shopName: row.shop_name,
+    items: items.map(i => ({
+      dishId: i.dish_id, name: i.name, spec: i.spec, qty: Number(i.qty),
+      unitPriceCents: Number(i.unit_price_cents), lineTotalCents: Number(i.line_total_cents)
+    })),
+    amounts: {
+      subtotalCents: Number(row.subtotal_cents),
+      packingCents: Number(row.packing_cents),
+      deliveryCents: Number(row.delivery_cents),
+      discountCents: Number(row.discount_cents),
+      totalCents: Number(row.total_cents)
+    },
+    discount: {
+      ruleId: row.discount_rule_id,
+      ruleName: row.discount_rule_name,
+      totalCents: Number(row.discount_cents)
+    },
+    quoteSnapshot: row.quote_snapshot
+  };
+}
+
+async function itemsOf(db: Db | Tx, orderId: number | string) {
+  return db.query(
+    `select dish_id, name, spec, qty, unit_price_cents, line_total_cents
+       from order_items where order_id = $1 order by sort, id`, [orderId]);
+}
+
+/* 北京时间，订单号里的日期按校区所在时区走 */
+function beijingDate(): string {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '');
+}
+
+export async function createOrder(
+  db: Db, studentId: string, input: CreateOrderInput
+): Promise<{ order: OrderView; idempotent: boolean }> {
+  /* 1. 重新报价：营业状态、归属、可送范围、售罄、库存、起送都在这一步重查，
+        任何一项不成立都会抛出对应的 4xx，订单不会产生 */
+  const q = await quote(db, {
+    siteId: input.siteId,
+    buildingId: input.buildingId,
+    shopId: input.shopId,
+    items: input.items
+  });
+
+  /* 2. 与学生对过的价对比：变了就把新金额和变化点交回去，让他重新确认 */
+  const changes = diffQuote(input.expected, q);
+  if (changes.length || input.expected.totalCents !== q.amounts.totalCents) {
+    throw new ApiError(409, 'QUOTE_CHANGED', '价格有变化，请重新确认', {
+      expectedTotalCents: input.expected.totalCents,
+      actualTotalCents: q.amounts.totalCents,
+      changes: changes.length ? changes : [{
+        field: 'subtotal', from: input.expected.totalCents, to: q.amounts.totalCents
+      }]
+    });
+  }
+
+  /* 3. 落库。唯一约束 (student_id, client_token) 保证重复提交只有一笔。 */
+  return db.withTransaction(async (tx) => {
+    const seqRows = await tx.query(`select nextval('order_no_seq')::int as n`);
+    const no = `SO${beijingDate()}-${String(seqRows[0].n).padStart(4, '0')}`;
+
+    const inserted = await tx.query(
+      `insert into orders (
+         no, student_id, client_token, status,
+         site_id, site_name, building_id, building_name, shop_id, shop_name,
+         subtotal_cents, packing_cents, delivery_cents, discount_cents, total_cents,
+         discount_rule_id, discount_rule_name, quote_snapshot
+       ) values ($1,$2,$3,'pending_payment',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+       on conflict (student_id, client_token) do nothing
+       returning id, no`,
+      [
+        no, studentId, input.clientToken,
+        q.site.id, q.site.name,
+        q.building.id, q.building.name, q.shop.id, q.shop.name,
+        q.amounts.subtotalCents, q.amounts.packingCents, q.amounts.deliveryCents,
+        q.amounts.discountCents, q.amounts.totalCents,
+        q.discount.applied ? q.discount.applied.id : null,
+        q.discount.applied ? q.discount.applied.name : null,
+        JSON.stringify(q)
+      ]);
+
+    /* 撞上幂等键：把已有那一笔原样返回，不新建 */
+    if (!inserted[0]) {
+      const existing = await tx.query(
+        `select * from orders where student_id = $1 and client_token = $2`,
+        [studentId, input.clientToken]);
+      const row = existing[0];
+      return { order: toOrderView(row, await itemsOf(tx, row.id)), idempotent: true };
+    }
+
+    const orderId = inserted[0].id;
+    for (let i = 0; i < q.items.length; i++) {
+      const it = q.items[i];
+      await tx.query(
+        `insert into order_items
+           (order_id, dish_id, name, spec, qty, unit_price_cents, line_total_cents, sort)
+         values ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [orderId, it.dishId, it.name, it.spec, it.qty, it.unitPriceCents, it.lineTotalCents, i]);
+    }
+
+    const row = (await tx.query(`select * from orders where id = $1`, [orderId]))[0];
+    return { order: toOrderView(row, await itemsOf(tx, orderId)), idempotent: false };
+  });
+}
+
+/** 只按「这个学生」查，别人的订单一律当作不存在（不泄露有没有这个号） */
+export async function getOrder(db: Db, studentId: string, no: string): Promise<OrderView> {
+  const rows = await db.query(
+    `select * from orders where no = $1 and student_id = $2`, [no, studentId]);
+  if (!rows[0]) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于当前学生');
+  return toOrderView(rows[0], await itemsOf(db, rows[0].id));
+}
+
+export async function listOrders(db: Db, studentId: string): Promise<OrderView[]> {
+  const rows = await db.query(
+    `select * from orders where student_id = $1 order by created_at desc, id desc limit 20`,
+    [studentId]);
+  const out: OrderView[] = [];
+  for (const r of rows) out.push(toOrderView(r, await itemsOf(db, r.id)));
+  return out;
 }
 
 /* ---------------- 演示数据操作（仅供验收，不含权限体系） ---------------- */

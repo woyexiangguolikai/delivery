@@ -30,6 +30,18 @@
     return s ? '?' + s : '';
   }
 
+  /* 本地测试身份：服务端只认请求头 X-Student-Id。
+     这不是认证，只是让两个本地学生能被区分开。 */
+  function identity() {
+    try { return localStorage.getItem('dshStudentId') || 'stu-a'; }
+    catch (e) { return 'stu-a'; }
+  }
+  function headers(extra) {
+    var h = { Accept: 'application/json', 'X-Student-Id': identity() };
+    if (extra) Object.keys(extra).forEach(function (k) { h[k] = extra[k]; });
+    return h;
+  }
+
   async function parse(res) {
     var body = null;
     try { body = await res.json(); } catch (e) { body = null; }
@@ -48,7 +60,7 @@
   async function call(path, params) {
     var res;
     try {
-      res = await fetch(BASE + path + qs(params), { headers: { Accept: 'application/json' } });
+      res = await fetch(BASE + path + qs(params), { headers: headers() });
     } catch (e) {
       throw new ApiFail(0, 'NETWORK', '连不上服务', { cause: String(e && e.message || e) });
     }
@@ -60,7 +72,7 @@
     try {
       res = await fetch(BASE + path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: headers({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload || {})
       });
     } catch (e) {
@@ -85,5 +97,9 @@
     return Number(feeCents) === 0 ? '免配送费' : yuan(feeCents);
   }
 
-  g.Api = { call: call, post: post, ApiFail: ApiFail, money: money, yuan: yuan, feeText: feeText, base: BASE };
+  g.Api = {
+    call: call, post: post, ApiFail: ApiFail,
+    money: money, yuan: yuan, feeText: feeText,
+    identity: identity, base: BASE
+  };
 })(window);

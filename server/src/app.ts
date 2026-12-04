@@ -49,6 +49,16 @@ function parseQty(raw: unknown, index: number): number {
   return n;
 }
 
+/** 本地测试身份：只看请求头，ignore 请求体/查询串里的 studentId ——
+ *  否则「改一下请求里的学生编号就能读别人的订单」，隔离等于没有。 */
+function studentOf(req: Request): string {
+  const raw = req.get('x-student-id');
+  if (!raw || !raw.trim()) {
+    throw new ApiError(401, 'STUDENT_REQUIRED', '缺少 X-Student-Id，无法识别是哪个学生');
+  }
+  return raw.trim();
+}
+
 export interface AppOptions {
   serveStatic?: boolean;
   /** 「请求开启」演示能力；是否真的开启仍由生产模式否决 */
@@ -97,7 +107,9 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     if (allowed) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      /* X-Student-Id 是本地测试身份头，属于「非简单请求头」，
+         不放行的话浏览器连 GET 都会先预检失败 */
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Student-Id');
       res.setHeader('Access-Control-Max-Age', '600');
     }
 
@@ -176,6 +188,57 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     }));
 
     res.json({ quote: await repo.quote(db, { siteId, buildingId, shopId, items }) });
+  }));
+
+  /* ---------------- 待支付订单 ----------------
+     创建订单是产品本身的写操作（不是演示能力），任何模式下都开放。
+     身份只认 X-Student-Id 请求头。 */
+
+  app.post('/api/orders', wrap(async (req, res) => {
+    const studentId = studentOf(req);
+    await repo.requireStudent(db, studentId);
+
+    const siteId = need(req.body?.siteId, 'siteId');
+    const buildingId = need(req.body?.buildingId, 'buildingId');
+    const shopId = need(req.body?.shopId, 'shopId');
+
+    const rawItems = req.body?.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      throw bad('EMPTY_CART', '购物车是空的，不能下单');
+    }
+    const items = rawItems.map((it: any, i: number) => ({
+      dishId: need(it?.dishId, `items[${i}].dishId`),
+      qty: parseQty(it?.qty, i)
+    }));
+
+    /* 幂等键由前端在「这次提交」里生成一次，双击与超时重试都用同一个 */
+    const clientToken = need(req.body?.clientToken, 'clientToken');
+    if (clientToken.length < 8 || clientToken.length > 64) {
+      throw bad('BAD_PARAM', 'clientToken 长度需在 8–64 之间');
+    }
+
+    /* 学生对过的价：服务端会拿它和自己重算的结果比，不一致就要求重新确认 */
+    const expected = req.body?.expected;
+    if (!expected || !Number.isInteger(expected.totalCents)) {
+      throw bad('MISSING_PARAM', '缺少 expected.totalCents（学生确认过的合计）');
+    }
+
+    const r = await repo.createOrder(db, studentId, {
+      siteId, buildingId, shopId, items, clientToken, expected
+    });
+    res.status(r.idempotent ? 200 : 201).json({ order: r.order, idempotent: r.idempotent });
+  }));
+
+  app.get('/api/orders', wrap(async (req, res) => {
+    const studentId = studentOf(req);
+    await repo.requireStudent(db, studentId);
+    res.json({ orders: await repo.listOrders(db, studentId) });
+  }));
+
+  app.get('/api/orders/:no', wrap(async (req, res) => {
+    const studentId = studentOf(req);
+    await repo.requireStudent(db, studentId);
+    res.json({ order: await repo.getOrder(db, studentId, need(req.params.no, 'no')) });
   }));
 
   /* ---------------- 演示接口（默认关闭） ---------------- */

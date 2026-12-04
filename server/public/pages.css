@@ -110,6 +110,14 @@
 .cartbar .v{font-family:var(--mono);font-size:19px;font-weight:600;letter-spacing:-.02em}
 .cartbar .s{font-size:11px;color:var(--ink-3);margin-top:2px}
 
+/* 弹层关闭时不能只靠 translateY(103%)：弹层矮的时候（例如还没填内容的选择器），
+   103% 只把它推下去 100 多像素，正好卡在视口边缘露一条出来。
+   关闭即不可见，动画结束后再彻底隐藏。 */
+.sheet{visibility:hidden;
+  transition:transform .36s cubic-bezier(.32,.86,.28,1), visibility 0s .36s}
+.sheet.on{visibility:visible;
+  transition:transform .36s cubic-bezier(.32,.86,.28,1), visibility 0s 0s}
+
 /* ---------- 结算页 ---------- */
 .bill{padding:2px 16px 6px}
 .bill .l{display:flex;align-items:baseline;justify-content:space-between;padding:9px 0;font-size:13px;color:var(--ink-2)}
@@ -154,6 +162,15 @@
   border:1px solid rgba(44,107,74,.22);color:var(--jade)}
 .confirmed b{display:block;font-size:13.5px;font-weight:700}
 .confirmed p{font-size:11.5px;line-height:1.6;margin-top:4px;color:var(--ink-2)}
+
+/* ---------- 订单详情 ---------- */
+.order-hero{padding:16px 18px;border-radius:16px;background:var(--bg);
+  border:1px solid var(--border);box-shadow:var(--shadow);margin-top:6px}
+.order-hero .st{font-size:17px;font-weight:750;color:var(--accent-deep);letter-spacing:-.01em}
+.order-hero[data-status="pending_payment"] .st{color:var(--amber)}
+.order-hero p{font-size:11.5px;color:var(--ink-3);line-height:1.6;margin-top:5px}
+.order-hero .no{font-size:15px;font-weight:650;letter-spacing:.02em;margin-top:11px;color:var(--ink-1)}
+.order-hero .at{font-size:11px;color:var(--ink-3);margin-top:3px}
 
 /* ---------- 加载 / 失败 / 重试 ---------- */
 .loading{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;

@@ -117,9 +117,9 @@ try {
   /* ---------------- 一、迁移与演示数据 ---------------- */
 
   console.log('\n一、从空数据库迁移 + 导入演示数据');
-  eq('1.1 首次迁移执行 2 个文件', 2, mig1.applied.length);
-  eq('1.2 再次迁移全部跳过（幂等）', { applied: 0, skipped: 2 }, { applied: mig2.applied.length, skipped: mig2.skipped.length });
-  eq('1.3 演示数据 2 份', 2, s1.length);
+  eq('1.1 首次迁移执行 3 个文件', 3, mig1.applied.length);
+  eq('1.2 再次迁移全部跳过（幂等）', { applied: 0, skipped: 3 }, { applied: mig2.applied.length, skipped: mig2.skipped.length });
+  eq('1.3 演示数据 3 份', 3, s1.length);
 
   const health = await get('/api/health');
   check('1.4 健康检查可用', health.status === 200 && health.body.ok === true);
@@ -410,6 +410,9 @@ try {
     method: 'OPTIONS', headers: { Origin: 'http://127.0.0.1:4321', 'Access-Control-Request-Method': 'GET' }
   });
   eq('13.6 允许来源的预检 → 204', 204, preOk.status);
+  check('13.6a 预检放行 X-Student-Id（本地测试身份头）',
+    String(preOk.headers.get('access-control-allow-headers') || '').toLowerCase().includes('x-student-id'),
+    String(preOk.headers.get('access-control-allow-headers')));
 
   const preBad = await fetch(BASE_DEFAULT + '/api/sites', {
     method: 'OPTIONS', headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'GET' }
@@ -654,6 +657,213 @@ try {
   });
   eq('18.10 同一道菜两行会合并数量', 3, dup.body.quote.items[0].qty);
   eq('18.11 合并后仍按单价 × 数量算', 7800, dup.body.quote.amounts.subtotalCents);
+
+  /* ================= Issue #12：待支付订单 ================= */
+
+  const asStudent = (stu: string) => ({ 'X-Student-Id': stu });
+  const orderBody = (token: string, qty = 1, extra: any = {}) => ({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty }],
+    clientToken: token,
+    expected: qty === 1
+      ? {
+          totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+          deliveryCents: 0, discountCents: 300,
+          items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+        }
+      : {
+          totalCents: 4900, subtotalCents: 5200, packingCents: 200,
+          deliveryCents: 0, discountCents: 500,
+          items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+        },
+    ...extra
+  });
+  const ordersOf = async (stu: string) =>
+    (await getAt(BASE_DEFAULT, '/api/orders', asStudent(stu))).body.orders as any[];
+
+  console.log('\n十九、创建待支付订单并留存快照');
+  const n0 = (await ordersOf('stu-a')).length;
+  const o1 = await postAt(BASE_DEFAULT, '/api/orders', orderBody('tok-19-0001'), asStudent('stu-a'));
+  eq('19.1 创建订单 → 201', 201, o1.status);
+  const O1 = o1.body.order;
+  check('19.2 订单号形如 SO20261204-1001',
+    /^SO\d{8}-\d{4}$/.test(O1.no), String(O1.no));
+  eq('19.3 状态是待支付', 'pending_payment', O1.status);
+  eq('19.4 学生归属记录正确', 'stu-a', O1.studentId);
+  eq('19.5 门店与楼栋快照', { shopId: 'xh-xiang', buildingId: 'xh-b7', buildingName: '7 号楼' },
+    { shopId: O1.shopId, buildingId: O1.buildingId, buildingName: O1.buildingName });
+  eq('19.6 金额快照（小计/包装/配送/优惠/合计）',
+    { s: 2600, p: 200, d: 0, c: 300, t: 2500 },
+    { s: O1.amounts.subtotalCents, p: O1.amounts.packingCents, d: O1.amounts.deliveryCents, c: O1.amounts.discountCents, t: O1.amounts.totalCents });
+  eq('19.7 生效的优惠规则被记下来', { id: 'p-xh-2500-3', c: 300 },
+    { id: O1.discount.ruleId, c: O1.discount.totalCents });
+  eq('19.8 明细保存规格/数量/成交单价/行小计',
+    { spec: '标准份', qty: 1, unit: 2600, line: 2600 },
+    { spec: O1.items[0].spec, qty: O1.items[0].qty, unit: O1.items[0].unitPriceCents, line: O1.items[0].lineTotalCents });
+  eq('19.9 列表里多了一笔', n0 + 1, (await ordersOf('stu-a')).length);
+
+  const readBack = await getAt(BASE_DEFAULT, '/api/orders/' + O1.no, asStudent('stu-a'));
+  eq('19.10 按订单号能查回', 200, readBack.status);
+  eq('19.11 查回的内容与创建时一致',
+    JSON.stringify([O1.amounts, O1.items.map((i: any) => [i.dishId, i.qty, i.unitPriceCents])]),
+    JSON.stringify([readBack.body.order.amounts, readBack.body.order.items.map((i: any) => [i.dishId, i.qty, i.unitPriceCents])]));
+
+  /* 改菜单价格：订单不能跟着变 */
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 4000 });
+  const afterPrice = await getAt(BASE_DEFAULT, '/api/orders/' + O1.no, asStudent('stu-a'));
+  eq('19.12 改菜价后订单单价不变', 2600, afterPrice.body.order.items[0].unitPriceCents);
+  eq('19.13 改菜价后订单合计不变', 2500, afterPrice.body.order.amounts.totalCents);
+  const freshQuote = await postAt(BASE_DEFAULT, '/api/quote', {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang', items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+  eq('19.14 但新报价已经是新价', 4000, freshQuote.body.quote.items[0].unitPriceCents);
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 2600 });
+
+  /* 换楼：新单是新楼栋，老单仍是 7 号楼 */
+  const o3 = await postAt(BASE_DEFAULT, '/api/orders', {
+    siteId: 'xh', buildingId: 'xh-b3', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+    clientToken: 'tok-19-bldg-3',
+    expected: {
+      totalCents: 2700, subtotalCents: 2600, packingCents: 200,
+      deliveryCents: 200, discountCents: 300,
+      items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+    }
+  }, asStudent('stu-a'));
+  eq('19.15 换楼下的单记录新楼栋', 'xh-b3', o3.body.order.buildingId);
+  eq('19.16 老订单仍是 7 号楼', 'xh-b7',
+    (await getAt(BASE_DEFAULT, '/api/orders/' + O1.no, asStudent('stu-a'))).body.order.buildingId);
+  eq('19.17 换楼后的单配送费 2 元', 200, o3.body.order.amounts.deliveryCents);
+
+  /* 服务重启：另起一份库，建单 → 关库 → 重开 → 还能查回 */
+  {
+    const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i12-'));
+    let db2 = await openDb({ dataDir: tmp2 });
+    await migrate(db2);
+    await seed(db2);
+
+    let srv = createApp(db2, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base2 = await baseOf(srv);
+    const created = await postAt(base2, '/api/orders', orderBody('tok-restart-1'), asStudent('stu-a'));
+    const noBefore = created.body.order.no;
+    await new Promise<void>(r => srv.close(() => r()));
+    await db2.close();
+
+    db2 = await openDb({ dataDir: tmp2 });   // 模拟服务重启：同一份数据重新打开
+    srv = createApp(db2, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base2 = await baseOf(srv);
+    const again = await getAt(base2, '/api/orders/' + noBefore, asStudent('stu-a'));
+    eq('19.18 重启后仍能按订单号查回', 200, again.status);
+    eq('19.19 重启后金额与创建时一致', created.body.order.amounts, again.body.order.amounts);
+    await new Promise<void>(r => srv.close(() => r()));
+    await db2.close();
+    fs.rmSync(tmp2, { recursive: true, force: true });
+  }
+
+  console.log('\n二十、重复提交与独立下单');
+  const beforeDup = (await ordersOf('stu-a')).length;
+  const dupBody = orderBody('tok-20-dup');
+  const first = await postAt(BASE_DEFAULT, '/api/orders', dupBody, asStudent('stu-a'));
+  const second = await postAt(BASE_DEFAULT, '/api/orders', dupBody, asStudent('stu-a'));
+  eq('20.1 第一次 201', 201, first.status);
+  eq('20.2 第二次 200（幂等返回）', 200, second.status);
+  eq('20.3 两次返回同一订单号', first.body.order.no, second.body.order.no);
+  eq('20.4 第二次标记为幂等', true, second.body.idempotent);
+  eq('20.5 数据库只多了一笔', beforeDup + 1, (await ordersOf('stu-a')).length);
+
+  /* 并发同时提交（模拟双击） */
+  const concurrentBody = orderBody('tok-20-race');
+  const [c1, c2] = await Promise.all([
+    postAt(BASE_DEFAULT, '/api/orders', concurrentBody, asStudent('stu-a')),
+    postAt(BASE_DEFAULT, '/api/orders', concurrentBody, asStudent('stu-a'))
+  ]);
+  eq('20.6 并发两次也只有一笔', c1.body.order.no, c2.body.order.no);
+  const raceRows = await db.query(
+    `select count(*)::int c from orders where student_id = 'stu-a' and client_token = 'tok-20-race'`);
+  eq('20.7 库里该 token 只有 1 行', 1, raceRows[0].c);
+
+  /* 独立下单：换一个 token 就该是新单 */
+  const nextBody = orderBody('tok-20-next', 2);
+  const next = await postAt(BASE_DEFAULT, '/api/orders', nextBody, asStudent('stu-a'));
+  eq('20.8 新 token 创建新订单', 201, next.status);
+  check('20.9 订单号与上一单不同', next.body.order.no !== first.body.order.no,
+    next.body.order.no + ' vs ' + first.body.order.no);
+  eq('20.10 新订单金额按 2 份算', 4900, next.body.order.amounts.totalCents);
+
+  /* 同一个 token 换个学生，是另一个人的单 */
+  const otherStudent = await postAt(BASE_DEFAULT, '/api/orders', orderBody('tok-20-shared'), asStudent('stu-b'));
+  eq('20.11 同一 token 属于另一个学生时照常建单', 201, otherStudent.status);
+  const sameTokenA = await postAt(BASE_DEFAULT, '/api/orders', orderBody('tok-20-shared'), asStudent('stu-a'));
+  check('20.12 两人各自的单不互相顶替', sameTokenA.body.order.no !== otherStudent.body.order.no,
+    sameTokenA.body.order.no + ' vs ' + otherStudent.body.order.no);
+
+  console.log('\n二十一、跨学生隔离');
+  const bList = await ordersOf('stu-b');
+  eq('21.1 B 看不到 A 的订单', true, bList.every((o: any) => o.studentId === 'stu-b'));
+  const bReadA = await getAt(BASE_DEFAULT, '/api/orders/' + first.body.order.no, asStudent('stu-b'));
+  eq('21.2 B 用订单号读 A 的单 → 404', 404, bReadA.status);
+  eq('21.3 错误码 ORDER_NOT_FOUND（不泄露存在性）', 'ORDER_NOT_FOUND', bReadA.body.error.code);
+
+  /* 改请求里的学生编号：查询串塞 studentId 无效 */
+  const tamperQuery = await getAt(
+    BASE_DEFAULT,
+    '/api/orders/' + first.body.order.no + '?studentId=stu-a',
+    asStudent('stu-b'));
+  eq('21.4 查询串塞 studentId 改不了身份', 404, tamperQuery.status);
+
+  /* 请求体塞 studentId 也一样，创建时忽略 */
+  const tamperBody = await postAt(BASE_DEFAULT, '/api/orders',
+    orderBody('tok-21-tamper', 1, { studentId: 'stu-b' }), asStudent('stu-a'));
+  eq('21.5 请求体塞 studentId 仍按请求头归属', 'stu-a', tamperBody.body.order.studentId);
+
+  const noHeader = await fetch(BASE_DEFAULT + '/api/orders', {});
+  eq('21.6 缺 X-Student-Id → 401', 401, noHeader.status);
+  eq('21.7 错误码 STUDENT_REQUIRED', 'STUDENT_REQUIRED', ((await noHeader.json()) as any).error.code);
+  const unknown = await getAt(BASE_DEFAULT, '/api/orders', asStudent('stu-x'));
+  eq('21.8 未知学生 → 401 STUDENT_UNKNOWN', 'STUDENT_UNKNOWN', unknown.body.error.code);
+
+  console.log('\n二十二、确认时报价变了');
+  const staleBody = orderBody('tok-22-stale');
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 3200 });
+  const beforeStale = (await ordersOf('stu-a')).length;
+  const stale = await postAt(BASE_DEFAULT, '/api/orders', staleBody, asStudent('stu-a'));
+  eq('22.1 价格变了 → 409', 409, stale.status);
+  eq('22.2 错误码 QUOTE_CHANGED', 'QUOTE_CHANGED', stale.body.error.code);
+  eq('22.3 返回新旧合计', { from: 2500, to: 2900 },
+    { from: stale.body.error.details.expectedTotalCents, to: stale.body.error.details.actualTotalCents });
+  const dishChange = (stale.body.error.details.changes || []).find((c: any) => c.field === 'dish-price');
+  eq('22.4 变化原因指到具体菜与新价', { name: '小炒黄牛肉', from: 2600, to: 3200 },
+    { name: dishChange && dishChange.name, from: dishChange && dishChange.from, to: dishChange && dishChange.to });
+  eq('22.5 报价变了就不建单', beforeStale, (await ordersOf('stu-a')).length);
+
+  /* 学生看到新价后重新确认：单价 32 元后小计过 30，优惠换成门店券减 5 */
+  const reConfirmed = await postAt(BASE_DEFAULT, '/api/orders', {
+    ...staleBody,
+    expected: {
+      totalCents: 2900, subtotalCents: 3200, packingCents: 200,
+      deliveryCents: 0, discountCents: 500,
+      items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 3200 }]
+    }
+  }, asStudent('stu-a'));
+  eq('22.6 按新价重新确认 → 201', 201, reConfirmed.status);
+  eq('22.7 新单按新价记账', 3200, reConfirmed.body.order.items[0].unitPriceCents);
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 2600 });
+
+  /* 营业状态变化也拦住 */
+  await post('/api/demo/shops/xh-xiang/status', { status: 'paused' });
+  const pausedOrder = await postAt(BASE_DEFAULT, '/api/orders', orderBody('tok-22-paused'), asStudent('stu-a'));
+  eq('22.8 暂停营业时不能建单', 'SHOP_PAUSED', pausedOrder.body.error.code);
+  await post('/api/demo/shops/xh-xiang/status', { status: 'open' });
+
+  const noExpected = await postAt(BASE_DEFAULT, '/api/orders', {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }], clientToken: 'tok-22-noexpect'
+  }, asStudent('stu-a'));
+  eq('22.9 缺 expected → 400', 'MISSING_PARAM', noExpected.body.error.code);
+
+  const badToken = await postAt(BASE_DEFAULT, '/api/orders',
+    orderBody('short'), asStudent('stu-a'));
+  eq('22.10 token 太短 → 400', 'BAD_PARAM', badToken.body.error.code);
 
   /* ---------------- 汇总 ---------------- */
   const failed = CHECKS.filter(c => !c.ok);
