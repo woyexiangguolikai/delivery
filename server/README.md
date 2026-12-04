@@ -38,6 +38,7 @@ npm start
 |---|---|---|
 | http://127.0.0.1:5178/ | 学生首页：选校区 → 选楼栋 → 门店列表 | 同左 |
 | http://127.0.0.1:5178/shop.html?site=xh&building=xh-b7&shop=xh-xiang | 门店菜单 | 同左 |
+| http://127.0.0.1:5178/checkout.html?site=xh&building=xh-b7&shop=xh-xiang | 确认订单（服务端报价） | 同左 |
 | http://127.0.0.1:5178/console.html | **404，不对外提供** | 演示数据控制台：改营业状态、改菜价 |
 | http://127.0.0.1:5178/prototype/index.html | **原型的独立回归入口**（纯静态，不经过服务端） | 同左 |
 
@@ -69,8 +70,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（117 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（55 项；真实浏览器点击，含「服务不可用→恢复」）
+npm test                       # 接口级集成测试（174 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（86 项；真实浏览器点击，含结算报价与「服务不可用→恢复」）
 npm run typecheck              # TypeScript 类型检查
 
 cd ../prototype                # 原型五套回归（本轮未改动原型）
@@ -92,10 +93,11 @@ node tests/payroll-fixes.mjs   # 25 项
 ```
 sites            校区（id / name / city / sort）
 buildings        楼栋（id / site_id / name / short_name）   ← 两校都有「7 号楼」，靠 site_id 区分
-shops            门店（id / site_id / name / category / status / min_order_cents）
+shops            门店（id / site_id / name / category / status / min_order_cents / packing_fee_cents）
 shop_buildings   店 × 楼栋 的配送约定（delivery_fee_cents / eta_minutes）
                  ↑ 没有这一行 = 这家店不送这栋楼
 dishes           菜品（id / shop_id / name / price_cents / sold_out / stock）
+promotions       优惠规则（id / shop_id 或 site_id / kind=threshold_off / threshold_cents / off_cents / active）
 ```
 
 三条设计约束：
@@ -117,6 +119,7 @@ dishes           菜品（id / shop_id / name / price_cents / sold_out / stock�
 | GET | `/api/sites/:siteId/buildings` | 该校区楼栋 |
 | GET | `/api/shops?siteId=&buildingId=` | **核心查询**：这栋楼能点的店 |
 | GET | `/api/shops/:shopId?siteId=&buildingId=` | **核心查询**：门店 + 该楼栋的配送约定 + 菜单 |
+| POST | `/api/quote` | **结算报价**（只读）：按数据库价格与规则算出应付 |
 
 **演示接口（默认关闭，`DEMO_OPS=1` 且非生产模式才可用）**
 
@@ -125,8 +128,63 @@ dishes           菜品（id / shop_id / name / price_cents / sold_out / stock�
 | GET | `/api/demo/overview` | 演示数据全量（控制台用） |
 | POST | `/api/demo/shops/:shopId/status` | 改营业状态（`open` / `paused` / `closed`） |
 | POST | `/api/demo/dishes/:dishId/price` | 改菜价（`{ "priceCents": 2800 }`） |
+| POST | `/api/demo/dishes/:dishId/sold-out` | 置售罄 / 恢复在售（`{ "soldOut": true }`） |
 
-关闭时这三个接口一律返回 `403 DEMO_DISABLED`，**并且不会碰数据库**。
+关闭时这四个接口一律返回 `403 DEMO_DISABLED`，**并且不会碰数据库**。
+
+## 报价接口（POST /api/quote）
+
+只读，不是演示能力 —— 任何模式下都能用。
+
+```bash
+curl -X POST http://127.0.0.1:5178/api/quote \
+  -H 'Content-Type: application/json' \
+  -d '{"siteId":"xh","buildingId":"xh-b7","shopId":"xh-xiang",
+       "items":[{"dishId":"xh-xiang-beef","qty":1}]}'
+```
+
+**价格只认数据库**：请求里只接受 `dishId` 与 `qty`，
+就算带了 `priceCents` / `totalCents` 也不会被读取。
+
+```json
+{ "quote": {
+  "amounts": { "subtotalCents": 2600, "packingCents": 200,
+               "deliveryCents": 0, "discountCents": 300, "totalCents": 2500 },
+  "delivery": { "freeDelivery": true, "etaMinutes": 15, "label": "本楼栋免配送费" },
+  "packing":  { "feeCents": 200, "rule": "per_order", "label": "包装费按单收取 ¥2.00" },
+  "discount": { "totalCents": 300, "applied": {…}, "candidates": [ … ] },
+  "minOrder": { "minOrderCents": 2000, "reached": true, "gapCents": 0 },
+  "rules": [ "合计 = 商品小计 + 包装费 + 配送费 − 优惠", "…" ]
+} }
+```
+
+金额规则（都写在响应的 `rules` 里，页面与测试同一口径）：
+
+| 项 | 来源 |
+|---|---|
+| 商品小计 | `dishes.price_cents × qty`，取数据库当前值 |
+| 包装费 | `shops.packing_fee_cents`，按单收取一次 |
+| 配送费 | `shop_buildings.delivery_fee_cents`，0 元即「免配送费」 |
+| 优惠 | `promotions` 表：满 X 减 Y，门店级或校区级；**同一单只生效减免最多的一条**，其余在 `candidates` 里写明 `threshold-not-met` / `superseded` |
+| 起送价 | `shops.min_order_cents`，按**商品小计**判断（不含包装费与配送费） |
+
+校验顺序固定，学生看到的第一个原因才是稳定的：
+`参数形状 → 数量 → 楼栋归属 → 门店归属 → 菜品归属 → 可送范围 → 营业状态 → 售罄 → 库存 → 起送`。
+
+| code | HTTP | 触发 |
+|---|---|---|
+| `MISSING_PARAM` / `BAD_JSON` | 400 | 缺字段、请求体不是 JSON |
+| `BAD_QTY` | 400 | 数量为 0、负数、小数、非数字，或超过 99 |
+| `EMPTY_CART` | 400 | `items` 为空 |
+| `SITE_NOT_FOUND` / `BUILDING_NOT_FOUND` / `SHOP_NOT_FOUND` / `DISH_NOT_FOUND` | 404 | id 不存在 |
+| `BUILDING_SITE_MISMATCH` / `SHOP_SITE_MISMATCH` | 409 | 跨校串号 |
+| `DISH_NOT_IN_SHOP` | 409 | 点了别家店的菜 |
+| `NOT_DELIVERABLE` | 409 | 这家店不送这栋楼（`details.deliverableBuildings` 列出实际可送） |
+| `SHOP_PAUSED` / `SHOP_CLOSED` | 409 | 门店不可接单 |
+| `DISH_SOLD_OUT` / `DISH_STOCK_SHORT` | 409 | 售罄 / 库存不足（`details.dishes` 指到具体菜） |
+| `BELOW_MIN_ORDER` | 409 | 不足起送（`details.gapCents` / `subtotalCents`） |
+
+同一 `dishId` 出现多次会合并数量。
 
 ## 错误响应
 
@@ -178,17 +236,19 @@ dishes           菜品（id / shop_id / name / price_cents / sold_out / stock�
 ```
 server/
   migrations/001_schema.sql     建表 + 跨校校验触发器
+  migrations/002_quote_rules.sql 包装费与优惠规则
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
+  seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   src/config.ts                 环境变量与路径
   src/mode.ts                   运行模式的唯一判定处（默认 / 演示 / 生产）
   src/db.ts                     PGlite / pg 双驱动的同一条接口
-  src/repo.ts                   所有查询与归属校验
+  src/repo.ts                   所有查询、报价与归属校验
   src/app.ts                    HTTP 层（跨域、演示闸门、错误出口）
   src/server.ts                 启动入口
   src/migrate.ts / seed.ts / reset.ts
-  public/                       服务端驱动的学生页 + 演示控制台
-  tests/integration.test.ts     接口级（117 项，含三种模式）
-  tests/page.mjs                页面级（55 项，CDP 真点击）
+  public/                       学生首页 / 门店菜单 / 结算页 / 演示控制台
+  tests/integration.test.ts     接口级（174 项，含三种模式与报价）
+  tests/page.mjs                页面级（86 项，CDP 真点击）
   shots/                        页面级验收的截图
 ```
 

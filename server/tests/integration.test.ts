@@ -117,9 +117,9 @@ try {
   /* ---------------- 一、迁移与演示数据 ---------------- */
 
   console.log('\n一、从空数据库迁移 + 导入演示数据');
-  eq('1.1 首次迁移执行 1 个文件', 1, mig1.applied.length);
-  eq('1.2 再次迁移全部跳过（幂等）', { applied: 0, skipped: 1 }, { applied: mig2.applied.length, skipped: mig2.skipped.length });
-  eq('1.3 演示数据 1 份', 1, s1.length);
+  eq('1.1 首次迁移执行 2 个文件', 2, mig1.applied.length);
+  eq('1.2 再次迁移全部跳过（幂等）', { applied: 0, skipped: 2 }, { applied: mig2.applied.length, skipped: mig2.skipped.length });
+  eq('1.3 演示数据 2 份', 2, s1.length);
 
   const health = await get('/api/health');
   check('1.4 健康检查可用', health.status === 200 && health.body.ok === true);
@@ -138,6 +138,13 @@ try {
   eq('1.8 两栋 7 号楼是不同 id', ['xh-b7', 'yg-b7'], sevens.map(r => r.id));
   const sevensPerSite = await db.query(`select site_id, count(*)::int c from buildings where name='7 号楼' group by site_id`);
   check('1.9 同一校区内「7 号楼」唯一', sevensPerSite.every(r => r.c === 1));
+
+  /* #10 起 002 迁移把包装费与优惠落成数据 */
+  const pack = await db.query(`select count(*)::int c from shops where packing_fee_cents is null`);
+  eq('1.10 每家门店都有包装费', 0, pack[0].c);
+  const promo = await db.query(`select count(*)::int c from promotions`);
+  const promoActive = await db.query(`select count(*)::int c from promotions where active`);
+  eq('1.11 优惠规则 5 条（其中 1 条停用）', { all: 5, active: 4 }, { all: promo[0].c, active: promoActive[0].c });
 
   /* ---------------- 二、按楼栋查询门店 ---------------- */
 
@@ -333,6 +340,12 @@ try {
   const dHome = await getAt(BASE_DEFAULT, '/');
   eq('10.16 学生首页照常可访问', 200, dHome.status);
 
+  const dQuote = await postAt(BASE_DEFAULT, '/api/quote', {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+  eq('10.17 默认模式下报价接口可用（只读，不属于演示能力）', 200, dQuote.status);
+
   /* ---------------- 十一、生产模式误开演示开关 ---------------- */
 
   console.log('\n十一、生产模式即使误设 DEMO_OPS=1 也必须关闭');
@@ -465,8 +478,184 @@ try {
     logged.some(l => l.includes('42P01') || l.includes('relation "sites"')),
     logged.join(' | ').slice(0, 200));
 
-  /* ---------------- 汇总 ---------------- */
+  /* ================= Issue #10：购物车报价 ================= */
 
+  const quoteOf = (body: unknown) => postAt(BASE_DEFAULT, '/api/quote', body);
+  const q1 = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+
+  console.log('\n十五、报价金额与规则可追溯');
+  eq('15.1 报价成功', 200, q1.status);
+  const Q1 = q1.body.quote;
+  eq('15.2 商品小计 26.00', 2600, Q1.amounts.subtotalCents);
+  eq('15.3 包装费 2.00（门店配置）', 200, Q1.amounts.packingCents);
+  eq('15.4 7 号楼免配送费', 0, Q1.amounts.deliveryCents);
+  eq('15.5 优惠 3.00（校区券满 25 减 3）', 300, Q1.amounts.discountCents);
+  eq('15.6 合计 = 26 + 2 + 0 − 3', 2500, Q1.amounts.totalCents);
+  eq('15.7 合计等于四项相加', Q1.amounts.subtotalCents + Q1.amounts.packingCents
+    + Q1.amounts.deliveryCents - Q1.amounts.discountCents, Q1.amounts.totalCents);
+  eq('15.8 免配送费被单独标出来', true, Q1.delivery.freeDelivery);
+  eq('15.9 明细单价取数据库当前值', 2600, Q1.items[0].unitPriceCents);
+  eq('15.10 明细行小计 = 单价 × 数量', 2600, Q1.items[0].lineTotalCents);
+  check('15.11 rules 写清了算法', Array.isArray(Q1.rules) && Q1.rules.length === 6, String(Q1.rules && Q1.rules.length));
+  check('15.12 rules 里能读到包装费与起送价的口径',
+    Q1.rules.some((r: string) => r.includes('包装费')) &&
+    Q1.rules.some((r: string) => r.includes('起送')),
+    Q1.rules.join(' | '));
+
+  const q2 = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 2 }]
+  });
+  eq('15.13 两份时门店券胜出（减 5）', 500, q2.body.quote.amounts.discountCents);
+  eq('15.14 两份合计 52 + 2 + 0 − 5', 4900, q2.body.quote.amounts.totalCents);
+  const cands = q2.body.quote.discount.candidates as any[];
+  eq('15.15 未被选中的规则写明原因',
+    { applied: 'p-xiang-30-5', superseded: 'p-xh-2500-3' },
+    {
+      applied: cands.find(c => c.applied)?.id,
+      superseded: cands.find(c => c.reason === 'superseded')?.id
+    });
+  check('15.16 未达门槛的规则也给出原因',
+    cands.every(c => c.reason === 'applied' || c.reason === 'threshold-not-met' || c.reason === 'superseded'));
+  eq('15.17 停用的活动不参与报价', 0, cands.filter(c => c.id === 'p-old-9999').length);
+
+  /* 客户端自己写的单价与合计一律不看 */
+  const forged = await postAt(BASE_DEFAULT, '/api/quote', {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1, priceCents: 1, lineTotalCents: 1 }],
+    subtotalCents: 1, totalCents: 1, discountCents: 9900
+  });
+  eq('15.18 伪造单价不影响结果', 2600, forged.body.quote.items[0].unitPriceCents);
+  eq('15.19 伪造合计不影响结果', 2500, forged.body.quote.amounts.totalCents);
+
+  console.log('\n十六、换楼与不可送');
+  const q3 = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b3', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+  eq('16.1 3 号楼配送费 2.00', 200, q3.body.quote.amounts.deliveryCents);
+  eq('16.2 3 号楼合计 26 + 2 + 2 − 3', 2700, q3.body.quote.amounts.totalCents);
+  eq('16.3 3 号楼不是免配送费', false, q3.body.quote.delivery.freeDelivery);
+
+  const q4 = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b11', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+  eq('16.4 11 号楼不可送 → 409', 409, q4.status);
+  eq('16.5 错误码 NOT_DELIVERABLE', 'NOT_DELIVERABLE', q4.body.error.code);
+  eq('16.6 报错里列出它实际送的楼',
+    ['xh-b3', 'xh-b7'], q4.body.error.details.deliverableBuildings.map((b: any) => b.id).sort());
+
+  const q5 = await quoteOf({
+    siteId: 'xh', buildingId: 'yg-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+  eq('16.7 混用两校楼栋 → BUILDING_SITE_MISMATCH', 'BUILDING_SITE_MISMATCH', q5.body.error.code);
+
+  const q6 = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'yg-mixian',
+    items: [{ dishId: 'yg-mixian-suan', qty: 1 }]
+  });
+  eq('16.8 混用两校门店 → SHOP_SITE_MISMATCH', 'SHOP_SITE_MISMATCH', q6.body.error.code);
+
+  console.log('\n十七、售罄、暂停、起送、跨店与库存');
+  const qSold = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-jut', qty: 1 }]
+  });
+  eq('17.1 售罄菜 → 409 DISH_SOLD_OUT', 'DISH_SOLD_OUT', qSold.body.error.code);
+  eq('17.2 指出是哪道菜', ['xh-xiang-jut'],
+    qSold.body.error.details.dishes.map((d: any) => d.dishId));
+
+  await post('/api/demo/shops/xh-mai/status', { status: 'paused' });
+  const qPaused = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-mai',
+    items: [{ dishId: 'xh-mai-niu', qty: 1 }]
+  });
+  eq('17.3 暂停营业 → 409 SHOP_PAUSED', 'SHOP_PAUSED', qPaused.body.error.code);
+  eq('17.4 带上营业状态', 'paused', qPaused.body.error.details.status);
+  await post('/api/demo/shops/xh-mai/status', { status: 'open' });
+
+  const qLow = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-rice', qty: 1 }]
+  });
+  eq('17.5 不足起送 → 409 BELOW_MIN_ORDER', 'BELOW_MIN_ORDER', qLow.body.error.code);
+  eq('17.6 算出还差 18.00', 1800, qLow.body.error.details.gapCents);
+  eq('17.7 起送判断用的是商品小计', 200, qLow.body.error.details.subtotalCents);
+
+  const qCross = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }, { dishId: 'yg-mixian-suan', qty: 1 }]
+  });
+  eq('17.8 跨店菜品 → 409 DISH_NOT_IN_SHOP', 'DISH_NOT_IN_SHOP', qCross.body.error.code);
+  eq('17.9 指出这道菜属于哪家店', 'yg-mixian', qCross.body.error.details.dishShopId);
+
+  const qGhost = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'nope-dish', qty: 1 }]
+  });
+  eq('17.10 不存在的菜 → 404 DISH_NOT_FOUND', 'DISH_NOT_FOUND', qGhost.body.error.code);
+
+  const qStock = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-nai',
+    items: [{ dishId: 'xh-nai-zhen', qty: 5 }]
+  });
+  eq('17.11 超过库存 → 409 DISH_STOCK_SHORT', 'DISH_STOCK_SHORT', qStock.body.error.code);
+  eq('17.12 指出剩余份数', 3, qStock.body.error.details.dishes[0].stock);
+
+  console.log('\n十八、数量与参数');
+  const badQtys: [string, unknown][] = [
+    ['18.1 零数', 0],
+    ['18.2 负数', -1],
+    ['18.3 小数', 1.5],
+    ['18.4 非数字字符串', 'abc']
+  ];
+  for (const [name, qty] of badQtys) {
+    const r = await quoteOf({
+      siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty }]
+    });
+    eq(`${name} → 400 BAD_QTY`, 'BAD_QTY', r.body.error.code);
+    eq(`${name} 的状态码`, 400, r.status);
+  }
+
+  const empty = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang', items: []
+  });
+  eq('18.5 空购物车 → 400 EMPTY_CART', 'EMPTY_CART', empty.body.error.code);
+
+  const noShop = await quoteOf({ siteId: 'xh', buildingId: 'xh-b7', items: [{ dishId: 'x', qty: 1 }] });
+  eq('18.6 缺 shopId → 400 MISSING_PARAM', 'MISSING_PARAM', noShop.body.error.code);
+
+  const noQty = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang', items: [{ dishId: 'xh-xiang-beef' }]
+  });
+  eq('18.7 缺 qty → 400 BAD_QTY', 'BAD_QTY', noQty.body.error.code);
+
+  const strQty = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: '2' }]
+  });
+  eq('18.8 整数写法 "2" 也接受', 2, strQty.body.quote.items[0].qty);
+
+  const tooMany = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 100 }]
+  });
+  eq('18.9 超过 99 份 → 400 BAD_QTY', 'BAD_QTY', tooMany.body.error.code);
+
+  const dup = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }, { dishId: 'xh-xiang-beef', qty: 2 }]
+  });
+  eq('18.10 同一道菜两行会合并数量', 3, dup.body.quote.items[0].qty);
+  eq('18.11 合并后仍按单价 × 数量算', 7800, dup.body.quote.amounts.subtotalCents);
+
+  /* ---------------- 汇总 ---------------- */
   const failed = CHECKS.filter(c => !c.ok);
   console.log(`\n${CHECKS.length - failed.length}/${CHECKS.length} 通过`);
   if (failed.length) {

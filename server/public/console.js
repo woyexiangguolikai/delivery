@@ -90,6 +90,8 @@
               '<i>' + esc(d.id) + (d.soldOut ? ' · 售罄' : ' · 剩 ' + d.stock + ' 份') + '</i></span>' +
             '<input id="price-' + esc(d.id) + '" value="' + (d.priceCents / 100).toFixed(2) + '" inputmode="decimal" aria-label="' + esc(d.name) + ' 价格（元）">' +
             '<button class="btn btn--sm btn--ink" id="save-' + esc(d.id) + '" onclick="savePrice(\'' + esc(d.id) + '\')">改价</button>' +
+            '<button class="btn btn--sm btn--ghost" id="sold-' + esc(d.id) + '" onclick="toggleSoldOut(\'' + esc(d.id) + '\',' + (!d.soldOut) + ')">' +
+              (d.soldOut ? '恢复在售' : '置为售罄') + '</button>' +
           '</div>';
         }).join('') +
       '</div>' +
@@ -120,8 +122,18 @@
     }
   }
 
+  async function toggleSoldOut(dishId, soldOut) {
+    try {
+      await Api.post('/api/demo/dishes/' + encodeURIComponent(dishId) + '/sold-out', { soldOut: soldOut });
+      UI.toast(soldOut ? '已置为售罄' : '已恢复在售');
+      await load();
+    } catch (e) {
+      UI.toast('操作失败：' + e.message);
+    }
+  }
+
   function reload() { load(); }
 
-  g.setStatus = setStatus; g.savePrice = savePrice; g.reload = reload;
+  g.setStatus = setStatus; g.savePrice = savePrice; g.toggleSoldOut = toggleSoldOut; g.reload = reload;
   load();
 })(window);

@@ -110,6 +110,51 @@
 .cartbar .v{font-family:var(--mono);font-size:19px;font-weight:600;letter-spacing:-.02em}
 .cartbar .s{font-size:11px;color:var(--ink-3);margin-top:2px}
 
+/* ---------- 结算页 ---------- */
+.bill{padding:2px 16px 6px}
+.bill .l{display:flex;align-items:baseline;justify-content:space-between;padding:9px 0;font-size:13px;color:var(--ink-2)}
+.bill .l + .l{border-top:1px solid var(--border)}
+.bill .l b{font-family:var(--mono);font-weight:500;color:var(--ink-1);letter-spacing:-.01em}
+.bill .l.disc b{color:var(--jade)}
+.bill .l.mut b{color:var(--ink-3)}
+.bill .l.sum{border-top:1px dashed var(--border-2);margin-top:2px;padding-top:12px}
+.bill .l.sum span{font-size:13px;font-weight:650;color:var(--ink-1)}
+.bill .l.sum b{font-size:19px;font-weight:600;letter-spacing:-.02em}
+.bill + .note{font-size:11px;color:var(--ink-3);line-height:1.6;padding:0 16px 12px;margin:-2px 0 0}
+
+/* 商家改价：哪道菜变了、总额怎么变，一次说清 */
+.changebox{padding:12px 14px;margin:12px 0;border-radius:12px;
+  background:var(--amber-soft);border:1px solid rgba(138,90,18,.22);color:var(--amber)}
+.changebox .h{display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:700}
+.changebox .h svg{flex:none}
+.changebox ul{margin:8px 0 0;padding:0;list-style:none}
+.changebox li{display:flex;align-items:baseline;justify-content:space-between;gap:10px;
+  font-size:12px;padding:4px 0;color:var(--ink-2)}
+.changebox li .n{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.changebox li .p{font-family:var(--mono);flex:none;color:var(--ink-1)}
+.changebox li .p s{color:var(--ink-3);text-decoration:line-through;margin-right:5px}
+.changebox li .p em{font-style:normal;font-weight:650;color:var(--ox)}
+.changebox .sum{margin-top:8px;padding-top:8px;border-top:1px dashed rgba(138,90,18,.35);
+  font-size:12px;display:flex;justify-content:space-between;gap:10px}
+.changebox .sum b{font-family:var(--mono);color:var(--ink-1)}
+
+.rulelist{padding:4px 16px 14px}
+.rulelist li{font-size:11.5px;color:var(--ink-3);line-height:1.7;padding-left:11px;position:relative}
+.rulelist li::before{content:"";position:absolute;left:0;top:9px;width:4px;height:4px;border-radius:50%;background:var(--border-2)}
+
+.qrow{display:flex;align-items:center;gap:10px;padding:11px 16px;border-bottom:1px solid var(--border)}
+.qrow:last-child{border-bottom:0}
+.qrow .g{flex:1;min-width:0}
+.qrow b{display:block;font-size:13.5px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qrow .sp{font-size:11px;color:var(--ink-3);margin-top:2px}
+.qrow .u{font-family:var(--mono);font-size:12px;color:var(--ink-2);margin-top:3px}
+.qrow .lt{font-family:var(--mono);font-size:13.5px;font-weight:600;width:68px;text-align:right;flex:none}
+
+.confirmed{margin:14px 0;padding:14px 16px;border-radius:12px;background:var(--jade-soft);
+  border:1px solid rgba(44,107,74,.22);color:var(--jade)}
+.confirmed b{display:block;font-size:13.5px;font-weight:700}
+.confirmed p{font-size:11.5px;line-height:1.6;margin-top:4px;color:var(--ink-2)}
+
 /* ---------- 加载 / 失败 / 重试 ---------- */
 .loading{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;
   padding:46px 24px;text-align:center;color:var(--ink-3);font-size:12px}

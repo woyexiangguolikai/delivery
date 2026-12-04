@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>确认订单 · 服务端报价</title>
+<link rel="stylesheet" href="/prototype/assets/tokens.css">
+<link rel="stylesheet" href="/prototype/assets/app.css">
+<link rel="stylesheet" href="./pages.css">
+</head>
+<body class="app-body">
+<div class="app" id="app">
+  <div id="status"></div>
+  <div id="bar"></div>
+  <div class="page" id="page"></div>
+  <div id="bottom"></div>
+  <div class="scrim" id="scrim" onclick="closeBldg()"></div>
+  <div class="sheet" id="bldg">
+    <div class="grab"></div>
+    <h3>送到哪栋楼</h3>
+    <p class="lead">换楼栋会重新向服务端报价：配送费、时效、能不能送都跟着变，购物车不会清空。</p>
+    <div id="bldgBody"></div>
+  </div>
+  <div class="toast" id="toast"></div>
+</div>
+<script src="/prototype/assets/ui.js"></script>
+<script src="./api.js"></script>
+<script src="./checkout.js"></script>
+</body>
+</html>

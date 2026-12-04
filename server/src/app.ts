@@ -28,6 +28,27 @@ function need(v: unknown, name: string): string {
   return v.trim();
 }
 
+/**
+ * 数量只接受正整数。
+ * 0、负数、小数、以及 "2.5" / "abc" 这类字符串一律拒绝 ——
+ * 放过去会算出「0 元订单」或把小数金额带进分。
+ * 整数写法（2 或 "2"）都收，前端两种都可能发。
+ */
+function parseQty(raw: unknown, index: number): number {
+  const n = typeof raw === 'string' && /^[1-9]\d*$/.test(raw.trim())
+    ? Number(raw.trim())
+    : typeof raw === 'number' ? raw : NaN;
+
+  if (!Number.isInteger(n) || n < 1) {
+    throw bad('BAD_QTY',
+      `items[${index}].qty 必须是正整数，收到 ${JSON.stringify(raw)}`);
+  }
+  if (n > 99) {
+    throw bad('BAD_QTY', `items[${index}].qty 不能超过 99，收到 ${n}`);
+  }
+  return n;
+}
+
 export interface AppOptions {
   serveStatic?: boolean;
   /** 「请求开启」演示能力；是否真的开启仍由生产模式否决 */
@@ -137,6 +158,26 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     res.json(await repo.shopDetail(db, siteId, buildingId, shopId));
   }));
 
+  /* 结算报价：只读。客户端只说「哪道菜、几份」，
+     单价与合计一律由服务端按数据库与规则算 —— 请求里带了也不看。 */
+  app.post('/api/quote', wrap(async (req, res) => {
+    const siteId = need(req.body?.siteId, 'siteId');
+    const buildingId = need(req.body?.buildingId, 'buildingId');
+    const shopId = need(req.body?.shopId, 'shopId');
+
+    const rawItems = req.body?.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      throw bad('EMPTY_CART', '购物车是空的，没有可报价的菜品');
+    }
+
+    const items = rawItems.map((it: any, i: number) => ({
+      dishId: need(it?.dishId, `items[${i}].dishId`),
+      qty: parseQty(it?.qty, i)
+    }));
+
+    res.json({ quote: await repo.quote(db, { siteId, buildingId, shopId, items }) });
+  }));
+
   /* ---------------- 演示接口（默认关闭） ---------------- */
 
   app.get('/api/demo/overview', demoGate, wrap(async (_req, res) => {
@@ -155,6 +196,12 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     const priceCents = Number(raw);
     if (!Number.isFinite(priceCents)) throw bad('MISSING_PARAM', '缺少参数 priceCents');
     res.json(await repo.setDishPrice(db, dishId, Math.round(priceCents)));
+  }));
+
+  app.post('/api/demo/dishes/:dishId/sold-out', demoGate, wrap(async (req, res) => {
+    const dishId = need(req.params.dishId, 'dishId');
+    if (typeof req.body?.soldOut !== 'boolean') throw bad('MISSING_PARAM', '缺少参数 soldOut（布尔）');
+    res.json(await repo.setDishSoldOut(db, dishId, req.body.soldOut));
   }));
 
   /* 未命中的 /api 一律 JSON，不要退回 HTML */

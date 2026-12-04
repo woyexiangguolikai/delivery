@@ -28,6 +28,9 @@
       if (raw && raw.shopId === IDs.shopId && raw.items) cart = raw;
     } catch (e) { /* 忽略损坏的本地数据 */ }
     if (cart.shopId !== IDs.shopId) cart = { shopId: IDs.shopId, items: {} };
+    /* 结算页要拿这三件事去换报价，进店时就把校区与楼栋记进购物车 */
+    cart.siteId = IDs.siteId;
+    cart.buildingId = IDs.buildingId;
   }
   function saveCart() {
     try { localStorage.setItem(CART_KEY, JSON.stringify(cart)); } catch (e) {}
@@ -83,6 +86,9 @@
       S.state = 'ready';
       local.cat = '全部';
       loadCart();
+      /* 记下「学生此刻看到的价」：结算页据此判断商家有没有改价。
+         这里只有商品小计——真正的合计由服务端报价给。 */
+      saveSeenPrices();
     } catch (e) {
       S.error = e; S.state = 'error'; S.data = null;
     }
@@ -194,6 +200,7 @@
     var sub = cartSubtotal(), count = cartCount();
     var gap = Math.max(0, sh.minOrderCents - sub);
     var open = isOpen();
+    var ready = open && count > 0 && gap === 0;
 
     var line;
     if (!open) line = stateLabel() + '，暂不能下单';
@@ -201,11 +208,41 @@
     else if (gap > 0) line = '还差 ' + money(gap) + ' 起送 · ' + count + ' 件';
     else line = '已满足起送 · ' + count + ' 件';
 
+    /* 能结算才给按钮：金额与能否下单都以服务端报价为准，
+       这里只是不让人点了白跑一趟 */
+    var action = ready
+      ? '<button class="btn btn--signal" id="checkout" onclick="goCheckout()">去结算</button>'
+      : '<button class="btn btn--ghost" id="checkout" disabled>' +
+          (!open ? '暂不接单' : !count ? '还没选餐' : '差 ' + money(gap) + ' 起送') + '</button>';
+
     box.innerHTML = '<div class="cartbar" id="cartbar">' +
       '<div class="g"><div class="v" id="cart-sub">' + money(sub) + '</div>' +
         '<div class="s" id="cart-hint">' + esc(line) + '</div></div>' +
-      '<button class="btn btn--ghost" id="checkout" disabled title="本轮只验证查询链路">结算未接入</button>' +
+      action +
     '</div>';
+  }
+
+  /* 记住这次看到的菜价与商品小计，供结算页比对「商家改价」 */
+  function saveSeenPrices() {
+    if (!S.data) return;
+    var items = {};
+    S.data.dishes.forEach(function (d) { items[d.id] = d.priceCents; });
+    var sub = 0;
+    Object.keys(cart.items).forEach(function (id) {
+      if (items[id] != null) sub += items[id] * cart.items[id];
+    });
+    try {
+      localStorage.setItem('dshQuoteSeen', JSON.stringify({
+        shopId: IDs.shopId, items: items, subtotalCents: sub, totalCents: null,
+        at: new Date().toISOString()
+      }));
+    } catch (e) {}
+  }
+
+  function goCheckout() {
+    location.href = '/checkout.html?site=' + encodeURIComponent(IDs.siteId) +
+      '&building=' + encodeURIComponent(IDs.buildingId) +
+      '&shop=' + encodeURIComponent(IDs.shopId);
   }
 
   function errorHTML() {
@@ -270,6 +307,7 @@
   }
 
   g.add = add; g.sub = sub; g.setCat = setCat; g.retry = retry; g.goHome = goHome;
+  g.goCheckout = goCheckout;
 
   $('#status').innerHTML = UI.statusHTML();
   load();

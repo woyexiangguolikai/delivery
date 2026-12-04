@@ -532,6 +532,163 @@ try {
 
   check('8.12 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
+  /* ============ 九、结算页：同一辆购物车换楼、改价、售罄、暂停 ============ */
+
+  console.log('\n九、结算页报价：同一辆购物车换楼 / 改价 / 售罄 / 暂停');
+
+  const SHOP_X = WEB + '/shop.html?site=xh&building=xh-b7&shop=xh-xiang';
+  const CHECKOUT = WEB + '/checkout.html?site=xh&building=xh-b7&shop=xh-xiang';
+
+  /* 结算页可能停在报价成功或报价被拒，两种都等 */
+  const settleQuote = () => waitFor(
+    "!!document.querySelector('#amt-total') || !!document.querySelector('#block')", 8000);
+  const blockCode = () => evaluate(
+    "(()=>{var b=document.querySelector('#block');return b?b.dataset.code:''})()");
+  const totalText = () => evaluate(
+    "(()=>{var e=document.querySelector('#quote-total');return e?e.innerText:''})()");
+  const cartQty = () => evaluate(
+    "(()=>{try{var c=JSON.parse(localStorage.getItem('dshServerCart')||'null');"
+    + "return c&&c.items?Object.keys(c.items).reduce(function(a,k){return a+c.items[k]},0):0}catch(e){return -1}})()");
+
+  /* 准备一辆干净的购物车：1 份小炒黄牛肉（¥26） */
+  await goto(SHOP_X);
+  await evaluate("localStorage.removeItem('dshServerCart');localStorage.removeItem('dshQuoteSeen')");
+  await reload();
+  await waitFor("!!document.querySelector('#add-xh-xiang-beef')");
+  await click('#add-xh-xiang-beef');
+  await waitFor("!!document.querySelector('#step-xh-xiang-beef')");
+
+  await click('#checkout');
+  await waitFor("!!document.querySelector('#quote-total') && document.querySelector('#quote-total').innerText !== '—'");
+  check('9.1 从门店页点「去结算」进入结算页', (await evaluate('location.pathname')) === '/checkout.html');
+  eq('9.2 合计 ¥25.00（26 + 2 + 0 − 3）', '¥25.00', await totalText());
+  eq('9.3 商品小计 ¥26.00', '¥26.00', await evaluate("document.querySelector('#amt-subtotal').innerText"));
+  eq('9.4 包装费 ¥2.00', '¥2.00', await evaluate("document.querySelector('#amt-packing').innerText"));
+  eq('9.5 7 号楼配送费 ¥0.00', '¥0.00', await evaluate("document.querySelector('#amt-delivery').innerText"));
+  check('9.6 优惠一栏写着减了 3 元',
+    (await evaluate("document.querySelector('#amt-discount').innerText")).includes('3.00'));
+  check('9.7 页面写出了这笔钱怎么算的',
+    (await count('#rules li')) === 6);
+  await shot('11-checkout-free-delivery.png');
+
+  await click('#confirm-btn');
+  await waitFor("!!document.querySelector('#confirmed')");
+  check('9.8 可以确认报价', (await evaluate("document.querySelector('#confirmed').innerText")).includes('¥25.00'));
+
+  /* 换到 3 号楼：同一辆车，配送费从 0 变 2 元 */
+  await click('#pick-btn');
+  await click('#pick-xh-xh-b3');
+  await settleQuote();
+  eq('9.9 换到 3 号楼合计 ¥27.00（多 2 元配送费）', '¥27.00', await totalText());
+  eq('9.10 3 号楼配送费 ¥2.00', '¥2.00', await evaluate("document.querySelector('#amt-delivery').innerText"));
+
+  /* 换到 11 号楼：不可送，必须停止确认但保留购物车 */
+  await click('#pick-btn');
+  await click('#pick-xh-xh-b11');
+  await settleQuote();
+  eq('9.11 换到 11 号楼 → NOT_DELIVERABLE', 'NOT_DELIVERABLE', await blockCode());
+  check('9.12 不能确认（按钮停用）',
+    await evaluate("(()=>{var b=document.querySelector('#confirm-btn');return !!b&&b.disabled})()"));
+  eq('9.13 购物车没有被清空（仍 1 件）', 1, await cartQty());
+  check('9.14 说明里给了换楼的入口',
+    (await count('#swap-building')) === 1);
+  await shot('12-checkout-undeliverable.png');
+
+  /* 切回 7 号楼：报价恢复 */
+  await click('#pick-btn');
+  await click('#pick-xh-xh-b7');
+  await settleQuote();
+  eq('9.15 切回 7 号楼恢复 ¥25.00', '¥25.00', await totalText());
+  eq('9.16 恢复后可以再次确认', false,
+    await evaluate("document.querySelector('#confirm-btn').disabled"));
+
+  /* 改数量：回门店加一份，再回结算 */
+  await goto(SHOP_X);
+  await waitFor("!!document.querySelector('#step-xh-xiang-beef')");
+  await click('#step-xh-xiang-beef button:last-of-type');
+  await waitFor("document.querySelector('#cart-hint').innerText.indexOf('2 件') >= 0");
+  await click('#checkout');
+  await settleQuote();
+  eq('9.17 改成 2 份后合计 ¥49.00（52 + 2 − 5）', '¥49.00', await totalText());
+  check('9.18 优惠换成了门店券（减 5）',
+    (await evaluate("document.querySelector('#amt-discount').innerText")).includes('5.00'));
+
+  /* 商家改价：26.00 → 30.00 */
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  await type('#price-xh-xiang-beef', '30.00');
+  await click('#save-xh-xiang-beef');
+  await waitFor("document.querySelector('#price-xh-xiang-beef').value === '30.00'");
+
+  await goto(CHECKOUT);
+  await settleQuote();
+  check('9.19 结算页提示商家改价', (await count('#change-banner')) === 1);
+  const changeText = await evaluate("document.querySelector('#change-banner').innerText");
+  check('9.20 写清哪道菜变了价', changeText.includes('小炒黄牛肉') && changeText.includes('26.00') && changeText.includes('30.00'),
+    changeText.replace(/\n/g, ' | '));
+  eq('9.21 改价后的合计 ¥57.00（60 + 2 − 5）', '¥57.00', await totalText());
+  await shot('13-checkout-price-changed.png');
+
+  /* 售罄 */
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#sold-xh-xiang-beef')");
+  await click('#sold-xh-xiang-beef');
+  await waitFor("document.querySelector('#sold-xh-xiang-beef').innerText.indexOf('恢复在售') >= 0");
+  await goto(CHECKOUT);
+  await settleQuote();
+  eq('9.22 售罄 → DISH_SOLD_OUT', 'DISH_SOLD_OUT', await blockCode());
+  eq('9.23 售罄时购物车仍在（2 件）', 2, await cartQty());
+  await shot('14-checkout-sold-out.png');
+
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#sold-xh-xiang-beef')");
+  await click('#sold-xh-xiang-beef');
+  await waitFor("document.querySelector('#sold-xh-xiang-beef').innerText.indexOf('置为售罄') >= 0");
+
+  /* 暂停营业 */
+  await click('#status-paused-xh-xiang');
+  await waitFor("document.querySelector('#status-open-xh-xiang') && !document.querySelector('#status-open-xh-xiang').disabled");
+  await goto(CHECKOUT);
+  await settleQuote();
+  eq('9.24 暂停营业 → SHOP_PAUSED', 'SHOP_PAUSED', await blockCode());
+  eq('9.25 暂停时购物车仍在（2 件）', 2, await cartQty());
+  check('9.26 提示里给了「稍后重试」',
+    (await evaluate("document.querySelector('#block-actions').innerText")).includes('稍后重试'));
+
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#status-open-xh-xiang')");
+  await click('#status-open-xh-xiang');
+  await waitFor("document.querySelector('#status-paused-xh-xiang') && !document.querySelector('#status-paused-xh-xiang').disabled");
+  await goto(CHECKOUT);
+  await settleQuote();
+  eq('9.27 恢复营业后报价回到 ¥57.00', '¥57.00', await totalText());
+
+  /* 跨店菜品：篡改本地购物车，把别的店的菜塞进来 */
+  await evaluate(`localStorage.setItem('dshServerCart', JSON.stringify({
+    shopId:'xh-xiang', siteId:'xh', buildingId:'xh-b7',
+    items:{ 'xh-xiang-beef':1, 'yg-mixian-suan':1 }
+  }))`);
+  await goto(CHECKOUT);
+  await settleQuote();
+  eq('9.28 跨店菜品 → DISH_NOT_IN_SHOP', 'DISH_NOT_IN_SHOP', await blockCode());
+  check('9.29 报错指出这道菜不属于本店',
+    (await evaluate("document.querySelector('#block').innerText")).includes('DISH_NOT_IN_SHOP'));
+
+  /* 复原：价格回 26.00，购物车回到 1 份 */
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  await type('#price-xh-xiang-beef', '26.00');
+  await click('#save-xh-xiang-beef');
+  await waitFor("document.querySelector('#price-xh-xiang-beef').value === '26.00'");
+  await evaluate(`localStorage.setItem('dshServerCart', JSON.stringify({
+    shopId:'xh-xiang', siteId:'xh', buildingId:'xh-b7', items:{ 'xh-xiang-beef':1 }
+  }))`);
+  await goto(CHECKOUT);
+  await settleQuote();
+  eq('9.30 复原后合计回到 ¥25.00', '¥25.00', await totalText());
+
+  check('9.31 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
   /* ---------------- 汇总 ---------------- */
 
   const failed = results.filter(r => !r.ok);
