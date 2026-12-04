@@ -56,7 +56,10 @@ function spawnApi() {
       PGLITE_DIR: DATA_TMP,
       PORT: String(API_PORT),
       SERVE_STATIC: '0',
-      HOST: '127.0.0.1'
+      HOST: '127.0.0.1',
+      /* 页面测试要走「改价 / 暂停营业」这些演示动作，
+         必须显式开启 —— 默认启动时它们是关的（#8） */
+      DEMO_OPS: '1'
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true
@@ -322,6 +325,10 @@ try {
     await evaluate("[...document.querySelectorAll('.shop')].map(e=>e.dataset.shop)"));
   check('1.5 暂停的粥小铺在「暂不可接单」一栏',
     homeText.includes('暂不可接单的店') && homeText.includes('粥小铺'));
+  /* 演示控制台入口由 /api/health 的 mode.demoEnabled 决定，
+     这次是显式演示模式，所以它应该露出来 */
+  check('1.6 显式演示模式下，控制台入口可见',
+    await waitFor("document.querySelector('#console-btn') && getComputedStyle(document.querySelector('#console-btn')).display !== 'none'", 3000));
   await shot('01-home-xh-b7.png');
 
   /* ============ 二、首页与店内三个数字一致 ============ */

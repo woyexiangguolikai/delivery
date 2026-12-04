@@ -7,6 +7,7 @@
 export type ErrorCode =
   | 'MISSING_PARAM'
   | 'BAD_PARAM'
+  | 'BAD_JSON'
   | 'SITE_NOT_FOUND'
   | 'BUILDING_NOT_FOUND'
   | 'SHOP_NOT_FOUND'
@@ -15,6 +16,9 @@ export type ErrorCode =
   | 'SHOP_SITE_MISMATCH'
   | 'NOT_DELIVERABLE'
   | 'BAD_STATUS'
+  | 'DEMO_DISABLED'
+  | 'ORIGIN_NOT_ALLOWED'
+  | 'NOT_FOUND'
   | 'INTERNAL';
 
 export class ApiError extends Error {
@@ -39,3 +43,7 @@ export const notFound = (code: ErrorCode, message: string, details?: unknown) =>
 /** 409：参数各自合法，但组合起来不成立（跨校串号、不配送都属于这一类） */
 export const conflict = (code: ErrorCode, message: string, details?: unknown) =>
   new ApiError(409, code, message, details);
+
+/** 403：服务端判断「这个入口现在不该对外」，不是参数问题 */
+export const forbidden = (code: ErrorCode, message: string, details?: unknown) =>
+  new ApiError(403, code, message, details);
