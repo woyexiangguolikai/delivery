@@ -173,19 +173,12 @@ export async function shopDetail(
   if (!term) {
     /* 门店存在、校区也对，但它就是不送这栋楼。
        把「它到底送哪些楼」一起返回，前端才能给出换楼栋的具体建议。 */
-    const reach = await db.query(
-      `select b.id, b.name, b.short_name, b.site_id, sb.delivery_fee_cents, sb.eta_minutes
-         from shop_buildings sb join buildings b on b.id = sb.building_id
-        where sb.shop_id = $1 order by b.sort`, [shopId]);
     throw conflict('NOT_DELIVERABLE',
       `「${s.name}」不配送到「${building.name}」`,
       {
         shopId: s.id, shopName: s.name, siteId,
         buildingId, buildingName: building.name,
-        deliverableBuildings: reach.map(r => ({
-          id: r.id, name: r.name, shortName: r.short_name,
-          deliveryFeeCents: Number(r.delivery_fee_cents), etaMinutes: Number(r.eta_minutes)
-        }))
+        deliverableBuildings: await reachableBuildings(db, shopId)
       });
   }
 
@@ -217,6 +210,275 @@ export async function shopDetail(
   };
 }
 
+/* ---------------- 结算报价 ----------------
+ *
+ * 一句话：价格只认数据库，客户端只说「哪道菜、几份」。
+ * 请求里就算带了单价或合计，也一律不看 —— 这两个字段根本没有对应的入参。
+ *
+ * 校验顺序是固定的，因为学生看到的「第一个原因」必须稳定：
+ *   参数形状 → 归属（楼栋/门店/菜品）→ 可送范围 → 营业状态 → 售罄 → 库存 → 起送
+ */
+
+export interface QuoteLine { dishId: string; qty: number }
+
+export interface QuoteInput {
+  siteId: string;
+  buildingId: string;
+  shopId: string;
+  items: QuoteLine[];
+}
+
+export interface QuoteItem {
+  dishId: string;
+  name: string;
+  spec: string;
+  unitPriceCents: number;
+  qty: number;
+  lineTotalCents: number;
+}
+
+export interface QuotePromo {
+  id: string;
+  name: string;
+  scope: 'shop' | 'site';
+  thresholdCents: number;
+  offCents: number;
+  applied: boolean;
+  /** 为什么生效 / 为什么不生效，页面直接可以照着写 */
+  reason: 'applied' | 'threshold-not-met' | 'superseded';
+}
+
+export interface QuoteAmounts {
+  subtotalCents: number;
+  packingCents: number;
+  deliveryCents: number;
+  discountCents: number;
+  totalCents: number;
+}
+
+export interface QuoteResult {
+  site: Site;
+  building: Building;
+  shop: { id: string; name: string; status: ShopStatus; minOrderCents: number };
+  delivery: { feeCents: number; freeDelivery: boolean; etaMinutes: number; label: string };
+  packing: { feeCents: number; rule: 'per_order'; label: string };
+  items: QuoteItem[];
+  amounts: QuoteAmounts;
+  discount: {
+    totalCents: number;
+    applied: QuotePromo | null;
+    candidates: QuotePromo[];
+    label: string;
+  };
+  minOrder: { minOrderCents: number; reached: boolean; gapCents: number };
+  /** 这笔钱按哪些规则算出来的，逐条写出，页面与测试同一口径 */
+  rules: string[];
+  quotedAt: string;
+}
+
+const yuan = (cents: number) => '¥' + (Number(cents) / 100).toFixed(2);
+
+/** 这家店实际送哪些楼（不配送时用于给出换楼建议） */
+async function reachableBuildings(db: Db, shopId: string) {
+  const rows = await db.query(
+    `select b.id, b.name, b.short_name, sb.delivery_fee_cents, sb.eta_minutes
+       from shop_buildings sb join buildings b on b.id = sb.building_id
+      where sb.shop_id = $1 order by b.sort`, [shopId]);
+  return rows.map(r => ({
+    id: r.id, name: r.name, shortName: r.short_name,
+    deliveryFeeCents: Number(r.delivery_fee_cents), etaMinutes: Number(r.eta_minutes)
+  }));
+}
+
+export async function quote(db: Db, input: QuoteInput): Promise<QuoteResult> {
+  const site = await requireSite(db, input.siteId);
+  const building = await requireBuildingInSite(db, input.siteId, input.buildingId);
+
+  const shopRows = await db.query(
+    `select id, site_id, name, status, min_order_cents, packing_fee_cents, notice
+       from shops where id = $1`, [input.shopId]);
+  const s = shopRows[0];
+  if (!s) throw notFound('SHOP_NOT_FOUND', `没有这家店：${input.shopId}`);
+  if (s.site_id !== input.siteId) {
+    throw conflict('SHOP_SITE_MISMATCH',
+      `门店「${s.name}」属于校区 ${s.site_id}，不在 ${input.siteId} 下`,
+      { shopId: s.id, shopSiteId: s.site_id, siteId: input.siteId, buildingId: input.buildingId });
+  }
+
+  const dishRows = await db.query(
+    `select id, name, spec, price_cents, sold_out, stock from dishes where shop_id = $1`, [s.id]);
+  const byId = new Map<string, any>(dishRows.map((d: any) => [d.id, d]));
+
+  /* 同一道菜出现多次就合并数量：报价是「这份购物车值多少钱」，
+     不是「按行开票」，重复行没有意义 */
+  const merged = new Map<string, number>();
+  for (const it of input.items) {
+    merged.set(it.dishId, (merged.get(it.dishId) || 0) + it.qty);
+  }
+
+  /* 菜品归属要在「送不送这栋楼」之前判：
+     点了别家店的菜是请求本身有问题，跟配送范围无关 */
+  for (const dishId of merged.keys()) {
+    if (byId.has(dishId)) continue;
+    const other = await db.query(`select shop_id, name from dishes where id = $1`, [dishId]);
+    if (!other[0]) throw notFound('DISH_NOT_FOUND', `没有这道菜：${dishId}`);
+    throw conflict('DISH_NOT_IN_SHOP',
+      `「${other[0].name}」不是「${s.name}」的菜`,
+      { dishId, dishShopId: other[0].shop_id, shopId: s.id });
+  }
+
+  const termRows = await db.query(
+    `select delivery_fee_cents, eta_minutes from shop_buildings
+      where shop_id = $1 and building_id = $2`, [s.id, input.buildingId]);
+  const term = termRows[0];
+  if (!term) {
+    throw conflict('NOT_DELIVERABLE',
+      `「${s.name}」不配送到「${building.name}」`,
+      {
+        shopId: s.id, shopName: s.name, siteId: input.siteId,
+        buildingId: building.id, buildingName: building.name,
+        deliverableBuildings: await reachableBuildings(db, s.id)
+      });
+  }
+
+  if (s.status !== 'open') {
+    const paused = s.status === 'paused';
+    throw conflict(paused ? 'SHOP_PAUSED' : 'SHOP_CLOSED',
+      paused ? `「${s.name}」暂停接单，暂时不能下单` : `「${s.name}」休息中，暂时不能下单`,
+      { shopId: s.id, shopName: s.name, status: s.status, notice: s.notice });
+  }
+
+  const soldOut = [...merged.keys()].filter(id => byId.get(id)!.sold_out);
+  if (soldOut.length) {
+    throw conflict('DISH_SOLD_OUT',
+      `已售罄：${soldOut.map(id => byId.get(id)!.name).join('、')}`,
+      {
+        shopId: s.id,
+        dishes: soldOut.map(id => ({ dishId: id, name: byId.get(id)!.name }))
+      });
+  }
+
+  const short = [...merged.entries()]
+    .filter(([id, qty]) => qty > Number(byId.get(id)!.stock))
+    .map(([id, qty]) => ({
+      dishId: id, name: byId.get(id)!.name,
+      qty, stock: Number(byId.get(id)!.stock)
+    }));
+  if (short.length) {
+    throw conflict('DISH_STOCK_SHORT',
+      short.map(x => `${x.name} 只剩 ${x.stock} 份`).join('、'),
+      { shopId: s.id, dishes: short });
+  }
+
+  const lines: QuoteItem[] = [...merged.entries()].map(([dishId, qty]) => {
+    const d = byId.get(dishId)!;
+    const unit = Number(d.price_cents);
+    return {
+      dishId, name: d.name, spec: d.spec,
+      unitPriceCents: unit, qty, lineTotalCents: unit * qty
+    };
+  });
+
+  const subtotalCents = lines.reduce((a, l) => a + l.lineTotalCents, 0);
+  const packingCents = Number(s.packing_fee_cents);
+  const deliveryCents = Number(term.delivery_fee_cents);
+  const minOrderCents = Number(s.min_order_cents);
+
+  /* 起送价按「商品小计」判断 —— 不含包装费、不含配送费、也不含优惠。
+     这条写进 rules，页面与测试用它对齐。 */
+  if (subtotalCents < minOrderCents) {
+    throw conflict('BELOW_MIN_ORDER',
+      `还差 ${yuan(minOrderCents - subtotalCents)} 起送`,
+      {
+        shopId: s.id, minOrderCents, subtotalCents,
+        gapCents: minOrderCents - subtotalCents
+      });
+  }
+
+  /* 优惠：门店级与校区级的规则都取出来，只有「门槛达标」的参与竞争，
+     同一单只生效减免最多的一条（并列时取门槛低的，再并列按 id），
+     其余写明为什么没生效 —— 这样「优惠怎么来的」永远答得上。 */
+  const promoRows = await db.query(
+    `select id, name, shop_id, site_id, threshold_cents, off_cents
+       from promotions
+      where active = true
+        and (shop_id = $1 or (shop_id is null and site_id = $2))
+      order by off_cents desc, threshold_cents asc, id`,
+    [s.id, input.siteId]);
+
+  const candidates: QuotePromo[] = promoRows.map((p: any) => ({
+    id: p.id,
+    name: p.name,
+    scope: p.shop_id ? 'shop' : 'site',
+    thresholdCents: Number(p.threshold_cents),
+    offCents: Number(p.off_cents),
+    applied: false,
+    reason: 'threshold-not-met'
+  }));
+
+  const met = candidates.filter(c => subtotalCents >= c.thresholdCents);
+  const best = met[0] || null;
+  for (const c of candidates) {
+    if (best && c.id === best.id) { c.applied = true; c.reason = 'applied'; }
+    else if (subtotalCents < c.thresholdCents) { c.reason = 'threshold-not-met'; }
+    else { c.reason = 'superseded'; }
+  }
+
+  const discountCents = best ? best.offCents : 0;
+  const totalCents = Math.max(0, subtotalCents + packingCents + deliveryCents - discountCents);
+
+  const freeDelivery = deliveryCents === 0;
+  const rules = [
+    '合计 = 商品小计 + 包装费 + 配送费 − 优惠',
+    `商品小计：按数据库当前单价 × 数量，共 ${lines.length} 行`,
+    `包装费：按单收取 ${yuan(packingCents)}（门店配置 packing_fee_cents）`,
+    freeDelivery
+      ? '配送费：本楼栋免配送费（门店 × 楼栋 配置为 0）'
+      : `配送费：按「门店 × 楼栋」配置收取 ${yuan(deliveryCents)}`,
+    best
+      ? `优惠：${best.name}（满 ${yuan(best.thresholdCents)} 减 ${yuan(best.offCents)}，规则 ${best.id}），同一单只生效减免最多的一条`
+      : '优惠：本次没有满足门槛的规则，优惠为 0',
+    `起送价：按商品小计判断，起送 ${yuan(minOrderCents)}（不含包装费与配送费）`
+  ];
+
+  return {
+    site, building,
+    shop: { id: s.id, name: s.name, status: s.status, minOrderCents },
+    delivery: {
+      feeCents: deliveryCents,
+      freeDelivery,
+      etaMinutes: Number(term.eta_minutes),
+      label: freeDelivery ? '本楼栋免配送费' : `配送费 ${yuan(deliveryCents)}`
+    },
+    packing: {
+      feeCents: packingCents,
+      rule: 'per_order',
+      label: `包装费按单收取 ${yuan(packingCents)}`
+    },
+    items: lines,
+    amounts: {
+      subtotalCents,
+      packingCents,
+      deliveryCents,
+      discountCents,
+      totalCents
+    },
+    discount: {
+      totalCents: discountCents,
+      applied: best,
+      candidates,
+      label: best ? `${best.name} −${yuan(best.offCents)}` : '暂无可用优惠'
+    },
+    minOrder: {
+      minOrderCents,
+      reached: true,
+      gapCents: 0
+    },
+    rules,
+    quotedAt: new Date().toISOString()
+  };
+}
+
 /* ---------------- 演示数据操作（仅供验收，不含权限体系） ---------------- */
 
 export async function setShopStatus(db: Db, shopId: string, status: string): Promise<{ id: string; status: ShopStatus }> {
@@ -237,6 +499,19 @@ export async function setDishPrice(db: Db, dishId: string, priceCents: number): 
     `update dishes set price_cents = $2 where id = $1
       returning id, shop_id, name, category, spec, price_cents, sold_out, stock`,
     [dishId, priceCents]);
+  const d = rows[0];
+  if (!d) throw notFound('DISH_NOT_FOUND', `没有这道菜：${dishId}`);
+  return {
+    id: d.id, shopId: d.shop_id, name: d.name, category: d.category, spec: d.spec,
+    priceCents: Number(d.price_cents), soldOut: !!d.sold_out, stock: Number(d.stock)
+  };
+}
+
+export async function setDishSoldOut(db: Db, dishId: string, soldOut: boolean): Promise<Dish & { shopId: string }> {
+  const rows = await db.query(
+    `update dishes set sold_out = $2 where id = $1
+      returning id, shop_id, name, category, spec, price_cents, sold_out, stock`,
+    [dishId, !!soldOut]);
   const d = rows[0];
   if (!d) throw notFound('DISH_NOT_FOUND', `没有这道菜：${dishId}`);
   return {
