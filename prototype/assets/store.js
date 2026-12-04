@@ -281,10 +281,10 @@
     if (i === 2) { o.status = 'ready'; o.cookedOff = 11; o.print = 'ok'; }
     if (i === 3) { o.status = 'seg1Claimed'; o.seg1.rider = 'A'; o.seg1.claimedOff = 12; }
     if (i === 4) { o.status = 'picked'; o.seg1.pickedOff = 19; }
-    if (i === 5) { o.status = 'atStation'; o.seg1.stationOff = 24; }
+    if (i === 5) { o.status = 'atStation'; o.seg1.stationOff = 24; o.seg1.stationAt = (s.t0 || 0) + 24 * 60000; }
     if (i === 6) { o.status = 'seg2Claimed'; o.seg2.rider = 'B'; o.seg2.claimedOff = 25; }
     if (i === 7) { o.status = 'seg2Picked'; o.seg2.pickedOff = 28; }
-    if (i === 8) { o.status = 'delivered'; o.seg2.deliveredOff = 36; }
+    if (i === 8) { o.status = 'delivered'; o.seg2.deliveredOff = 36; o.seg2.deliveredAt = (s.t0 || 0) + 36 * 60000; }
     if (i === 9) { o.receivedOff = 38; o.status = 'received'; }
     return s;
   }
@@ -693,25 +693,58 @@
   }
 
   /* ---------- 薪酬与线下发放 ---------- */
+  /* 工资期间一律按试点校区（北京时间 UTC+8）算，不用运行机器的时区：
+     同一份数据在别的时区打开，归属月份不能变。 */
+  var TZ = 8 * 3600 * 1000;
   function periodOf(ms) {
-    var d = new Date(ms || Date.now());
-    return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2);
+    var d = new Date((ms == null ? Date.now() : ms) + TZ);
+    return d.getUTCFullYear() + '-' + ('0' + (d.getUTCMonth() + 1)).slice(-2);
   }
   function periodNow() { return periodOf(Date.now()); }
+  function clockLabel(ms) {
+    if (ms == null) return '—';
+    var d = new Date(ms + TZ), p = function (n) { return ('0' + n).slice(-2); };
+    return p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()) + ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
+  }
+  /* 一段的归属看「确认入站」那一刻，二段看「最终送达」那一刻；
+     不看付款月份——跨月的单，两段本来就该落在两个月的工资里。 */
+  function segTime(s, o, seg) {
+    if (seg === 'seg1') {
+      if (o.seg1.stationAt != null) return o.seg1.stationAt;
+      return o.seg1.stationOff != null ? (s.t0 || 0) + o.seg1.stationOff * 60000 : null;
+    }
+    if (o.seg2.deliveredAt != null) return o.seg2.deliveredAt;
+    return o.seg2.deliveredOff != null ? (s.t0 || 0) + o.seg2.deliveredOff * 60000 : null;
+  }
   /* 某骑手在某个期间实际完成的段。来源是订单上的段次记录，不是排班表：
      一段入站完成算一段，二段送达完成算二段。重复确认不会多出一条。 */
   function segmentRows(s, riderId, period) {
     var out = [];
     (s.orders || []).forEach(function (o) {
-      if (period && periodOf(o.paidAt) !== period) return;
-      if (o.seg1.rider === riderId && o.seg1.stationOff != null) {
-        out.push({ no: o.no, seg: 'seg1', label: '一段 · 送到中转站', amount: PAY.seg1, at: o.seg1.stationOff, shopName: o.shopName, building: o.addr.building });
+      var t1 = segTime(s, o, 'seg1'), t2 = segTime(s, o, 'seg2');
+      if (o.seg1.rider === riderId && t1 != null && (!period || periodOf(t1) === period)) {
+        out.push({ no: o.no, seg: 'seg1', label: '一段 · 送到中转站', amount: PAY.seg1,
+          at: t1, atLabel: clockLabel(t1), period: periodOf(t1), shopName: o.shopName, building: o.addr.building });
       }
-      if (o.seg2.rider === riderId && o.seg2.deliveredOff != null) {
-        out.push({ no: o.no, seg: 'seg2', label: '二段 · 从中转站送达', amount: PAY.seg2, at: o.seg2.deliveredOff, shopName: o.shopName, building: o.addr.building });
+      if (o.seg2.rider === riderId && t2 != null && (!period || periodOf(t2) === period)) {
+        out.push({ no: o.no, seg: 'seg2', label: '二段 · 从中转站送达', amount: PAY.seg2,
+          at: t2, atLabel: clockLabel(t2), period: periodOf(t2), shopName: o.shopName, building: o.addr.building });
       }
     });
     return out;
+  }
+  /* 工资期间下拉：当前月 + 数据里真实出现过的月份（跨月时会多出下/上个月） */
+  function payPeriods(s) {
+    var set = {};
+    set[periodNow()] = 1;
+    (s.orders || []).forEach(function (o) {
+      ['seg1', 'seg2'].forEach(function (seg) {
+        var t = segTime(s, o, seg);
+        if (t != null) set[periodOf(t)] = 1;
+      });
+    });
+    (s.payouts || []).forEach(function (p) { set[p.period] = 1; });
+    return Object.keys(set).sort().reverse();
   }
   function payoutsOf(s, riderId, period) {
     return (s.payouts || []).filter(function (p) {
@@ -743,7 +776,8 @@
       paid: paid,
       remain: Math.max(0, due - paid),
       payouts: payoutsOf(s, riderId, period),
-      baseCount: payoutsOf(s, riderId, period).filter(function (p) { return p.kind === 'base'; }).length
+      /* 同一骑手同一月份只有一笔应发月薪；实付可以有多笔挂在它下面 */
+      salaryDueCount: rider.type === 'full' ? 1 : 0
     };
   }
 
@@ -859,7 +893,7 @@
     shopState: shopState, isOpen: isOpen, stockOf: stockOf, hasOrder: hasOrder,
     orderBy: orderBy, current: current, ordersOf: ordersOf, focus: focus,
     payroll: payroll, payoutsOf: payoutsOf, segmentRows: segmentRows,
-    periodOf: periodOf, periodNow: periodNow,
+    periodOf: periodOf, periodNow: periodNow, payPeriods: payPeriods, clockLabel: clockLabel,
     money: money, blockInfo: blockInfo, validate: validate,
     studentState: studentState, studentTimeline: studentTimeline, riderTask: riderTask,
     riderTasks: riderTasks,
@@ -1031,6 +1065,7 @@
       if (o.seg1.stationOff != null) return { ok: true, dup: true };
       if (o.status !== 'picked') return { ok: false, block: 'not-ready', status: o.status };
       o.status = 'atStation'; o.seg1.stationOff = 24;
+      o.seg1.stationAt = (s.t0 || Date.now()) + 24 * 60000;
       write(s);
       return { ok: true, dup: false };
     },
@@ -1052,6 +1087,7 @@
       if (o.seg2.deliveredOff != null) return { ok: true, dup: true };
       if (o.status !== 'seg2Picked') return { ok: false, block: 'not-ready', status: o.status };
       o.status = 'delivered'; o.seg2.deliveredOff = 36;
+      o.seg2.deliveredAt = (s.t0 || Date.now()) + 36 * 60000;
       write(s);
       return { ok: true, dup: false };
     },
@@ -1079,13 +1115,13 @@
       if (dup) return { ok: true, dup: true, id: dup.id, amount: dup.amount, riderId: dup.riderId, period: dup.period };
       var pl = payroll(s, req.riderId, period);
       if (pl.remain <= 0) return { ok: false, block: 'settled', remain: 0 };
+      /* 超过待付不写账：返回原因与剩余额度，原有记录一条不动 */
       if (amount > pl.remain) return { ok: false, block: 'over', remain: pl.remain };
-      /* 全职一个月只有一条基本工资记录 */
-      if (rider.type === 'full' && pl.baseCount >= 1) return { ok: false, block: 'base-exists', remain: pl.remain };
       var rec = {
         id: 'PY' + period.replace('-', '') + '-' + ((s.payouts || []).length + 1),
         riderId: req.riderId, period: period,
-        kind: rider.type === 'full' ? 'base' : 'piece',
+        /* 全职：应发月薪只有一笔，实付可以多笔挂在它下面，所以类型是 salary 而不是 base */
+        kind: rider.type === 'full' ? 'salary' : 'piece',
         amount: amount,
         paidAt: String(req.paidAt || new Date().toISOString().slice(0, 10)),
         handler: String(req.handler || '').trim() || '陈立',

@@ -48,8 +48,22 @@
 <script src="../assets/ui.js"></script>
 <script>
 var S, T, O, sel = null;
-/* 薪酬页的浏览状态：看哪个骑手、哪个月。放 local 里，不写进业务数据 */
-var local = { rider: 'A', payPeriod: null };
+/* 薪酬页的浏览状态：看哪个骑手、哪个月。属于界面状态，不写进业务数据；
+   但要记住上一次的选择——刷新后还停在同一个人的同一期，否则很容易把钱登记到别人名下。 */
+var local = {
+  rider: (function () { try { return localStorage.getItem('dshPayRider') || 'A'; } catch (e) { return 'A'; } })(),
+  payPeriod: (function () { try { return localStorage.getItem('dshPayPeriod') || null; } catch (e) { return null; } })()
+};
+function setPayRider(k) {
+  local.rider = k;
+  try { localStorage.setItem('dshPayRider', k); } catch (e) {}
+  render();
+}
+function setPayPeriod(p) {
+  local.payPeriod = p;
+  try { localStorage.setItem('dshPayPeriod', p); } catch (e) {}
+  render();
+}
 
 function route(){ return (location.hash || '#/overview').slice(2).split('?')[0].split('/')[0] || 'overview'; }
 function qno(){
@@ -452,10 +466,10 @@ function vPayroll(){
 
   var tabs = ['A', 'B'].map(function (k) {
     var x = Store.RIDERS[k];
-    return '<button class="' + (local.rider === k ? 'on' : '') + '" onclick="local.rider=\'' + k + '\';render()">' +
+    return '<button class="' + (local.rider === k ? 'on' : '') + '" onclick="setPayRider(\'' + k + '\')">' +
       x.tag + ' ' + x.name + '</button>';
   }).join('');
-  var periods = [period, prevPeriod(period)].map(function (x) {
+  var periods = Store.payPeriods(S).map(function (x) {
     return '<option value="' + x + '"' + (x === period ? ' selected' : '') + '>' + x + '</option>';
   }).join('');
 
@@ -465,7 +479,7 @@ function vPayroll(){
         ? p.rows.map(function (x) {
             return '<tr><td><div class="no">' + x.no + '</div><div class="sub">' + x.shopName + '</div></td>' +
               '<td>' + (x.seg === 'seg1' ? '一段 · 送到中转站' : '二段 · 从中转站送达') + '</td>' +
-              '<td class="mono">' + UI.hhmm(x.at || 0) + '</td><td class="r">' + UI.num(x.amount) + '</td></tr>';
+              '<td class="mono">' + x.atLabel + '</td><td class="r">' + UI.num(x.amount) + '</td></tr>';
           }).join('')
         : '<tr><td colspan="4"><div class="empty-mini">这一期间还没有完成的段。</div></td></tr>') +
       '</tbody></table>'
@@ -474,7 +488,7 @@ function vPayroll(){
         ? p.rows.map(function (x) {
             return '<tr><td><div class="no">' + x.no + '</div><div class="sub">' + x.shopName + '</div></td>' +
               '<td>' + (x.seg === 'seg1' ? '一段 · 送到中转站' : '二段 · 从中转站送达') + '</td>' +
-              '<td class="mono">' + UI.hhmm(x.at || 0) + '</td><td class="r">1 次</td></tr>';
+              '<td class="mono">' + x.atLabel + '</td><td class="r">1 次</td></tr>';
           }).join('')
         : '<tr><td colspan="4"><div class="empty-mini">这一期间还没有完成的段。</div></td></tr>') +
       '</tbody></table>';
@@ -490,14 +504,14 @@ function vPayroll(){
       '<div class="panel-h"><b>应付明细</b><span class="right">' + r.tag + ' · ' + r.name + ' · ' + period + '</span></div>' +
       '<div style="padding:10px 14px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
         '<div class="tabs" style="margin:0;border:0">' + tabs + '</div>' +
-        '<select onchange="local.payPeriod=this.value;render()" style="height:28px;border:1px solid var(--border-2);border-radius:7px;font:inherit;font-size:12px;padding:0 8px;background:var(--bg)">' + periods + '</select>' +
+        '<select onchange="setPayPeriod(this.value)" style="height:28px;border:1px solid var(--border-2);border-radius:7px;font:inherit;font-size:12px;padding:0 8px;background:var(--bg)">' + periods + '</select>' +
         '<span class="small muted" style="margin-left:auto">' + p.dueNote + '</span>' +
       '</div>' +
       detail +
       '<div style="padding:12px 14px;border-top:1px solid var(--border)"><div class="kv"><span class="l">应付</span><b>' + UI.money(p.due) + '</b></div>' +
       '<div class="kv"><span class="l">已登记实付</span><b>' + UI.money(p.paid) + '</b></div>' +
       '<div class="kv"><span class="l">待付余额</span><b>' + UI.money(p.remain) + '</b></div>' +
-      (p.type === 'full' ? '<div class="kv"><span class="l">本月基本工资记录</span><b>' + p.baseCount + ' 条</b></div>' : '') +
+      (p.type === 'full' ? '<div class="kv"><span class="l">本月应发月薪</span><b>' + p.salaryDueCount + ' 笔（可多笔实付）</b></div>' : '') +
       '</div>' +
     '</div>' +
     '<div class="panel" style="margin-top:14px"><div class="panel-h"><b>登记线下发放</b><span class="right">录入即改动待付，重复凭证不重复抵扣</span></div>' +
@@ -517,7 +531,7 @@ function vPayroll(){
       '<table class="tbl"><thead><tr><th>付款时间</th><th>类型</th><th>凭证</th><th>经办</th><th class="r">金额</th></tr></thead><tbody>' +
       (p.payouts.length
         ? p.payouts.map(function (x) {
-            return '<tr><td class="mono">' + x.paidAt + '</td><td>' + (x.kind === 'base' ? '月薪' : '计件') + '</td>' +
+            return '<tr><td class="mono">' + x.paidAt + '</td><td>' + ((x.kind === 'base' || x.kind === 'salary') ? '月薪' : '计件') + '</td>' +
               '<td class="mono">' + x.voucher + '</td><td>' + x.handler + '</td><td class="r">' + UI.num(x.amount) + '</td></tr>';
           }).join('')
         : '<tr><td colspan="5"><div class="empty-mini">还没有登记发放。登记后会在这里留档。</div></td></tr>') +

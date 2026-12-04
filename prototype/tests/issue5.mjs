@@ -221,16 +221,20 @@ await click('.tabs button', '全职');
 await new Promise(r => setTimeout(r, 260));
 const full0 = await store(`return Store.payroll(s,'B')`);
 check('5.1 全职应付按月薪 4500，与段数无关', full0.due === 450000 && full0.type === 'full', JSON.stringify({ due: full0.due }));
-check('5.2 站长页显示本月基本工资记录 0 条', await has('本月基本工资记录'));
+check('5.2 站长页写明本月应发月薪 1 笔、可多笔实付', await has('本月应发月薪'));
 
 await type('#pay-voucher', 'PAY-BASE-001');
 await click('.btn', '登记实付');
 await new Promise(r => setTimeout(r, 320));
 const full1 = await store(`return Store.payroll(s,'B')`);
-check('5.3 登记后本月基本工资记录 1 条', full1.baseCount === 1 && full1.remain === 0, JSON.stringify({ base: full1.baseCount, remain: full1.remain }));
+check('5.3 登记后应发月薪仍是一笔、待付归零',
+  full1.salaryDueCount === 1 && full1.remain === 0, JSON.stringify({ salary: full1.salaryDueCount, remain: full1.remain }));
 
+/* 结清后再登记：不能再造出第二笔应发，钱也不会重复出去 */
 const again = await evaluate(`Store.registerPayout({riderId:'B',period:Store.periodNow(),amount:100,paidAt:'2026-12-04',handler:'陈立',voucher:'PAY-BASE-002'})`);
-check('5.4 同一月份不能再生成第二条基本工资', again.ok === false, JSON.stringify(again));
+const fullAgain = await store(`return Store.payroll(s,'B')`);
+check('5.4 结清后不再产生第二条应发月薪记录',
+  again.ok === false && again.block === 'settled' && fullAgain.payouts.length === 1, JSON.stringify({ again, n: fullAgain.payouts.length }));
 
 /* ==================================================================
    6. 骑手端能看到本人的发放记录
