@@ -898,7 +898,7 @@ async function applyChargeResult(
        values ($1, $2, $3, $4, $5, $6)
        on conflict (order_no) do nothing
        returning *`,
-      [txnNo(seq[0].n), order.no, studentId, Number(order.total_cents), attempt.id, 'local-mock']);
+      [txnNo(seq[0].n), order.no, studentId, Number(order.total_cents), attempt.id, attempt.gateway]);
 
     if (!inserted[0]) {
       /* 并发下别人先落了成功：读到那一笔，本次不重复记账 */
