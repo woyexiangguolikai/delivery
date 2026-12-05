@@ -11,7 +11,8 @@
     "start": "tsx src/server.ts",
     "typecheck": "tsc --noEmit",
     "test": "tsx tests/integration.test.ts",
-    "test:page": "node tests/page.mjs"
+    "test:page": "node tests/page.mjs",
+    "test:startup": "tsx tests/startup.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",

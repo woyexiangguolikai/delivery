@@ -60,6 +60,40 @@ npm start
 { "mode": { "demoEnabled": false, "prod": false, "reason": "not-requested" } }
 ```
 
+### 启动前检查（只读）
+
+`npm start` 在**监听端口之前**先做两件只读的事：连一次数据库、比对迁移版本。
+
+| 情况 | 行为 |
+|---|---|
+| 连不上数据库 | 打印「连不上数据库」+ 目标主机端口 + 原因，退出码 2，不监听 |
+| 缺迁移 / 一个都没跑过 | 打印「缺少 N 个迁移：004_sessions.sql …」+ 已应用的版本，提示先 `npm run db:migrate`，退出码 2，不监听 |
+| 能连上但 `schema_migrations` 结构不对 | 打印「读不了迁移版本表」，退出码 2 |
+| 版本齐了 | 打印「迁移已应用 4 个，与代码一致」，继续启动 |
+| 库里版本比代码新 | 只提醒，不拦 |
+
+缺迁移时的实际输出：
+
+```
+[启动检查] 检查未通过，服务不会启动（未监听端口）
+[启动检查] 诊断：数据库迁移不完整（pglite，目标 本地数据目录 …\data\pg）
+[启动检查] 缺少 1 个迁移：004_sessions.sql
+[启动检查] 已应用 3 个：001_schema.sql, 002_quote_rules.sql, 003_orders.sql
+[启动检查] 处理：先运行 npm run db:migrate，再重新启动
+[启动检查] 本检查只读：没有自动迁移、没有重置或清空任何数据
+```
+
+连不上时是另一套提示，不含账号密码与完整连接串：
+
+```
+[启动检查] 诊断：连不上数据库（pg，目标 127.0.0.1:5439/demo）
+[启动检查] 原因：connect ECONNREFUSED 127.0.0.1:5439（ECONNREFUSED）
+[启动检查] 处理：确认数据库已启动、地址与网络可达、库已创建
+```
+
+**这个检查不会迁移、不会 reset、不会改任何数据** —— 它只 `select 1` 和
+`select version from schema_migrations`。
+
 一条命令回到初始状态：
 
 ```bash
@@ -74,6 +108,7 @@ cd server
 npm test                       # 接口级集成测试（247 项；自建临时库，从空库迁移+导入）
 npm run test:page              # 页面级验收（140 项；真实浏览器点击，含两个独立浏览器会话）
 npm run typecheck              # TypeScript 类型检查
+npm run test:startup           # 启动前检查（34 项；临时库，可重复运行）
 
 cd ../prototype                # 原型五套回归（本轮未改动原型）
 node tests/acceptance.mjs      # 60 项
@@ -311,11 +346,13 @@ server/
   src/db.ts                     PGlite / pg 双驱动的同一条接口
   src/repo.ts                   所有查询、报价与归属校验
   src/app.ts                    HTTP 层（跨域、演示闸门、错误出口）
-  src/server.ts                 启动入口
+  src/preflight.ts              启动前检查（连接 + 迁移版本，只读）
+  src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 演示控制台
   tests/integration.test.ts     接口级（247 项，含三种模式、报价、会话与订单）
   tests/page.mjs                页面级（140 项，CDP 真点击，多浏览器上下文）
+  tests/startup.test.ts         启动检查（34 项，临时库覆盖 003 / 补齐 / 重启 / 连不上）
   shots/                        页面级验收的截图
 ```
 

@@ -10,12 +10,33 @@ import { createApp } from './app.ts';
 import {
   ALLOW_LOOPBACK_ORIGIN, CORS_ORIGINS, DATABASE_URL, DATA_DIR, DEMO_OPS, DRIVER, HOST, PORT, SERVE_STATIC
 } from './config.ts';
-import { openDb } from './db.ts';
+import { openDb, type Db } from './db.ts';
 import { resolveMode } from './mode.ts';
+import { logPreflightFailure, logPreflightSuccess, preflight, safeError, targetLabel } from './preflight.ts';
 
 const mode = resolveMode();
 
-const db = await openDb();
+/* 启动前检查：连不上数据库、或迁移没跑齐，就在监听端口之前退出。
+   检查本身只读 —— 不迁移、不 reset、不改数据。 */
+let db: Db;
+try {
+  db = await openDb();
+} catch (e) {
+  console.error('[启动检查] 检查未通过，服务不会启动（未监听端口）');
+  console.error(`[启动检查] 诊断：连不上数据库（${DRIVER}，目标 ${targetLabel()}）`);
+  console.error(`[启动检查] 原因：${safeError(e)}`);
+  console.error('[启动检查] 处理：确认数据库已启动、地址与网络可达、库已创建');
+  process.exit(2);
+}
+
+const pre = await preflight(db);
+if (!pre.ok) {
+  const code = logPreflightFailure(pre);
+  await db.close().catch(() => {});
+  process.exit(code);
+}
+logPreflightSuccess(pre);
+
 const app = createApp(db);
 
 const server = app.listen(PORT, HOST, () => {
