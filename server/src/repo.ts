@@ -3,6 +3,7 @@
  * 归属校验放在这一层而不是路由层，因为路由只负责取参数，
  * 而「这个楼栋属不属于这个校区」「这家店送不送这栋楼」是数据问题。
  */
+import { randomBytes } from 'node:crypto';
 import type { Db, Tx } from './db.ts';
 import { ApiError, bad, conflict, notFound } from './errors.ts';
 
@@ -477,6 +478,42 @@ export async function quote(db: Db, input: QuoteInput): Promise<QuoteResult> {
     rules,
     quotedAt: new Date().toISOString()
   };
+}
+
+/* ---------------- 服务端会话 ----------------
+ *
+ * 身份的唯一来源。会话 id 是服务端生成的随机串，只写在 HttpOnly cookie 里；
+ * 客户端拿不到、也改不了别人的 —— 它只能证明「我持有这条会话」。
+ */
+
+export interface SessionInfo { id: string; studentId: string; studentName: string }
+
+export async function createSession(db: Db, studentId: string): Promise<SessionInfo> {
+  const student = await requireStudent(db, studentId);
+  const id = randomBytes(24).toString('hex');
+  await db.query(
+    `insert into sessions (id, student_id) values ($1, $2)`, [id, student.id]);
+  return { id, studentId: student.id, studentName: student.name };
+}
+
+/** 会话有效就返回学生；无效（不存在 / 被清）返回 null，由调用方决定报什么 */
+export async function sessionStudent(db: Db, sessionId: string): Promise<SessionInfo | null> {
+  if (!sessionId) return null;
+  const rows = await db.query(
+    `select s.id, st.id as student_id, st.name as student_name
+       from sessions s join students st on st.id = s.student_id
+      where s.id = $1`, [sessionId]);
+  if (!rows[0]) return null;
+  await db.query(`update sessions set last_seen_at = now() where id = $1`, [sessionId]);
+  return {
+    id: rows[0].id,
+    studentId: rows[0].student_id,
+    studentName: rows[0].student_name
+  };
+}
+
+export async function dropSession(db: Db, sessionId: string): Promise<void> {
+  await db.query(`delete from sessions where id = $1`, [sessionId]);
 }
 
 /* ---------------- 待支付订单 ----------------

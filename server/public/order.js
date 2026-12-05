@@ -1,18 +1,32 @@
 /* 订单详情：按订单号从服务端读，只读。
  *
- * 身份只由请求头决定（本地测试用 X-Student-Id）。换一个学生身份读别人的单，
- * 服务端回 404 —— 页面照实说「不存在或不属于当前学生」，不猜。
+ * 身份来自服务端会话（HttpOnly cookie），页面拿不到也换不了。
+ * 用另一个会话读别人的单，服务端回 404 —— 页面照实说「看不到」。
  */
 (function (g) {
   var Q = new URLSearchParams(location.search);
-  if (Q.get('stu')) {
-    try { localStorage.setItem('dshStudentId', Q.get('stu')); } catch (e) {}
-  }
-
   var no = Q.get('no') || '';
-  var S = { phase: 'boot', order: null, error: null };
+  var S = { phase: 'boot', order: null, error: null, session: null, demoEnabled: false };
 
   var $ = UI.$, esc = UI.esc, money = Api.money;
+
+  async function loadSession() {
+    try {
+      var h = await Api.call('/api/health');
+      S.demoEnabled = !!(h && h.mode && h.mode.demoEnabled);
+    } catch (e) { S.demoEnabled = false; }
+    S.session = await Api.session().catch(function () { return null; });
+  }
+
+  async function pickIdentity(studentId) {
+    try {
+      S.session = await Api.startSession(studentId);
+      UI.toast('已建立会话：' + (S.session.studentName || S.session.studentId));
+      await load();
+    } catch (e) {
+      UI.toast(e.message || '建立会话失败');
+    }
+  }
 
   async function load() {
     if (!no) { S.phase = 'missing'; render(); return; }
@@ -21,7 +35,8 @@
       var r = await Api.call('/api/orders/' + encodeURIComponent(no));
       S.order = r.order; S.error = null; S.phase = 'ready';
     } catch (e) {
-      S.order = null; S.error = e; S.phase = 'error';
+      S.order = null; S.error = e;
+      S.phase = (e.status === 401) ? 'no-session' : 'error';
     }
     render();
   }
@@ -56,6 +71,22 @@
         '<button class="btn btn--ink" style="margin-top:6px" onclick="goHome()">回首页</button></div>';
     }
 
+    if (S.phase === 'no-session') {
+      return '<div class="retrybox" id="order-no-session">' + UI.ic('user', 28) +
+        '<b>没有可信身份</b>' +
+        '<p>当前没有服务端会话，读不到订单。' +
+        (S.demoEnabled ? '这是本机测试模式，选一个测试身份即可。' : '这个环境没有开启本机测试身份入口。') +
+        '</p>' +
+        (S.demoEnabled
+          ? '<div class="center" style="gap:8px;margin-top:6px">' +
+            '<button class="btn btn--ink" id="session-stu-a" onclick="pickIdentity(\'stu-a\')">以学生 A 继续</button>' +
+            '<button class="btn btn--ghost" id="session-stu-b" onclick="pickIdentity(\'stu-b\')">以学生 B 继续</button>' +
+            '</div>'
+          : '') +
+        '<button class="btn btn--ghost" style="margin-top:10px" onclick="goHome()">回首页</button>' +
+        '</div>';
+    }
+
     if (S.phase === 'error') {
       var e = S.error || {};
       if (e.isNetwork) {
@@ -69,10 +100,10 @@
       return '<div class="retrybox" id="order-not-found">' + UI.ic('receipt', 28) +
         '<b>' + (isNotFound ? '看不到这个订单' : '读不到这个订单') + '</b>' +
         '<p>' + (isNotFound
-          ? '订单号不存在，或者它属于另一个本地测试学生。当前身份看不到别人的订单。'
+          ? '订单号不存在，或者它属于当前会话之外的学生。当前会话看不到别人的订单。'
           : esc(e.message || '')) + '</p>' +
         '<div class="why">' + esc(e.code || '') + (e.status ? ' · HTTP ' + e.status : '') +
-        '<br>当前身份 ' + esc(Api.identity()) + '</div>' +
+        '<br>当前会话 ' + esc(S.session ? (S.session.studentName + '（' + S.session.studentId + '）') : '无') + '</div>' +
         '<button class="btn btn--ink" id="retry" style="margin-top:4px" onclick="retry()">重试</button>' +
         '<button class="btn btn--ghost" style="margin-top:8px" onclick="goHome()">回首页</button>' +
         '</div>';
@@ -118,13 +149,17 @@
       '</div>' +
 
       '<p class="small muted" style="margin:16px 2px;line-height:1.7">' +
-        '本页只读。当前本地测试身份：<span class="mono">' + esc(o.studentId) + '</span>' +
-        '（换成另一个身份打开这个订单号会被服务端拒绝）。</p>';
+        '本页只读。当前会话：<span class="mono">' + esc(S.session ? S.session.studentId : '—') + '</span>' +
+        '（换一个会话打开这个订单号会被服务端拒绝）。</p>';
   }
 
   function goHome() { location.href = '/'; }
 
   $('#status').innerHTML = UI.statusHTML();
-  g.retry = retry; g.goHome = goHome;
-  load();
+  g.retry = retry; g.goHome = goHome; g.pickIdentity = pickIdentity;
+
+  (async function boot() {
+    await loadSession();
+    await load();
+  })();
 })(window);

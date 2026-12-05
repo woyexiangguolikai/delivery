@@ -30,16 +30,36 @@
     return s ? '?' + s : '';
   }
 
-  /* 本地测试身份：服务端只认请求头 X-Student-Id。
-     这不是认证，只是让两个本地学生能被区分开。 */
-  function identity() {
-    try { return localStorage.getItem('dshStudentId') || 'stu-a'; }
-    catch (e) { return 'stu-a'; }
-  }
+  /* 本地测试会话：身份由服务端会话 cookie 决定，页面不再声明「我是谁」。
+     cookie 是 HttpOnly，JS 读不到，只能通过 /api/session 问服务端。 */
   function headers(extra) {
-    var h = { Accept: 'application/json', 'X-Student-Id': identity() };
+    var h = { Accept: 'application/json' };
     if (extra) Object.keys(extra).forEach(function (k) { h[k] = extra[k]; });
     return h;
+  }
+
+  var sessionCache = { loaded: false, student: null };
+
+  async function session() {
+    if (sessionCache.loaded) return sessionCache.student;
+    try {
+      var r = await call('/api/session');
+      sessionCache = { loaded: true, student: r.session };
+      return r.session;
+    } catch (e) {
+      if (e.status === 401) { sessionCache = { loaded: true, student: null }; return null; }
+      throw e;
+    }
+  }
+
+  async function startSession(studentId) {
+    var r = await post('/api/session', { studentId: studentId });
+    sessionCache = { loaded: true, student: r.session };
+    return r.session;
+  }
+
+  function identity() {
+    return sessionCache.student ? sessionCache.student.studentId : '';
   }
 
   async function parse(res) {
@@ -60,7 +80,7 @@
   async function call(path, params) {
     var res;
     try {
-      res = await fetch(BASE + path + qs(params), { headers: headers() });
+      res = await fetch(BASE + path + qs(params), { headers: headers(), credentials: 'include' });
     } catch (e) {
       throw new ApiFail(0, 'NETWORK', '连不上服务', { cause: String(e && e.message || e) });
     }
@@ -73,6 +93,7 @@
       res = await fetch(BASE + path, {
         method: 'POST',
         headers: headers({ 'Content-Type': 'application/json' }),
+        credentials: 'include',
         body: JSON.stringify(payload || {})
       });
     } catch (e) {
@@ -100,6 +121,6 @@
   g.Api = {
     call: call, post: post, ApiFail: ApiFail,
     money: money, yuan: yuan, feeText: feeText,
-    identity: identity, base: BASE
+    session: session, startSession: startSession, identity: identity, base: BASE
   };
 })(window);

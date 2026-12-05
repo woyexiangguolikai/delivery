@@ -167,11 +167,13 @@ class CDP {
     await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('ws error')); });
     return new CDP(ws);
   }
-  send(method, params = {}) {
+  send(method, params = {}, sessionId = null) {
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       this.waiters.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const msg = { id, method, params };
+      if (sessionId) msg.sessionId = sessionId;   // 多浏览器上下文时的目标会话
+      this.ws.send(JSON.stringify(msg));
       setTimeout(() => {
         if (this.waiters.has(id)) { this.waiters.delete(id); reject(new Error('CDP 超时: ' + method)); }
       }, 20000);
@@ -246,6 +248,11 @@ try {
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
   cdp.listeners.set('Runtime.exceptionThrown', [p => pageErrors.push(
     p?.exceptionDetails?.exception?.description || p?.exceptionDetails?.text || 'exception')]);
+
+  /* Target.* 是浏览器级命令，只能从 browser 端点发；
+     多浏览器上下文（两个独立 cookie 罐）靠它。 */
+  const version = await (await fetch(`http://127.0.0.1:${dbgPort}/json/version`)).json();
+  const browserCdp = await CDP.connect(version.webSocketDebuggerUrl);
 
   async function evaluate(expression) {
     const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
@@ -582,8 +589,8 @@ try {
     (await count('#rules li')) === 6);
   await shot('11-checkout-free-delivery.png');
 
-  check('9.8 报价可以提交（确认按钮可用）',
-    await evaluate("(()=>{var b=document.querySelector('#confirm-btn');return !!b&&!b.disabled&&b.innerText.indexOf('确认报价')>=0})()"));
+  check('9.8 结算页底部给出确认入口（能否点取决于会话，见第十节）',
+    await evaluate("!!document.querySelector('#confirm-btn')"));
 
   /* 换到 3 号楼：同一辆车，配送费从 0 变 2 元 */
   await click('#pick-btn');
@@ -609,8 +616,9 @@ try {
   await click('#pick-xh-xh-b7');
   await settleQuote();
   eq('9.15 切回 7 号楼恢复 ¥25.00', '¥25.00', await totalText());
-  eq('9.16 恢复后可以再次确认', false,
-    await evaluate("document.querySelector('#confirm-btn').disabled"));
+  /* 这一节还没有会话，按钮按设计不可点；建立会话后的可提交状态见第十节 */
+  check('9.16 恢复报价后按钮存在，能否点取决于会话',
+    (await count('#confirm-btn')) === 1);
 
   /* 改数量：回门店加一份，再回结算 */
   await goto(SHOP_X);
@@ -697,51 +705,67 @@ try {
   await settleQuote();
   eq('9.30 复原后合计回到 ¥25.00', '¥25.00', await totalText());
 
-  /* ============ 十、确认报价 → 创建待支付订单 ============ */
+  /* ============ 十、会话 → 确认报价 → 待支付订单 ============ */
 
-  console.log('\n十、确认后创建待支付订单');
+  console.log('\n十、建立会话后确认报价并创建待支付订单');
 
-  async function apiOrders(stu) {
-    const r = await fetch(API_BASE + '/api/orders', { headers: { 'X-Student-Id': stu } });
-    const j = await r.json();
-    return j.orders || [];
+  const barText = () => evaluate("(document.querySelector('#identity-bar')||{}).innerText || ''");
+  const confirmDisabled = () => evaluate("(()=>{var b=document.querySelector('#confirm-btn');return !b||b.disabled})()");
+
+  /* 读到的是浏览器自己的 cookie 会话，不是页面声明的身份 */
+  async function sessionInPage(studentId) {
+    return await evaluate(`fetch(${JSON.stringify(API_BASE)}+'/api/session',{method:'POST',credentials:'include',`
+      + `headers:{'Content-Type':'application/json'},body:JSON.stringify({studentId:${JSON.stringify(studentId)}})}).then(r=>r.status)`);
+  }
+  async function pageOrders() {
+    return await evaluate(`(async()=>{const r=await fetch(${JSON.stringify(API_BASE)}+'/api/orders',{credentials:'include'});`
+      + `const j=await r.json();return j.orders||[]})()`);
   }
 
-  const beforeOrders = await apiOrders('stu-a');
+  /* 未建立会话时：页面必须说清不能下单，按钮不可点 */
+  check('10.1 没有会话时页面提示不能下单', (await barText()).includes('还没有测试会话'), await barText());
+  check('10.2 没有会话时确认按钮不可用', await confirmDisabled());
+  await click('#confirm-btn');
+  await sleep(400);
+  check('10.3 没有会话时点确认不会离开结算页',
+    (await evaluate('location.pathname')) === '/checkout.html');
+
+  /* 用浏览器自己的 cookie 建立 stu-a 的会话 */
+  eq('10.4 建立测试会话 → 201', 201, await sessionInPage('stu-a'));
+  await reload();
+  await settleQuote();
+  check('10.5 身份条显示当前会话学生', (await barText()).includes('本地测试身份'), await barText());
+  check('10.6 会话建立后确认按钮可用', !(await confirmDisabled()));
+  await shot('18-checkout-session.png');
+
+  const beforeOrders = await pageOrders();
   /* 连点两次：第一次把按钮变成「提交中…」，第二次点不出请求。
      服务端那层幂等由接口测试并发打；这里验的是点了不会产生两笔。 */
   await click('#confirm-btn');
   try { await click('#confirm-btn'); } catch { /* 按钮已禁用，点不动是预期 */ }
-  check('10.1 确认后进入订单详情页',
+  check('10.7 确认后进入订单详情页',
     await waitFor("location.pathname === '/order.html'", 10000));
 
   const orderNo = await evaluate("(document.querySelector('#order-no')||{}).innerText || ''");
-  check('10.2 页面上有订单号', /^SO\d{8}-\d{4}$/.test(orderNo), orderNo);
-  eq('10.3 状态是待支付', 'pending_payment', await attr('#order-hero', 'data-status'));
-  eq('10.4 订单合计 ¥25.00', '¥25.00', await evaluate("document.querySelector('#order-total').innerText"));
-  check('10.5 明细里是小炒黄牛肉',
+  check('10.8 页面上有订单号', /^SO\d{8}-\d{4}$/.test(orderNo), orderNo);
+  eq('10.9 状态是待支付', 'pending_payment', await attr('#order-hero', 'data-status'));
+  eq('10.10 订单合计 ¥25.00', '¥25.00', await evaluate("document.querySelector('#order-total').innerText"));
+  check('10.11 明细里是小炒黄牛肉',
     (await evaluate("document.querySelector('#order-items').innerText")).includes('小炒黄牛肉'));
-  check('10.6 说明支付还没接',
+  check('10.12 说明支付还没接',
     (await text()).includes('支付通道留到后续'), (await text()).slice(0, 120));
   await shot('15-order-pending.png');
 
-  const afterOrders = await apiOrders('stu-a');
-  eq('10.7 连点两次只产生一笔订单', beforeOrders.length + 1, afterOrders.length);
-  eq('10.8 页面上的订单号就是库里那一笔', orderNo, afterOrders[0].no);
-  eq('10.9 订单归属当前学生', 'stu-a', afterOrders[0].studentId);
+  const afterOrders = await pageOrders();
+  eq('10.13 连点两次只产生一笔订单', beforeOrders.length + 1, afterOrders.length);
+  eq('10.14 页面上的订单号就是库里那一笔', orderNo, afterOrders[0].no);
+  eq('10.15 订单归属会话里的学生', 'stu-a', afterOrders[0].studentId);
 
-  /* 换一个学生身份打开同一个订单号 */
-  await goto(`${WEB}/order.html?no=${encodeURIComponent(orderNo)}&stu=stu-b`);
-  await waitFor("!!document.querySelector('#order-not-found')");
-  check('10.10 另一个学生打开同一订单号被拒',
-    (await text()).includes('看不到这个订单') && (await text()).includes('看不到别人的订单'),
-    (await text()).slice(0, 120));
-  await shot('16-order-other-student.png');
-
-  await goto(`${WEB}/order.html?no=${encodeURIComponent(orderNo)}&stu=stu-a`);
+  /* 刷新后仍能查看（会话在 cookie 里，刷新不丢） */
+  await reload();
   await waitFor("!!document.querySelector('#order-no')");
-  eq('10.11 切回本人仍能打开', '¥25.00',
-    await evaluate("document.querySelector('#order-total').innerText"));
+  eq('10.16 刷新后仍能查看订单', orderNo,
+    await evaluate("document.querySelector('#order-no').innerText"));
 
   /* 改菜单价格：订单金额与单价都不能变 */
   await goto(WEB + '/console.html');
@@ -750,11 +774,11 @@ try {
   await click('#save-xh-xiang-beef');
   await waitFor("document.querySelector('#price-xh-xiang-beef').value === '40.00'");
 
-  await goto(`${WEB}/order.html?no=${encodeURIComponent(orderNo)}&stu=stu-a`);
+  await goto(`${WEB}/order.html?no=${encodeURIComponent(orderNo)}`);
   await waitFor("!!document.querySelector('#order-total')");
-  eq('10.12 改菜价后订单合计不变', '¥25.00',
+  eq('10.17 改菜价后订单合计不变', '¥25.00',
     await evaluate("document.querySelector('#order-total').innerText"));
-  check('10.13 订单明细仍是成交价 ¥26.00',
+  check('10.18 订单明细仍是成交价 ¥26.00',
     (await evaluate("document.querySelector('#order-items').innerText")).includes('¥26.00'));
 
   await goto(WEB + '/console.html');
@@ -773,11 +797,11 @@ try {
   await click('#checkout');
   await settleQuote();
   await click('#confirm-btn');
-  check('10.14 第二单也进入订单详情页',
+  check('10.19 第二单也进入订单详情页',
     await waitFor("location.pathname === '/order.html'", 10000));
   const orderNo2 = await evaluate("document.querySelector('#order-no').innerText");
-  check('10.15 独立下单拿到新的订单号', orderNo2 !== orderNo, orderNo2 + ' vs ' + orderNo);
-  eq('10.16 库里多了第二笔', afterOrders.length + 1, (await apiOrders('stu-a')).length);
+  check('10.20 独立下单拿到新的订单号', orderNo2 !== orderNo, orderNo2 + ' vs ' + orderNo);
+  eq('10.21 库里多了第二笔', afterOrders.length + 1, (await pageOrders()).length);
 
   /* ============ 十一、确认那一刻价格变了 ============ */
 
@@ -799,7 +823,7 @@ try {
     body: JSON.stringify({ priceCents: 3000 })
   });
 
-  const beforeConfirm = (await apiOrders('stu-a')).length;
+  const beforeConfirm = (await pageOrders()).length;
   await click('#confirm-btn');
   await waitFor("!!document.querySelector('#quote-changed')", 10000);
   check('11.1 确认时发现价格变了，页面停下来', (await count('#quote-changed')) === 1);
@@ -807,7 +831,7 @@ try {
   check('11.2 写清了哪一项变了（26.00 → 30.00）',
     changedText.includes('26.00') && changedText.includes('30.00'), changedText.replace(/\n/g, ' | '));
   eq('11.3 金额已按新价更新为 ¥27.00', '¥27.00', await totalText());
-  eq('11.4 这一次没有创建订单', beforeConfirm, (await apiOrders('stu-a')).length);
+  eq('11.4 这一次没有创建订单', beforeConfirm, (await pageOrders()).length);
 
   const sheetInfo = await evaluate("(()=>{var s=document.querySelector('#bldg');"
     + "var r=s.getBoundingClientRect();var cs=getComputedStyle(s);"
@@ -818,11 +842,11 @@ try {
   await shot('17-checkout-quote-changed.png');
 
   await click('#confirm-btn');
-  check('11.5 重新确认后才进订单页',
+  check('11.6 重新确认后才进订单页',
     await waitFor("location.pathname === '/order.html'", 10000));
-  eq('11.6 新单按新价 ¥27.00 记账', '¥27.00',
+  eq('11.7 新单按新价 ¥27.00 记账', '¥27.00',
     await evaluate("document.querySelector('#order-total').innerText"));
-  eq('11.7 库里只多了一笔', beforeConfirm + 1, (await apiOrders('stu-a')).length);
+  eq('11.8 库里只多了一笔', beforeConfirm + 1, (await pageOrders()).length);
 
   /* 复原菜价 */
   await fetch(API_BASE + '/api/demo/dishes/xh-xiang-beef/price', {
@@ -830,7 +854,153 @@ try {
     body: JSON.stringify({ priceCents: 2600 })
   });
 
-  check('11.8 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+  /* ============ 十二、两个独立浏览器会话 ============ */
+
+  console.log('\n十二、两个独立浏览器会话：各自身份与订单互不可见');
+
+  async function newContextPage(url) {
+    const { browserContextId } = await browserCdp.send('Target.createBrowserContext', { disposeOnDetach: false });
+    const { targetId } = await browserCdp.send('Target.createTarget', { url, browserContextId });
+    const { sessionId } = await browserCdp.send('Target.attachToTarget', { targetId, flatten: true });
+    await browserCdp.send('Page.enable', {}, sessionId);
+    await browserCdp.send('Runtime.enable', {}, sessionId);
+    return sessionId;
+  }
+  async function evalIn(sid, expr) {
+    const r = await browserCdp.send('Runtime.evaluate',
+      { expression: expr, returnByValue: true, awaitPromise: true }, sid);
+    if (r.exceptionDetails) {
+      throw new Error('上下文执行出错: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+    }
+    return r.result.value;
+  }
+  async function gotoIn(sid, url) {
+    await browserCdp.send('Page.navigate', { url }, sid);
+    await sleep(700);
+    for (let i = 0; i < 40; i++) {
+      if (await evalIn(sid, 'document.readyState === "complete"')) break;
+      await sleep(120);
+    }
+  }
+  async function waitIn(sid, expr, ms = 6000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      try { if (await evalIn(sid, expr)) return true; } catch { /* 还没加载完 */ }
+      await sleep(120);
+    }
+    return false;
+  }
+  const fetchIn = (sid, path, init) => evalIn(sid,
+    `fetch(${JSON.stringify(API_BASE)}+${JSON.stringify(path)},${JSON.stringify({ credentials: 'include', ...init })})`
+    + `.then(async r=>({status:r.status, body:await r.json().catch(()=>null)}))`);
+
+  const sidA = await newContextPage(WEB + '/');
+  const sidB = await newContextPage(WEB + '/');
+  const sidC = await newContextPage(WEB + '/');
+  for (const [name, sid] of [['A', sidA], ['B', sidB], ['C', sidC]]) {
+    check(`12.0 会话 ${name} 的页面已就绪（origin 是静态页服务）`,
+      await waitIn(sid, "document.readyState === 'complete' && location.origin === " + JSON.stringify(WEB)),
+      String(await evalIn(sid, 'location.href')));
+  }
+
+  /* A：建立会话 → 建单 */
+  eq('12.1 A 建立 stu-a 会话',
+    201, await evalIn(sidA,
+      `fetch(${JSON.stringify(API_BASE)}+'/api/session',{method:'POST',credentials:'include',`
+      + `headers:{'Content-Type':'application/json'},body:JSON.stringify({studentId:'stu-a'})}).then(r=>r.status)`));
+
+  const payload = {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+    clientToken: 'tok-12-a-0001',
+    expected: {
+      totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+      deliveryCents: 0, discountCents: 300,
+      items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+    }
+  };
+  const createdA = await fetchIn(sidA, '/api/orders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+  });
+  eq('12.2 A 在自己的会话里建单成功', 201, createdA.status);
+  const noA = createdA.body.order.no;
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noA)}`);
+  check('12.3 A 能看到自己的订单', await waitIn(sidA, "!!document.querySelector('#order-no')"));
+  eq('12.4 A 看到的合计 ¥25.00', '¥25.00',
+    await evalIn(sidA, "(document.querySelector('#order-total')||{}).innerText || ''"));
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noA)}`);
+  check('12.5 A 刷新后仍能看到（会话在 cookie 里）',
+    await waitIn(sidA, "!!document.querySelector('#order-no')"));
+
+  /* B：另一个浏览器上下文，独立 cookie */
+  const sessB = await evalIn(sidB,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/session',{method:'POST',credentials:'include',`
+    + `headers:{'Content-Type':'application/json'},body:JSON.stringify({studentId:'stu-b'})})`
+    + `.then(async r=>({status:r.status,body:await r.json()}))`);
+  eq('12.6 B 建立 stu-b 会话', 201, sessB.status);
+  check('12.7 B 的会话属于 stu-b', sessB.body.session.studentId === 'stu-b',
+    JSON.stringify(sessB.body.session));
+
+  const listB = await fetchIn(sidB, '/api/orders', {});
+  eq('12.8 B 的订单列表里没有 A 的单',
+    0, (listB.body.orders || []).filter(o => o.no === noA).length);
+
+  const readAByB = await fetchIn(sidB, '/api/orders/' + encodeURIComponent(noA), {});
+  eq('12.9 B 按订单号读 A 的单 → 404', 404, readAByB.status);
+  eq('12.10 错误码 ORDER_NOT_FOUND', 'ORDER_NOT_FOUND', readAByB.body.error.code);
+
+  await gotoIn(sidB, `${WEB}/order.html?no=${encodeURIComponent(noA)}`);
+  check('12.11 B 打开 A 的订单页被拒',
+    await waitIn(sidB, "!!document.querySelector('#order-not-found')"));
+
+  /* 改 URL / 请求头 / 请求体都不能换身份 */
+  const byQuery = await fetchIn(sidB,
+    '/api/orders/' + encodeURIComponent(noA) + '?studentId=stu-a', {});
+  eq('12.12 查询串塞 studentId 换不了身份', 404, byQuery.status);
+
+  /* 身份头属于非简单请求头，浏览器连预检都过不了；
+     服务端忽略它的证据由接口测试用不受 CORS 限制的客户端验证（22.7）。 */
+  const headerBlocked = await evalIn(sidB,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/orders/'+${JSON.stringify(noA)},`
+    + `{credentials:'include',headers:{'X-Student-Id':'stu-a'}})`
+    + `.then(()=>'sent').catch(()=>'blocked')`);
+  eq('12.13 自定义身份头连浏览器预检都过不了', 'blocked', headerBlocked);
+
+  const newSessionInB = await evalIn(sidB,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/session',{method:'POST',credentials:'include',`
+    + `headers:{'Content-Type':'application/json'},body:JSON.stringify({studentId:'stu-b',`
+    + `X:'noop'})}).then(async r=>({status:r.status,body:await r.json()}))`);
+  eq('12.14 B 重新开会话仍是 B 自己', 'stu-b', newSessionInB.body.session.studentId);
+
+  /* C：完全没有会话 */
+  const noSessRead = await fetchIn(sidC, '/api/orders/' + encodeURIComponent(noA));
+  eq('12.15 没有会话读订单 → 401', 401, noSessRead.status);
+  eq('12.16 错误码 SESSION_REQUIRED', 'SESSION_REQUIRED', noSessRead.body.error.code);
+
+  const noSessList = await fetchIn(sidC, '/api/orders');
+  eq('12.17 没有会话列订单 → 401', 401, noSessList.status);
+
+  const noSessCreate = await fetchIn(sidC, '/api/orders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+  });
+  eq('12.18 没有会话建单 → 401', 401, noSessCreate.status);
+
+  await gotoIn(sidC, `${WEB}/order.html?no=${encodeURIComponent(noA)}`);
+  check('12.19 没有会话时订单页提示没有可信身份',
+    await waitIn(sidC, "!!document.querySelector('#order-no-session')"));
+
+  /* 公开查询不受影响 */
+  const publicShop = await fetchIn(sidC, '/api/shops?siteId=xh&buildingId=xh-b7');
+  eq('12.20 没有会话也能查门店', 200, publicShop.status);
+  const publicQuote = await fetchIn(sidC, '/api/quote', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang', items: [{ dishId: 'xh-xiang-beef', qty: 1 }] })
+  });
+  eq('12.21 没有会话也能报价', 200, publicQuote.status);
+
+  check('12.22 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */
 

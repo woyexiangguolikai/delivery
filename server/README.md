@@ -71,8 +71,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（224 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（111 项；真实浏览器点击，含报价、下单、跨学生隔离）
+npm test                       # 接口级集成测试（247 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（140 项；真实浏览器点击，含两个独立浏览器会话）
 npm run typecheck              # TypeScript 类型检查
 
 cd ../prototype                # 原型五套回归（本轮未改动原型）
@@ -100,6 +100,7 @@ shop_buildings   店 × 楼栋 的配送约定（delivery_fee_cents / eta_minute
 dishes           菜品（id / shop_id / name / price_cents / sold_out / stock）
 promotions       优惠规则（id / shop_id 或 site_id / kind=threshold_off / threshold_cents / off_cents / active）
 students         本地测试学生（id / name），订单归属靠它
+sessions         本地测试会话（id / student_id / 时间戳），身份的唯一来源
 orders           待支付订单（no / student_id / client_token / 状态 / 归属快照 / 四项金额 / 优惠规则 / quote_snapshot）
 order_items      订单明细快照（菜名 / 规格 / 数量 / 成交单价 / 行小计）
 ```
@@ -124,9 +125,12 @@ order_items      订单明细快照（菜名 / 规格 / 数量 / 成交单价 / 
 | GET | `/api/shops?siteId=&buildingId=` | **核心查询**：这栋楼能点的店 |
 | GET | `/api/shops/:shopId?siteId=&buildingId=` | **核心查询**：门店 + 该楼栋的配送约定 + 菜单 |
 | POST | `/api/quote` | **结算报价**（只读）：按数据库价格与规则算出应付 |
-| POST | `/api/orders` | **创建待支付订单**：服务端重新校验并落快照（需 `X-Student-Id`） |
-| GET | `/api/orders` | 我的订单列表（需 `X-Student-Id`） |
-| GET | `/api/orders/:no` | 我的某一笔订单（需 `X-Student-Id`，别人的单返回 404） |
+| GET | `/api/session` | 当前测试会话（没有就 401 `SESSION_REQUIRED`） |
+| POST | `/api/session` | 建立本地测试会话（**仅本机测试模式**，否则 403） |
+| DELETE | `/api/session` | 退出当前会话（只清自己那条） |
+| POST | `/api/orders` | **创建待支付订单**：服务端重新校验并落快照（需会话） |
+| GET | `/api/orders` | 我的订单列表（需会话） |
+| GET | `/api/orders/:no` | 我的某一笔订单（需会话，别人的单返回 404） |
 
 **演示接口（默认关闭，`DEMO_OPS=1` 且非生产模式才可用）**
 
@@ -200,9 +204,14 @@ curl -X POST http://127.0.0.1:5178/api/quote \
 让学生看完新金额再确认一次。
 
 ```bash
-curl -X POST http://127.0.0.1:5178/api/orders \
+# 1. 先在本机测试模式下建立会话（服务端把 dsh_sid 写进 cookie）
+curl -c /tmp/dsh.txt -X POST http://127.0.0.1:5178/api/session \
   -H 'Content-Type: application/json' \
-  -H 'X-Student-Id: stu-a' \
+  -d '{"studentId":"stu-a"}'
+
+# 2. 带着这个 cookie 下单
+curl -b /tmp/dsh.txt -X POST http://127.0.0.1:5178/api/orders \
+  -H 'Content-Type: application/json' \
   -d '{"siteId":"xh","buildingId":"xh-b7","shopId":"xh-xiang",
        "items":[{"dishId":"xh-xiang-beef","qty":1}],
        "clientToken":"tok-abc12345",
@@ -211,9 +220,19 @@ curl -X POST http://127.0.0.1:5178/api/orders \
                    "items":[{"dishId":"xh-xiang-beef","unitPriceCents":2600}]}}'
 ```
 
-**身份**：只认请求头 `X-Student-Id`（本地测试学生 `stu-a` / `stu-b`）。
-请求体或查询串里写 `studentId` 会被忽略 —— 否则改一个数字就能读别人的订单。
-这不是认证，只是本地验收用的最小身份隔离。
+**身份来自服务端会话，不是客户端声明**：
+
+1. 只有在「显式开启的本机测试模式」（`DEMO_OPS=1` 且非生产）下，才能 `POST /api/session`
+   选一个测试学生（`stu-a` / `stu-b`），服务端建一条 `sessions` 记录并把 id 写进
+   **HttpOnly cookie**（`dsh_sid`，`SameSite=Lax`）。JS 读不到这个 cookie。
+2. 订单接口只按 cookie 查会话，**请求体、查询串、`X-Student-Id` 一律不看** ——
+   改这些换不了身份，浏览器连自定义身份头的预检都过不了。
+3. 默认模式与生产模式没有任何创建会话的入口，订单接口因此永远 401 `SESSION_REQUIRED`；
+   生产模式即使误设 `DEMO_OPS=1` 也一样，且不认早先建立的测试会话。
+4. 公开的门店、菜单与报价接口不受影响，任何时候都能用。
+
+这仍然不是正式登录：真实环境要换成登录态（微信/短信），服务端从会话取学生，
+而不是让客户端报一个编号。
 
 **防重复提交**：`clientToken` 由前端对「这次提交」生成一次，服务端靠
 `unique (student_id, client_token)` 兜底。双击、超时重试都会拿到同一笔订单与同一个订单号；
@@ -225,8 +244,8 @@ curl -X POST http://127.0.0.1:5178/api/orders \
 
 | code | HTTP | 触发 |
 |---|---|---|
-| `STUDENT_REQUIRED` | 401 | 没带 `X-Student-Id` |
-| `STUDENT_UNKNOWN` | 401 | 学生 id 不在本地测试名单里 |
+| `SESSION_REQUIRED` | 401 | 没有会话（或当前环境不认测试会话） |
+| `STUDENT_UNKNOWN` | 401 | 建立会话时选了不在名单里的学生 |
 | `QUOTE_CHANGED` | 409 | 与服务端重算的价不一致（`details.changes` / `expectedTotalCents` / `actualTotalCents`） |
 | `ORDER_NOT_FOUND` | 404 | 订单号不存在，**或不属于当前学生**（不泄露存在性） |
 | 其余 | 同报价接口 | 重新校验时任何一项不成立都会原样抛出 |
@@ -283,6 +302,7 @@ server/
   migrations/001_schema.sql     建表 + 跨校校验触发器
   migrations/002_quote_rules.sql 包装费与优惠规则
   migrations/003_orders.sql     订单与订单明细（含幂等唯一约束与金额校验）
+  migrations/004_sessions.sql   本地测试会话（身份的唯一来源）
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
   seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   seed/003_students.sql         两个本地测试学生
@@ -294,8 +314,8 @@ server/
   src/server.ts                 启动入口
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 演示控制台
-  tests/integration.test.ts     接口级（224 项，含三种模式、报价与订单）
-  tests/page.mjs                页面级（111 项，CDP 真点击）
+  tests/integration.test.ts     接口级（247 项，含三种模式、报价、会话与订单）
+  tests/page.mjs                页面级（140 项，CDP 真点击，多浏览器上下文）
   shots/                        页面级验收的截图
 ```
 

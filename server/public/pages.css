@@ -118,6 +118,15 @@
 .sheet.on{visibility:visible;
   transition:transform .36s cubic-bezier(.32,.86,.28,1), visibility 0s 0s}
 
+/* 身份条：会话状态一眼可见，未建立会话时给出测试身份入口（仅本机测试模式） */
+.idbar{display:flex;align-items:center;gap:8px;margin:2px 0 8px;padding:9px 11px;border-radius:11px;
+  background:var(--inset);font-size:11.5px;color:var(--ink-2);line-height:1.4}
+.idbar>span:first-child{display:inline-flex;align-items:center;gap:5px;min-width:0;flex:1}
+.idbar svg{flex:none;color:var(--ink-3)}
+.idbar button{flex:none;height:26px;padding:0 9px;border-radius:7px;background:var(--bg);
+  border:1px solid var(--border-2);font-size:11.5px;font-weight:650;color:var(--ink-1)}
+.idbar button:active{background:var(--paper)}
+
 /* ---------- 结算页 ---------- */
 .bill{padding:2px 16px 6px}
 .bill .l{display:flex;align-items:baseline;justify-content:space-between;padding:9px 0;font-size:13px;color:var(--ink-2)}

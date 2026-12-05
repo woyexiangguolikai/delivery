@@ -26,6 +26,7 @@ export type ErrorCode =
   | 'QUOTE_CHANGED'
   | 'STUDENT_REQUIRED'
   | 'STUDENT_UNKNOWN'
+  | 'SESSION_REQUIRED'
   | 'ORDER_NOT_FOUND'
   | 'BAD_STATUS'
   | 'DEMO_DISABLED'

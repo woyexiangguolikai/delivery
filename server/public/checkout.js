@@ -13,10 +13,6 @@
   var ORDER_TOKEN_KEY = 'dshOrderToken';
 
   var Q = new URLSearchParams(location.search);
-  /* 本地测试身份：?stu=stu-b 切到另一个学生，服务端才分得清谁是谁 */
-  if (Q.get('stu')) {
-    try { localStorage.setItem('dshStudentId', Q.get('stu')); } catch (e) {}
-  }
   var S = {
     siteId: Q.get('site') || '',
     buildingId: Q.get('building') || '',
@@ -32,6 +28,8 @@
     change: null,         // 商家改价：{ items:[...], totalFrom, totalTo, ... }
     quoteChanged: null,   // 确认时服务端发现报价变了：{ changes:[...], expected, actual }
     submitting: false,
+    session: null,        // 服务端会话里的学生，没有就是 null
+    demoEnabled: false,   // 本机测试模式下才给「选测试身份」的入口
     sites: [],
     bldgs: {}
   };
@@ -77,6 +75,7 @@
 
   async function boot() {
     loadCart();
+    await loadSession();
     if (!cartItems().length) { state.phase = 'empty'; render(); return; }
     state.phase = 'loading';
     render();
@@ -92,6 +91,25 @@
     } catch (e) { state.sites = []; }
 
     await refresh();
+  }
+
+  /* 会话与模式：能不能下单不取决于页面，取决于服务端有没有认出一个学生 */
+  async function loadSession() {
+    try {
+      var h = await Api.call('/api/health');
+      state.demoEnabled = !!(h && h.mode && h.mode.demoEnabled);
+    } catch (e) { state.demoEnabled = false; }
+    state.session = await Api.session().catch(function () { return null; });
+  }
+
+  async function pickIdentity(studentId) {
+    try {
+      state.session = await Api.startSession(studentId);
+      UI.toast('已建立会话：' + (state.session.studentName || state.session.studentId));
+      render();
+    } catch (e) {
+      UI.toast(e.message || '建立会话失败');
+    }
   }
 
   async function refresh() {
@@ -260,6 +278,10 @@
 
   async function confirmQuote() {
     if (state.phase !== 'ready' || !state.quote || state.submitting) return;
+    if (!state.session) {
+      UI.toast(state.demoEnabled ? '请先选择测试身份，再确认下单' : '当前环境没有可信身份，不能下单');
+      return;
+    }
     var q = state.quote;
 
     state.submitting = true;
@@ -307,6 +329,14 @@
         return;
       }
 
+      if (e.code === 'SESSION_REQUIRED' || e.code === 'STUDENT_REQUIRED') {
+        /* 会话失效（过期 / 服务换了环境）：回到「没有可信身份」的状态 */
+        state.session = null;
+        UI.toast('会话不可用，请重新选择测试身份');
+        render();
+        return;
+      }
+
       state.error = e;
       state.quote = null;
       state.phase = 'blocked';
@@ -333,6 +363,27 @@
     renderBottom();
   }
 
+  /* 身份条：会话由服务端发放，页面只能「选一个测试身份建立会话」，
+     不能声明自己是谁。非本机测试模式下根本没有这个入口。 */
+  function identityBar() {
+    var s = state.session;
+    if (s && state.demoEnabled) {
+      var other = s.studentId === 'stu-a' ? 'stu-b' : 'stu-a';
+      return '<div class="idbar" id="identity-bar" data-student="' + esc(s.studentId) + '">' +
+        '<span>' + UI.ic('user', 13) + '本地测试身份：' + esc(s.studentName || s.studentId) + '</span>' +
+        '<button id="switch-student" onclick="pickIdentity(\'' + other + '\')">切换</button></div>';
+    }
+    if (state.demoEnabled) {
+      return '<div class="idbar" id="identity-bar" data-student="">' +
+        '<span>' + UI.ic('alert', 13) + '还没有测试会话，不能下单</span>' +
+        '<span style="display:flex;gap:6px;flex:none">' +
+        '<button id="session-stu-a" onclick="pickIdentity(\'stu-a\')">学生 A</button>' +
+        '<button id="session-stu-b" onclick="pickIdentity(\'stu-b\')">学生 B</button></span></div>';
+    }
+    return '<div class="idbar" id="identity-bar" data-student="">' +
+      '<span>' + UI.ic('ban', 13) + '未登录：当前环境没有可信身份，无法下单</span></div>';
+  }
+
   function bodyHTML() {
     if (state.phase === 'boot' || state.phase === 'loading') {
       return '<div class="loading">' + UI.ic('refresh', 18) + '正在向服务端确认价格…</div>' +
@@ -344,7 +395,7 @@
         '<button class="btn btn--ink" style="margin-top:6px" onclick="backToShop()">去点餐</button></div>';
     }
 
-    var html = '';
+    var html = identityBar();
     if (state.phase === 'blocked') html += blockBanner();
 
     var q = state.quote;
@@ -613,13 +664,20 @@
     }
 
     var a = state.quote.amounts;
+    var action;
+    if (!state.session) {
+      action = '<button class="btn btn--ghost" id="confirm-btn" disabled>需要会话</button>';
+    } else if (state.submitting) {
+      action = '<button class="btn btn--ghost" id="confirm-btn" disabled>提交中…</button>';
+    } else {
+      action = '<button class="btn btn--signal" id="confirm-btn" onclick="confirmQuote()">确认报价</button>';
+    }
+
     box.innerHTML = '<div class="cartbar" id="cartbar">' +
       '<div class="g"><div class="v" id="quote-total">' + money(a.totalCents) + '</div>' +
         '<div class="s" id="bottom-hint">共 ' + totalQty() + ' 件 · 含包装 ' + money(a.packingCents) +
         (a.deliveryCents ? ' · 配送 ' + money(a.deliveryCents) : ' · 免配送费') + '</div></div>' +
-      (state.submitting
-        ? '<button class="btn btn--ghost" id="confirm-btn" disabled>提交中…</button>'
-        : '<button class="btn btn--signal" id="confirm-btn" onclick="confirmQuote()">确认报价</button>') +
+      action +
     '</div>';
   }
 
@@ -631,6 +689,7 @@
   $('#status').innerHTML = UI.statusHTML();
   g.inc = inc; g.dec = dec; g.openBldg = openBldg; g.closeBldg = closeBldg; g.pick = pick;
   g.confirmQuote = confirmQuote; g.backToShop = backToShop; g.retry = retry; g.goHome = goHome;
+  g.pickIdentity = pickIdentity;
 
   /* 换楼、改数量由交互触发；「返回结算页」靠这两个事件兜住：
      浏览器前进后退会走 bfcache（pageshow.persisted），切标签回来走 visibilitychange */
