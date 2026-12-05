@@ -11,7 +11,11 @@ export const REPO_ROOT = path.resolve(SERVER_ROOT, '..');
 
 export const PUBLIC_DIR = path.join(SERVER_ROOT, 'public');
 export const PROTOTYPE_DIR = path.join(REPO_ROOT, 'prototype');
-export const MIGRATIONS_DIR = path.join(SERVER_ROOT, 'migrations');
+/* 迁移清单的位置。发布包与测试可以指到别处；默认仍是 server/migrations。
+   注意：指到空目录/不存在的目录会让启动检查直接拒绝启动 —— 这不是绕过开关。 */
+export const MIGRATIONS_DIR = process.env.MIGRATIONS_DIR
+  ? path.resolve(process.env.MIGRATIONS_DIR)
+  : path.join(SERVER_ROOT, 'migrations');
 export const SEED_DIR = path.join(SERVER_ROOT, 'seed');
 
 /** PGlite 的数据目录（不设 DATABASE_URL 时生效） */

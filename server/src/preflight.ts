@@ -1,32 +1,80 @@
-/* 启动前检查（只读）：数据库连不连得上、迁移跑齐了没有。
+/* 启动前检查（只读）：发布包里的迁移清单、数据库连不连得上、迁移跑齐了没有。
  *
- * 三条硬规矩：
+ * 四条硬规矩：
  *   1. 只读 —— 这里不建表、不迁移、不 reset，连 schema_migrations 都只查不写；
  *   2. 在监听端口之前完成 —— 检查没过就不接受任何请求；
- *   3. 日志给出可操作指引，但不打印密码或完整连接串。
+ *   3. 日志给出可操作指引，但不打印密码或完整连接串；
+ *   4. 发布包自己的迁移清单缺了，先于数据库检查就拦下 —— 这时候连库都不打开，
+ *      不可能「顺便改一下数据库」，也不会把运维引到「重置数据库」上去。
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, DATABASE_URL, DRIVER, MIGRATIONS_DIR } from './config.ts';
 import type { Db } from './db.ts';
 
-export type Preflight =
-  | { ok: true; applied: string[]; expected: string[]; warnings: string[] }
+/** 发布包缺迁移清单：目录丢了，或目录里没有 .sql */
+export interface ManifestMissing {
+  ok: false;
+  kind: 'no-manifest';
+  applied: string[];
+  missing: string[];
+  manifest: { dir: string; reason: 'missing-dir' | 'empty' };
+}
+
+export type ManifestCheck = { ok: true; expected: string[] } | ManifestMissing;
+
+export type PreflightFailure =
+  | ManifestMissing
+  | { ok: false; kind: 'unreachable'; detail?: string; applied: string[]; missing: string[] }
+  | { ok: false; kind: 'schema'; detail?: string; applied: string[]; missing: string[] }
   | {
       ok: false;
-      kind: 'unreachable' | 'missing-migrations' | 'schema';
-      /** 已连上但读版本失败、或缺少迁移时的细节（已脱敏） */
-      detail?: string;
+      kind: 'missing-migrations';
       applied: string[];
       missing: string[];
       /** 连 schema_migrations 都没有：一个迁移都没跑过 */
       fresh?: boolean;
     };
 
-/** 代码里有哪些迁移（按文件名排序，001、002… 编号即执行顺序） */
+export type Preflight =
+  | {
+      ok: true;
+      applied: string[];
+      expected: string[];
+      /** 数据库里有、但代码里没有的版本（只告警，不阻断） */
+      unknown: string[];
+    }
+  | PreflightFailure;
+
+/** 发布包里有哪些迁移（按文件名排序，001、002… 编号即执行顺序） */
 export function expectedMigrations(dir = MIGRATIONS_DIR): string[] {
   if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort();
+  try {
+    return fs.readdirSync(dir).filter(f => f.endsWith('.sql')).sort();
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 检查发布包自身的迁移清单。
+ * 目录不存在、或里面一个 .sql 都没有，都算「发布包不完整」——
+ * 这时候如果继续，expected 会是空的，任何数据库都会被判成「版本齐了」。
+ */
+export function checkManifest(dir = MIGRATIONS_DIR): ManifestCheck {
+  const expected = expectedMigrations(dir);
+  if (expected.length) return { ok: true, expected };
+
+  return {
+    ok: false,
+    kind: 'no-manifest',
+    applied: [],
+    missing: [],
+    manifest: {
+      dir,
+      reason: fs.existsSync(dir) ? 'empty' : 'missing-dir'
+    }
+  };
 }
 
 /** 连接目标的人话描述：只有主机、端口、库名，没有账号密码 */
@@ -66,7 +114,11 @@ function isUndefinedTable(e: unknown): boolean {
 }
 
 export async function preflight(db: Db, dir = MIGRATIONS_DIR): Promise<Preflight> {
-  const expected = expectedMigrations(dir);
+  /* 0. 先看发布包自己：清单都没有，后面比什么都无意义，也不该去碰数据库 */
+  const manifest = checkManifest(dir);
+  if (!manifest.ok) return manifest;
+
+  const expected = manifest.expected;
 
   /* 1. 连通性：一条最简单的只读查询。连不上就别谈迁移。 */
   try {
@@ -94,19 +146,26 @@ export async function preflight(db: Db, dir = MIGRATIONS_DIR): Promise<Preflight
     return { ok: false, kind: 'missing-migrations', applied, missing, fresh };
   }
 
-  /* 库里的版本比代码新（例如回滚了代码）：不拦，但要说一声 */
-  const warnings: string[] = [];
+  /* 所需迁移齐了。库里多出来的版本（例如回滚了代码）只提醒，不拦。 */
   const unknown = applied.filter(v => !expected.includes(v));
-  if (unknown.length) {
-    warnings.push(`数据库里有代码不认识的迁移版本：${unknown.join(', ')}（代码可能比数据库旧）`);
-  }
-
-  return { ok: true, applied, expected, warnings };
+  return { ok: true, applied, expected, unknown };
 }
 
 /** 失败时的诊断日志。返回值就是退出码：2 = 启动前检查没过。 */
-export function logPreflightFailure(p: Preflight & { ok: false }): number {
+export function logPreflightFailure(p: PreflightFailure): number {
   console.error('[启动检查] 检查未通过，服务不会启动（未监听端口）');
+
+  /* 发布包问题排在第一位：它跟数据库无关，也不该让人去动数据库 */
+  if (p.kind === 'no-manifest') {
+    console.error('[启动检查] 诊断：发布包的迁移文件缺失，请恢复完整发布包');
+    console.error(`[启动检查] 期望目录：${p.manifest.dir}`);
+    console.error('[启动检查] 原因：' + (p.manifest.reason === 'missing-dir'
+      ? '迁移目录不存在'
+      : '迁移目录存在，但里面没有 .sql 迁移文件'));
+    console.error('[启动检查] 处理：从完整发布包里恢复 migrations 目录（含 001… 等 .sql 文件）后重新启动');
+    console.error('[启动检查] 这不是数据库问题：不需要重置或清空数据库；也不会创建目录、自动迁移或改数据');
+    return 2;
+  }
 
   if (p.kind === 'unreachable') {
     console.error(`[启动检查] 诊断：连不上数据库（${DRIVER}，目标 ${targetLabel()}）`);
@@ -138,8 +197,17 @@ export function logPreflightFailure(p: Preflight & { ok: false }): number {
 }
 
 export function logPreflightSuccess(p: Preflight & { ok: true }): void {
-  console.log(`[启动检查] 通过：数据库可连接（${DRIVER}，目标 ${targetLabel()}），` +
-    `迁移已应用 ${p.applied.length} 个，与代码一致`);
-  for (const w of p.warnings) console.warn(`[启动检查] 提醒：${w}`);
+  const head = `[启动检查] 通过：数据库可连接（${DRIVER}，目标 ${targetLabel()}），`;
+
+  if (p.unknown.length) {
+    /* 所需迁移齐了，但库里有代码不认识的版本：只告警。
+       这里不能说「与代码一致」—— 数据库确实多出了东西。 */
+    console.log(head + `所需迁移已齐（${p.expected.length} 个）`);
+    console.warn(`[启动检查] 提醒：数据库另有 ${p.unknown.length} 个代码不认识的迁移：` +
+      `${p.unknown.join(', ')}（代码可能比数据库旧），不阻断启动`);
+  } else {
+    console.log(head + `迁移已应用 ${p.applied.length} 个，与代码一致`);
+  }
+
   console.log('[启动检查] 本检查只读，未执行任何迁移或数据修改');
 }

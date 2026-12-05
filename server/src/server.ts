@@ -12,12 +12,21 @@ import {
 } from './config.ts';
 import { openDb, type Db } from './db.ts';
 import { resolveMode } from './mode.ts';
-import { logPreflightFailure, logPreflightSuccess, preflight, safeError, targetLabel } from './preflight.ts';
+import {
+  checkManifest, logPreflightFailure, logPreflightSuccess, preflight, safeError, targetLabel
+} from './preflight.ts';
 
 const mode = resolveMode();
 
-/* 启动前检查：连不上数据库、或迁移没跑齐，就在监听端口之前退出。
-   检查本身只读 —— 不迁移、不 reset、不改数据。 */
+/* 0) 先看发布包自己的迁移清单：缺目录或缺 .sql 就到此为止。
+      这一步在打开数据库之前 —— 连库都不会碰，更不可能改数据。 */
+const manifest = checkManifest();
+if (!manifest.ok) {
+  process.exit(logPreflightFailure(manifest));
+}
+
+/* 1) 启动前检查：连不上数据库、或迁移没跑齐，就在监听端口之前退出。
+      检查本身只读 —— 不迁移、不 reset、不改数据。 */
 let db: Db;
 try {
   db = await openDb();
