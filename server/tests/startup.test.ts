@@ -264,6 +264,92 @@ try {
   check('4.7 提示如何处理', /确认数据库已启动/.test(log4));
   eq('4.8 端口没有被监听', -1, await httpStatus(`http://127.0.0.1:${port4}/api/health`));
 
+  /* ================= 5. 发布包迁移清单（#16） ================= */
+  console.log('\n五、发布包迁移清单：缺目录 / 空目录 / 正常匹配 / 库多出版本');
+
+  const emptyMigDir = tmp('dsh-i16-empty-');
+  work.push(emptyMigDir);
+  fs.writeFileSync(path.join(emptyMigDir, 'README.txt'), '这个目录里没有 .sql\n');
+
+  const goodMigDir = tmp('dsh-i16-good-');
+  work.push(goodMigDir);
+  for (const f of fs.readdirSync(MIGRATIONS)) {
+    if (f.endsWith('.sql')) fs.copyFileSync(path.join(MIGRATIONS, f), path.join(goodMigDir, f));
+  }
+
+  /* 5.1 缺目录：连数据库都不该打开 */
+  const ghostDir = path.join(os.tmpdir(), 'dsh-i16-ghost-' + Date.now());
+  const portM1 = await freePort();
+  const sM1 = spawnServer({
+    MIGRATIONS_DIR: ghostDir, PGLITE_DIR: ghostDir + '-db',
+    PORT: String(portM1), SERVE_STATIC: '0'
+  });
+  const codeM1 = await sM1.exit();
+  eq('5.1 缺迁移目录 → 退出码 2', 2, codeM1);
+  check('5.2 日志点名「发布包的迁移文件缺失，请恢复完整发布包」',
+    sM1.text().includes('发布包的迁移文件缺失，请恢复完整发布包'), sM1.text().slice(0, 300));
+  check('5.3 日志写明是「迁移目录不存在」', /迁移目录不存在/.test(sM1.text()));
+  check('5.4 日志明确不要去重置数据库', /不需要重置或清空数据库/.test(sM1.text()));
+  check('5.5 日志没有把运维引向 db:migrate（那不是包的问题）',
+    !/npm run db:migrate/.test(sM1.text()), sM1.text().slice(0, 300));
+  eq('5.6 端口没有被监听', -1, await httpStatus(`http://127.0.0.1:${portM1}/api/health`));
+  eq('5.7 没有创建迁移目录', false, fs.existsSync(ghostDir));
+  eq('5.8 连数据库目录都没有创建（没打开过库）', false, fs.existsSync(ghostDir + '-db'));
+
+  /* 5.2 空目录：有数据也不能被动过 */
+  {
+    const db = await openDb({ dataDir: dir3 });
+    const before = await db.query(`select count(*)::int c from shops`);
+    const beforeOrd = await db.query(`select count(*)::int c from orders`);
+    await db.close();
+    const portM2 = await freePort();
+    const sM2 = spawnServer({
+      MIGRATIONS_DIR: emptyMigDir, PGLITE_DIR: dir3,
+      PORT: String(portM2), SERVE_STATIC: '0'
+    });
+    const codeM2 = await sM2.exit();
+    eq('5.9 空迁移目录 → 退出码 2', 2, codeM2);
+    check('5.10 日志同样是「发布包的迁移文件缺失」',
+      sM2.text().includes('发布包的迁移文件缺失，请恢复完整发布包'), sM2.text().slice(0, 300));
+    check('5.11 日志区分出「有目录但没有 .sql」', /没有 \.sql/.test(sM2.text()));
+    eq('5.12 空目录场景也没有监听', -1, await httpStatus(`http://127.0.0.1:${portM2}/api/health`));
+
+    const db2 = await openDb({ dataDir: dir3 });
+    eq('5.13 门店数据没被动过', before[0].c, (await db2.query(`select count(*)::int c from shops`))[0].c);
+    eq('5.14 订单数据没被动过', beforeOrd[0].c, (await db2.query(`select count(*)::int c from orders`))[0].c);
+    const migs = await db2.query(`select count(*)::int c from schema_migrations`);
+    eq('5.15 迁移版本没被补写', 4, migs[0].c);
+    await db2.close();
+  }
+
+  /* 5.3 正常匹配：换成一份临时复制出来的完整迁移目录，也该启动 */
+  const portM3 = await freePort();
+  const sM3 = spawnServer({
+    MIGRATIONS_DIR: goodMigDir, PGLITE_DIR: dir3,
+    PORT: String(portM3), SERVE_STATIC: '0'
+  });
+  check('5.16 正常清单可以启动', await sM3.waitFor(/\[server\] 仅 API/), sM3.text().slice(-300));
+  check('5.17 日志说「迁移已应用 4 个，与代码一致」',
+    /迁移已应用 4 个，与代码一致/.test(sM3.text()), sM3.text().slice(0, 300));
+  eq('5.18 正常清单下能接受请求', 200, await httpStatus(`http://127.0.0.1:${portM3}/api/health`));
+  await stop(sM3);
+
+  /* 5.4 库里多出版本：只告警，照常启动，但不能说「与代码一致」 */
+  {
+    const db = await openDb({ dataDir: dir3 });
+    await db.query(`insert into schema_migrations (version) values ('999_future.sql')`);
+    await db.close();
+  }
+  const portM4 = await freePort();
+  const sM4 = spawnServer({ PGLITE_DIR: dir3, PORT: String(portM4), SERVE_STATIC: '0' });
+  check('5.19 库里有额外迁移也照常启动', await sM4.waitFor(/\[server\] 仅 API/), sM4.text().slice(-300));
+  const logM4 = sM4.text();
+  check('5.20 日志说「所需迁移已齐」', /所需迁移已齐/.test(logM4), logM4.slice(0, 400));
+  check('5.21 同时不说「与代码一致」', !/与代码一致/.test(logM4), logM4.slice(0, 400));
+  check('5.22 点名多出来的版本', logM4.includes('999_future.sql'), logM4.slice(0, 400));
+  eq('5.23 仍然能接受请求', 200, await httpStatus(`http://127.0.0.1:${portM4}/api/health`));
+  await stop(sM4);
+
   /* ---------------- 汇总 ---------------- */
 
   const failed = CHECKS.filter(c => !c.ok);
