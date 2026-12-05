@@ -49,6 +49,22 @@ function parseQty(raw: unknown, index: number): number {
   return n;
 }
 
+/** 本地测试会话：身份只从这条 HttpOnly cookie 对应的服务端会话取。
+ *  客户端改 URL、改请求体、改 X-Student-Id 都换不了身份 ——
+ *  它手上只有自己那条 cookie。 */
+const SESSION_COOKIE = 'dsh_sid';
+
+function readCookie(req: Request, name: string): string {
+  const raw = req.headers.cookie;
+  if (!raw) return '';
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return '';
+}
+
 export interface AppOptions {
   serveStatic?: boolean;
   /** 「请求开启」演示能力；是否真的开启仍由生产模式否决 */
@@ -96,8 +112,10 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
 
     if (allowed) {
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      /* 会话 cookie 要随跨源请求一起发，凭据模式下 Origin 必须是具体值（已回写） */
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Max-Age', '600');
     }
 
@@ -176,6 +194,108 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     }));
 
     res.json({ quote: await repo.quote(db, { siteId, buildingId, shopId, items }) });
+  }));
+
+  /* ---------------- 本地测试会话 ----------------
+   *
+   * 只有显式开启的本机测试模式（DEMO_OPS=1 且非生产）才有创建入口。
+   * 默认模式与生产模式下这个 POST 直接 403，没有任何办法「选一个学生」，
+   * 于是订单接口必然 401 —— 公开查询不受影响。
+   */
+  const findSession = async (req: Request) => {
+    /* 测试会话只在「显式开启的本机测试模式」里算数：
+       生产模式即使带着一个早先建立的测试 cookie，也不认 —— 没有可信身份来源。 */
+    if (!demoEnabled) return null;
+    const sid = readCookie(req, SESSION_COOKIE);
+    return sid ? repo.sessionStudent(db, sid) : null;
+  };
+
+  app.get('/api/session', wrap(async (req, res) => {
+    const s = await findSession(req);
+    if (!s) {
+      res.status(401).json({
+        error: { code: 'SESSION_REQUIRED', message: '还没有建立测试会话' }
+      });
+      return;
+    }
+    res.json({ session: { studentId: s.studentId, studentName: s.studentName } });
+  }));
+
+  app.post('/api/session', demoGate, wrap(async (req, res) => {
+    const studentId = need(req.body?.studentId, 'studentId');
+    const s = await repo.createSession(db, studentId);
+    res.cookie(SESSION_COOKIE, s.id, {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 24 * 3600 * 1000
+    });
+    res.status(201).json({ session: { studentId: s.studentId, studentName: s.studentName } });
+  }));
+
+  /* 退出只清掉自己那条会话，不能用来换身份 */
+  app.delete('/api/session', wrap(async (req, res) => {
+    const sid = readCookie(req, SESSION_COOKIE);
+    if (sid) await repo.dropSession(db, sid);
+    res.clearCookie(SESSION_COOKIE, { path: '/' });
+    res.status(204).end();
+  }));
+
+  /* ---------------- 待支付订单 ----------------
+     创建订单是产品本身的写操作（不是演示能力），任何模式下都开放；
+     但身份必须来自会话，没有会话就 401。 */
+
+  const requireSession = async (req: Request) => {
+    const s = await findSession(req);
+    if (!s) {
+      throw new ApiError(401, 'SESSION_REQUIRED',
+        '没有可信身份：请先在已开启的本机测试模式下建立会话');
+    }
+    return s;
+  };
+
+  app.post('/api/orders', wrap(async (req, res) => {
+    const sess = await requireSession(req);
+
+    const siteId = need(req.body?.siteId, 'siteId');
+    const buildingId = need(req.body?.buildingId, 'buildingId');
+    const shopId = need(req.body?.shopId, 'shopId');
+
+    const rawItems = req.body?.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      throw bad('EMPTY_CART', '购物车是空的，不能下单');
+    }
+    const items = rawItems.map((it: any, i: number) => ({
+      dishId: need(it?.dishId, `items[${i}].dishId`),
+      qty: parseQty(it?.qty, i)
+    }));
+
+    /* 幂等键由前端在「这次提交」里生成一次，双击与超时重试都用同一个 */
+    const clientToken = need(req.body?.clientToken, 'clientToken');
+    if (clientToken.length < 8 || clientToken.length > 64) {
+      throw bad('BAD_PARAM', 'clientToken 长度需在 8–64 之间');
+    }
+
+    /* 学生对过的价：服务端会拿它和自己重算的结果比，不一致就要求重新确认 */
+    const expected = req.body?.expected;
+    if (!expected || !Number.isInteger(expected.totalCents)) {
+      throw bad('MISSING_PARAM', '缺少 expected.totalCents（学生确认过的合计）');
+    }
+
+    const r = await repo.createOrder(db, sess.studentId, {
+      siteId, buildingId, shopId, items, clientToken, expected
+    });
+    res.status(r.idempotent ? 200 : 201).json({ order: r.order, idempotent: r.idempotent });
+  }));
+
+  app.get('/api/orders', wrap(async (req, res) => {
+    const sess = await requireSession(req);
+    res.json({ orders: await repo.listOrders(db, sess.studentId) });
+  }));
+
+  app.get('/api/orders/:no', wrap(async (req, res) => {
+    const sess = await requireSession(req);
+    res.json({ order: await repo.getOrder(db, sess.studentId, need(req.params.no, 'no')) });
   }));
 
   /* ---------------- 演示接口（默认关闭） ---------------- */

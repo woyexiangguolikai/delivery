@@ -10,6 +10,7 @@
 (function (g) {
   var CART_KEY = 'dshServerCart';
   var SEEN_KEY = 'dshQuoteSeen';
+  var ORDER_TOKEN_KEY = 'dshOrderToken';
 
   var Q = new URLSearchParams(location.search);
   var S = {
@@ -24,8 +25,11 @@
     quote: null,
     menu: null,           // 门店详情（报价被拒时用来显示菜名与单价）
     error: null,
-    change: null,         // { items:[...], totalFrom, totalTo, subtotalFrom, subtotalTo }
-    confirmed: false,
+    change: null,         // 商家改价：{ items:[...], totalFrom, totalTo, ... }
+    quoteChanged: null,   // 确认时服务端发现报价变了：{ changes:[...], expected, actual }
+    submitting: false,
+    session: null,        // 服务端会话里的学生，没有就是 null
+    demoEnabled: false,   // 本机测试模式下才给「选测试身份」的入口
     sites: [],
     bldgs: {}
   };
@@ -71,6 +75,7 @@
 
   async function boot() {
     loadCart();
+    await loadSession();
     if (!cartItems().length) { state.phase = 'empty'; render(); return; }
     state.phase = 'loading';
     render();
@@ -86,6 +91,25 @@
     } catch (e) { state.sites = []; }
 
     await refresh();
+  }
+
+  /* 会话与模式：能不能下单不取决于页面，取决于服务端有没有认出一个学生 */
+  async function loadSession() {
+    try {
+      var h = await Api.call('/api/health');
+      state.demoEnabled = !!(h && h.mode && h.mode.demoEnabled);
+    } catch (e) { state.demoEnabled = false; }
+    state.session = await Api.session().catch(function () { return null; });
+  }
+
+  async function pickIdentity(studentId) {
+    try {
+      state.session = await Api.startSession(studentId);
+      UI.toast('已建立会话：' + (state.session.studentName || state.session.studentId));
+      render();
+    } catch (e) {
+      UI.toast(e.message || '建立会话失败');
+    }
   }
 
   async function refresh() {
@@ -116,7 +140,6 @@
     state.error = error;
     state.quote = quote;
     state.phase = quote ? 'ready' : 'blocked';
-    state.confirmed = false;
 
     if (quote) detectChange(quote);
     render();
@@ -140,13 +163,17 @@
         }
       });
       if (diffs.length) {
-        state.change = {
-          items: diffs,
-          totalFrom: typeof seen.totalCents === 'number' ? seen.totalCents : null,
-          totalTo: quote.amounts.totalCents,
-          subtotalFrom: typeof seen.subtotalCents === 'number' ? seen.subtotalCents : null,
-          subtotalTo: quote.amounts.subtotalCents
-        };
+        /* 已经因为「确认时发现价格变了」弹过提示，就别再叠一条商家改价的横幅，
+           两条说的是同一件事 */
+        if (!state.quoteChanged) {
+          state.change = {
+            items: diffs,
+            totalFrom: typeof seen.totalCents === 'number' ? seen.totalCents : null,
+            totalTo: quote.amounts.totalCents,
+            subtotalFrom: typeof seen.subtotalCents === 'number' ? seen.subtotalCents : null,
+            subtotalTo: quote.amounts.subtotalCents
+          };
+        }
       }
     }
 
@@ -213,11 +240,108 @@
     await refresh();
   }
 
-  function confirmQuote() {
-    if (state.phase !== 'ready' || !state.quote) return;
-    state.confirmed = true;
+  /* ---------------- 确认报价 → 创建待支付订单 ----------------
+   *
+   * 幂等键按「这一次提交」生成：内容（门店/楼栋/明细/合计）不变就复用同一个 token，
+   * 所以双击、或超时后点重试，服务端认成同一次提交，只产生一笔订单；
+   * 改了数量或换了楼栋，签名就变了，会用新的 token 变成一次独立下单。
+   */
+  function orderSignature(q) {
+    return JSON.stringify({
+      shopId: S.shopId,
+      buildingId: S.buildingId,
+      items: cartItems().slice().sort(function (a, b) { return a.dishId < b.dishId ? -1 : 1; }),
+      total: q.amounts.totalCents
+    });
+  }
+
+  function newToken() {
+    return 'tok-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  }
+
+  function ensureClientToken(sig) {
+    try {
+      var raw = sessionStorage.getItem(ORDER_TOKEN_KEY);
+      var obj = raw ? JSON.parse(raw) : null;
+      if (obj && obj.sig === sig && obj.token) return obj.token;
+      var token = newToken();
+      sessionStorage.setItem(ORDER_TOKEN_KEY, JSON.stringify({ sig: sig, token: token }));
+      return token;
+    } catch (e) {
+      return newToken();
+    }
+  }
+
+  function clearClientToken() {
+    try { sessionStorage.removeItem(ORDER_TOKEN_KEY); } catch (e) {}
+  }
+
+  async function confirmQuote() {
+    if (state.phase !== 'ready' || !state.quote || state.submitting) return;
+    if (!state.session) {
+      UI.toast(state.demoEnabled ? '请先选择测试身份，再确认下单' : '当前环境没有可信身份，不能下单');
+      return;
+    }
+    var q = state.quote;
+
+    state.submitting = true;
+    state.quoteChanged = null;
     render();
-    UI.toast('已确认报价 ' + money(state.quote.amounts.totalCents));
+
+    try {
+      var r = await Api.post('/api/orders', {
+        siteId: S.siteId,
+        buildingId: S.buildingId,
+        shopId: S.shopId,
+        items: cartItems(),
+        clientToken: ensureClientToken(orderSignature(q)),
+        /* 学生对过的价：服务端会拿它和自己重算的比 */
+        expected: {
+          totalCents: q.amounts.totalCents,
+          subtotalCents: q.amounts.subtotalCents,
+          packingCents: q.amounts.packingCents,
+          deliveryCents: q.amounts.deliveryCents,
+          discountCents: q.amounts.discountCents,
+          items: q.items.map(function (it) {
+            return { dishId: it.dishId, unitPriceCents: it.unitPriceCents };
+          })
+        }
+      });
+
+      /* 下单成功：清掉幂等键与购物车，进订单详情页 */
+      clearClientToken();
+      try { localStorage.removeItem(CART_KEY); localStorage.removeItem(SEEN_KEY); } catch (e) {}
+      location.href = '/order.html?no=' + encodeURIComponent(r.order.no);
+      return;
+    } catch (e) {
+      state.submitting = false;
+
+      if (e.code === 'QUOTE_CHANGED') {
+        /* 价格变了：把新金额拉回来展示，并列出变化原因，请学生再确认一次。
+           这一次不建单。 */
+        state.quoteChanged = {
+          changes: (e.details && e.details.changes) || [],
+          expected: e.details && e.details.expectedTotalCents,
+          actual: e.details && e.details.actualTotalCents
+        };
+        state.change = null;
+        await refresh();
+        return;
+      }
+
+      if (e.code === 'SESSION_REQUIRED' || e.code === 'STUDENT_REQUIRED') {
+        /* 会话失效（过期 / 服务换了环境）：回到「没有可信身份」的状态 */
+        state.session = null;
+        UI.toast('会话不可用，请重新选择测试身份');
+        render();
+        return;
+      }
+
+      state.error = e;
+      state.quote = null;
+      state.phase = 'blocked';
+      render();
+    }
   }
 
   function backToShop() {
@@ -239,6 +363,27 @@
     renderBottom();
   }
 
+  /* 身份条：会话由服务端发放，页面只能「选一个测试身份建立会话」，
+     不能声明自己是谁。非本机测试模式下根本没有这个入口。 */
+  function identityBar() {
+    var s = state.session;
+    if (s && state.demoEnabled) {
+      var other = s.studentId === 'stu-a' ? 'stu-b' : 'stu-a';
+      return '<div class="idbar" id="identity-bar" data-student="' + esc(s.studentId) + '">' +
+        '<span>' + UI.ic('user', 13) + '本地测试身份：' + esc(s.studentName || s.studentId) + '</span>' +
+        '<button id="switch-student" onclick="pickIdentity(\'' + other + '\')">切换</button></div>';
+    }
+    if (state.demoEnabled) {
+      return '<div class="idbar" id="identity-bar" data-student="">' +
+        '<span>' + UI.ic('alert', 13) + '还没有测试会话，不能下单</span>' +
+        '<span style="display:flex;gap:6px;flex:none">' +
+        '<button id="session-stu-a" onclick="pickIdentity(\'stu-a\')">学生 A</button>' +
+        '<button id="session-stu-b" onclick="pickIdentity(\'stu-b\')">学生 B</button></span></div>';
+    }
+    return '<div class="idbar" id="identity-bar" data-student="">' +
+      '<span>' + UI.ic('ban', 13) + '未登录：当前环境没有可信身份，无法下单</span></div>';
+  }
+
   function bodyHTML() {
     if (state.phase === 'boot' || state.phase === 'loading') {
       return '<div class="loading">' + UI.ic('refresh', 18) + '正在向服务端确认价格…</div>' +
@@ -250,7 +395,7 @@
         '<button class="btn btn--ink" style="margin-top:6px" onclick="backToShop()">去点餐</button></div>';
     }
 
-    var html = '';
+    var html = identityBar();
     if (state.phase === 'blocked') html += blockBanner();
 
     var q = state.quote;
@@ -279,6 +424,7 @@
     '</div>';
 
     if (state.change) html += changeBox(state.change);
+    if (state.quoteChanged) html += quoteChangedBox(state.quoteChanged);
 
     /* 只有拿到报价或菜单时才列明细；金额只在报价成功时给 ——
        报价没通过就不摆一排假合计，原因与入口在上面已经说清了 */
@@ -287,12 +433,6 @@
         itemsHTML() + '</div>';
     }
     if (q) html += amountCard();
-
-    if (state.confirmed) {
-      html += '<div class="confirmed" id="confirmed">' + UI.ic('check', 15) +
-        '<b>已确认报价 ' + money(q.amounts.totalCents) + '</b>' +
-        '<p>这份报价只在本页有效。下单与支付不在本轮范围内，下一步才会接。</p></div>';
-    }
 
     if (q && q.rules) {
       html += '<div class="sec-t"><h2>这笔钱怎么算的</h2><span>服务端规则</span></div>' +
@@ -425,6 +565,35 @@
     }).join('');
   }
 
+  /* 确认那一刻服务端发现价格变了：列清变了哪几项，让学生看完再确认 */
+  function quoteChangedBox(qc) {
+    var label = {
+      'dish-price': function (c) { return (c.name || c.dishId) + ' 单价'; },
+      'packing-fee': function () { return '包装费'; },
+      'delivery-fee': function () { return '配送费'; },
+      discount: function () { return '优惠'; },
+      subtotal: function () { return '商品小计'; }
+    };
+    var lines = qc.changes.map(function (c) {
+      var up = c.to > c.from;
+      return '<li><span class="n">' + esc((label[c.field] || function () { return c.field; })(c)) + '</span>' +
+        '<span class="p"><s>' + money(c.from) + '</s>' +
+        '<em style="color:' + (up ? 'var(--ox)' : 'var(--jade)') + '">' + money(c.to) + '</em></span></li>';
+    }).join('');
+
+    var sum = (qc.expected != null && qc.actual != null)
+      ? '<div class="sum"><span>合计</span><span><s style="color:var(--ink-3)">' +
+        money(qc.expected) + '</s> <b>' + money(qc.actual) + '</b></span></div>'
+      : '';
+
+    return '<div class="changebox" id="quote-changed" data-count="' + qc.changes.length + '">' +
+      '<div class="h">' + UI.ic('alert', 15) + '价格有变化，这笔单还没下</div>' +
+      '<ul>' + lines + '</ul>' + sum +
+      '<div class="sum" style="border-top:0;margin-top:2px;padding-top:0;color:var(--ink-3)">' +
+        '<span>下面的金额已按新价格更新，确认后才会创建订单。</span></div>' +
+    '</div>';
+  }
+
   function changeBox(ch) {
     var lines = ch.items.map(function (d) {
       /* 差额按「这一行」算（单价差 × 数量），与下面合计的差额对得上；
@@ -495,13 +664,20 @@
     }
 
     var a = state.quote.amounts;
+    var action;
+    if (!state.session) {
+      action = '<button class="btn btn--ghost" id="confirm-btn" disabled>需要会话</button>';
+    } else if (state.submitting) {
+      action = '<button class="btn btn--ghost" id="confirm-btn" disabled>提交中…</button>';
+    } else {
+      action = '<button class="btn btn--signal" id="confirm-btn" onclick="confirmQuote()">确认报价</button>';
+    }
+
     box.innerHTML = '<div class="cartbar" id="cartbar">' +
       '<div class="g"><div class="v" id="quote-total">' + money(a.totalCents) + '</div>' +
         '<div class="s" id="bottom-hint">共 ' + totalQty() + ' 件 · 含包装 ' + money(a.packingCents) +
         (a.deliveryCents ? ' · 配送 ' + money(a.deliveryCents) : ' · 免配送费') + '</div></div>' +
-      (state.confirmed
-        ? '<button class="btn btn--ghost" id="confirm-btn" disabled>已确认</button>'
-        : '<button class="btn btn--signal" id="confirm-btn" onclick="confirmQuote()">确认报价</button>') +
+      action +
     '</div>';
   }
 
@@ -513,6 +689,7 @@
   $('#status').innerHTML = UI.statusHTML();
   g.inc = inc; g.dec = dec; g.openBldg = openBldg; g.closeBldg = closeBldg; g.pick = pick;
   g.confirmQuote = confirmQuote; g.backToShop = backToShop; g.retry = retry; g.goHome = goHome;
+  g.pickIdentity = pickIdentity;
 
   /* 换楼、改数量由交互触发；「返回结算页」靠这两个事件兜住：
      浏览器前进后退会走 bfcache（pageshow.persisted），切标签回来走 visibilitychange */
