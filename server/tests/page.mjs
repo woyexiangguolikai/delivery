@@ -752,8 +752,9 @@ try {
   eq('10.10 订单合计 ¥25.00', '¥25.00', await evaluate("document.querySelector('#order-total').innerText"));
   check('10.11 明细里是小炒黄牛肉',
     (await evaluate("document.querySelector('#order-items').innerText")).includes('小炒黄牛肉'));
-  check('10.12 说明支付还没接',
-    (await text()).includes('支付通道留到后续'), (await text()).slice(0, 120));
+  check('10.12 说明金额按下单快照锁定',
+    (await text()).includes('下单快照') || (await text()).includes('快照锁定'),
+    (await text()).slice(0, 120));
   await shot('15-order-pending.png');
 
   const afterOrders = await pageOrders();
@@ -864,6 +865,9 @@ try {
     const { sessionId } = await browserCdp.send('Target.attachToTarget', { targetId, flatten: true });
     await browserCdp.send('Page.enable', {}, sessionId);
     await browserCdp.send('Runtime.enable', {}, sessionId);
+    /* 新上下文也要和主页面同一视口，否则按 390 裁图会把右边切掉 */
+    await browserCdp.send('Emulation.setDeviceMetricsOverride',
+      { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, sessionId);
     return sessionId;
   }
   async function evalIn(sid, expr) {
@@ -882,6 +886,17 @@ try {
       await sleep(120);
     }
   }
+  async function shotIn(sid, name) {
+    await evalIn(sid, "(()=>{var t=document.getElementById('toast');if(t)t.classList.remove('on');"
+      + "document.querySelectorAll('.sheet').forEach(function(s){s.classList.remove('on')});window.scrollTo(0,0);})()");
+    await sleep(240);
+    const { data } = await browserCdp.send('Page.captureScreenshot', {
+      format: 'png', captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width: 390, height: 844, scale: 2 }
+    }, sid);
+    await fsp.writeFile(path.join(SHOTS, name), Buffer.from(data, 'base64'));
+  }
+
   async function waitIn(sid, expr, ms = 6000) {
     const t0 = Date.now();
     while (Date.now() - t0 < ms) {
@@ -1000,7 +1015,112 @@ try {
   });
   eq('12.21 没有会话也能报价', 200, publicQuote.status);
 
-  check('12.22 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+  /* ============ 十三、模拟支付：页面状态与幂等 ============ */
+
+  console.log('\n十三、模拟支付的页面状态');
+
+  /* 注意括号：a || '' === 'x' 会被解析成 a || ('' === 'x')，恒真 —— 假通过 */
+  const payBoxState = `((document.querySelector('#pay-box')||{}).dataset||{}).state || ''`;
+  const payStateIs = (s) => `((${payBoxState}) === '${s}')`;
+  const orderUrl = (n) => `${WEB}/order.html?no=${encodeURIComponent(n)}`;
+
+  /* A 在第十二节建的那笔订单还没支付，直接用它 */
+  await gotoIn(sidA, orderUrl(noA));
+  check('13.1 待支付订单出现「模拟支付」',
+    await waitIn(sidA, payStateIs('pending')), await evalIn(sidA, payBoxState));
+  check('13.2 应付金额取自快照 ¥25.00',
+    (await evalIn(sidA, "(document.querySelector('#pay-box')||{}).innerText || ''")).includes('¥25.00'));
+  await shotIn(sidA, '19-order-payable.png');
+
+  /* 双击：前端只允许一次，服务端幂等由接口测试并发打 */
+  await evalIn(sidA,
+    "(()=>{var b=document.querySelector('#pay-btn');if(!b)return 'no-btn';b.click();b.click();return 'clicked'})()");
+  check('13.3 双击后进入已支付', await waitIn(sidA, payStateIs('paid')), await evalIn(sidA, payBoxState));
+  check('13.4 已支付后不再提供付款按钮',
+    await evalIn(sidA, "!document.querySelector('#pay-btn')"));
+  check('13.5 页面写明待商家接单',
+    (await evalIn(sidA, "(document.querySelector('#pay-box')||{}).textContent || ''")).includes('待商家接单'),
+    await evalIn(sidA, "(document.querySelector('#pay-box')||{}).textContent || 'no-box'"));
+
+  const afterPay = await fetchIn(sidA, `/api/orders/${noA}/payments`);
+  eq('13.6 双击只产生一条尝试', 1, (afterPay.body.payment.attempts || []).length);
+  check('13.7 只有一笔有效流水', !!afterPay.body.payment.transaction);
+  check('13.8 流水金额是 25 元', afterPay.body.payment.transaction.amountCents === 2500);
+  await shotIn(sidA, '20-order-paid.png');
+
+  /* 刷新后仍在 */
+  await gotoIn(sidA, orderUrl(noA));
+  check('13.9 刷新后仍是已支付', await waitIn(sidA, payStateIs('paid')));
+  check('13.10 刷新后金额没变',
+    (await evalIn(sidA, "(document.querySelector('#pay-box')||{}).innerText || ''")).includes('¥25.00'));
+
+  /* 失败 → 可重试 → 成功 */
+  const payPayload = {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+    clientToken: 'tok-13-fail-order',
+    expected: {
+      totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+      deliveryCents: 0, discountCents: 300,
+      items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+    }
+  };
+  const madeFail = await fetchIn(sidA, '/api/orders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payPayload)
+  });
+  eq('13.11 为失败场景新建一笔订单', 201, madeFail.status);
+  const noFail = madeFail.body.order.no;
+  await fetchIn(sidA, `/api/orders/${noFail}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-13-fail-1', simulate: 'failure' })
+  });
+  await gotoIn(sidA, orderUrl(noFail));
+  check('13.12 明确失败后页面显示可重试',
+    await waitIn(sidA, payStateIs('failed')), await evalIn(sidA, payBoxState));
+  check('13.13 失败提示里有原因',
+    (await evalIn(sidA, "(document.querySelector('#pay-box')||{}).innerText || ''")).includes('失败'));
+  await evalIn(sidA, "(()=>{var b=document.querySelector('#pay-retry');if(!b)return 'no';b.click();return 'ok'})()");
+  check('13.14 重试后成功进入待商家接单',
+    await waitIn(sidA, payStateIs('paid')), await evalIn(sidA, payBoxState));
+  const failThenOk = await fetchIn(sidA, `/api/orders/${noFail}/payments`);
+  eq('13.15 失败与成功两条尝试都保留', ['failed', 'succeeded'],
+    (failThenOk.body.payment.attempts || []).map(a => a.status));
+  eq('13.16 成功流水仍然只有一笔',
+    1, (failThenOk.body.payment.transactions || [failThenOk.body.payment.transaction]).filter(Boolean).length);
+
+  /* 超时：服务端处理了，学生没拿到响应 —— 重开页面应查回结果 */
+  const madeTimeout = await fetchIn(sidA, '/api/orders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payPayload, clientToken: 'tok-13-timeout-order' })
+  });
+  eq('13.17 为超时场景新建一笔订单', 201, madeTimeout.status);
+  const noTimeout = madeTimeout.body.order.no;
+  /* 这一发请求发出去了（服务端会处理），但页面不消费返回值 */
+  await fetchIn(sidA, `/api/orders/${noTimeout}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-13-timeout-1' })
+  });
+  await gotoIn(sidA, orderUrl(noTimeout));
+  check('13.18 重开页面能查回已支付结果',
+    await waitIn(sidA, payStateIs('paid')), await evalIn(sidA, payBoxState));
+  const timeoutRec = await fetchIn(sidA, `/api/orders/${noTimeout}/payments`);
+  eq('13.19 没有因此多开一次支付', 1, (timeoutRec.body.payment.attempts || []).length);
+
+  /* 隔离：B 与无会话都动不了 A 的单 */
+  const bPayA = await fetchIn(sidB, `/api/orders/${noFail}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-13-bbbb' })
+  });
+  eq('13.20 B 替 A 支付被拒（404）', 404, bPayA.status);
+  const cPayA = await fetchIn(sidC, `/api/orders/${noFail}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-13-nosess' })
+  });
+  eq('13.21 无会话支付被拒（401）', 401, cPayA.status);
+  eq('13.22 无会话读支付记录被拒（401）',
+    401, (await fetchIn(sidC, `/api/orders/${noFail}/payments`)).status);
+
+  check('13.23 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */
 

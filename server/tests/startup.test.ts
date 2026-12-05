@@ -112,6 +112,9 @@ function legacyMigrationDir(): string {
 
 const work: string[] = [];
 try {
+  /* 迁移总数现算：新增迁移不该让断言静默过期 */
+  const MIGRATIONS_COUNT = fs.readdirSync(path.join(SERVER_ROOT, 'migrations'))
+    .filter(f => f.endsWith('.sql')).length;
   /* ================= 1. 只迁移到 003 ================= */
   console.log('\n一、库只迁移到 003：启动失败，服务不接请求');
 
@@ -155,7 +158,8 @@ try {
   {
     const db = await openDb({ dataDir: dir1 });
     const m = await migrate(db);          // 用真实迁移目录补齐
-    eq('2.1 只补了 004 一个迁移', ['004_sessions.sql'], m.applied);
+    eq('2.1 补齐后只差的那几个迁移被应用',
+      ['004_sessions.sql', '005_payments.sql'], m.applied);
     await db.close();
   }
 
@@ -163,7 +167,8 @@ try {
   const s2 = spawnServer({ PGLITE_DIR: dir1, PORT: String(port2), SERVE_STATIC: '0' });
   const started2 = await s2.waitFor(/\[server\] 仅 API/);
   check('2.2 补齐后启动成功', started2, s2.text().slice(-400));
-  check('2.3 启动日志报告迁移与代码一致', /迁移已应用 4 个，与代码一致/.test(s2.text()));
+  check('2.3 启动日志报告迁移与代码一致',
+    new RegExp(`迁移已应用 ${MIGRATIONS_COUNT} 个，与代码一致`).test(s2.text()));
   eq('2.4 服务可以接受请求', 200, await httpStatus(`http://127.0.0.1:${port2}/api/health`));
   await stop(s2);
 
@@ -239,7 +244,7 @@ try {
     const db = await openDb({ dataDir: dir3 });
     const migs = await db.query(`select count(*)::int c from schema_migrations`);
     const orders = await db.query(`select count(*)::int c from orders`);
-    eq('3.8 迁移表仍是 4 行（没有重复应用）', 4, migs[0].c);
+    eq('3.8 迁移表行数没变（没有重复应用）', MIGRATIONS_COUNT, migs[0].c);
     eq('3.9 订单表仍是 1 笔（没有被清空或重放）', 1, orders[0].c);
     await db.close();
   }
@@ -318,7 +323,7 @@ try {
     eq('5.13 门店数据没被动过', before[0].c, (await db2.query(`select count(*)::int c from shops`))[0].c);
     eq('5.14 订单数据没被动过', beforeOrd[0].c, (await db2.query(`select count(*)::int c from orders`))[0].c);
     const migs = await db2.query(`select count(*)::int c from schema_migrations`);
-    eq('5.15 迁移版本没被补写', 4, migs[0].c);
+    eq('5.15 迁移版本没被补写', MIGRATIONS_COUNT, migs[0].c);
     await db2.close();
   }
 
@@ -329,8 +334,9 @@ try {
     PORT: String(portM3), SERVE_STATIC: '0'
   });
   check('5.16 正常清单可以启动', await sM3.waitFor(/\[server\] 仅 API/), sM3.text().slice(-300));
-  check('5.17 日志说「迁移已应用 4 个，与代码一致」',
-    /迁移已应用 4 个，与代码一致/.test(sM3.text()), sM3.text().slice(0, 300));
+    check('5.17 日志说「迁移已应用 N 个，与代码一致」',
+      new RegExp(`迁移已应用 ${MIGRATIONS_COUNT} 个，与代码一致`).test(sM3.text()),
+      sM3.text().slice(0, 300));
   eq('5.18 正常清单下能接受请求', 200, await httpStatus(`http://127.0.0.1:${portM3}/api/health`));
   await stop(sM3);
 
