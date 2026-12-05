@@ -222,3 +222,18 @@ body.console-body{margin:0;background:var(--page);color:var(--ink-1);font-size:1
 .btnrow{display:flex;gap:8px;margin-top:10px}
 .btn.xml{--h:32px;padding:0 11px;font-size:12px;border-radius:9px}
 .stat{display:inline-flex;align-items:center;gap:5px}
+
+/* ---------- 模拟支付 ---------- */
+.paybox{margin-top:12px;padding:14px 16px;border-radius:13px;background:var(--bg);
+  border:1px solid var(--border);box-shadow:var(--shadow)}
+.paybox b{display:block;font-size:14px;font-weight:750;color:var(--ink-1);letter-spacing:-.01em}
+.paybox p{font-size:11.5px;color:var(--ink-3);line-height:1.65;margin-top:5px}
+.paybox .btn{margin-top:10px;width:100%}
+.paybox.failed{border-color:rgba(168,63,47,.3);background:var(--ox-soft);color:var(--ox)}
+.paybox.failed b{color:var(--ox)}
+.paybox.paid{border-color:rgba(44,107,74,.28);background:var(--jade-soft)}
+.paybox.paid b{color:var(--jade)}
+.paybox.waiting{border-color:rgba(138,90,18,.28);background:var(--amber-soft)}
+.paybox.waiting b{color:var(--amber)}
+.payacts{display:flex;gap:8px;margin-top:10px}
+.payacts .btn{flex:1;margin-top:0}

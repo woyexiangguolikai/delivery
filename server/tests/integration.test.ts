@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
 
 import { openDb } from '../src/db.ts';
 import { migrate } from '../src/migrate.ts';
@@ -36,6 +37,7 @@ function eq(name: string, want: unknown, got: unknown): boolean {
 
 /* ---------------- 起环境 ---------------- */
 
+const SERVER_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-issue6-'));
 const db = await openDb({ dataDir: tmpDir });
 
@@ -117,8 +119,12 @@ try {
   /* ---------------- 一、迁移与演示数据 ---------------- */
 
   console.log('\n一、从空数据库迁移 + 导入演示数据');
-  eq('1.1 首次迁移执行 4 个文件', 4, mig1.applied.length);
-  eq('1.2 再次迁移全部跳过（幂等）', { applied: 0, skipped: 4 }, { applied: mig2.applied.length, skipped: mig2.skipped.length });
+  /* 迁移总数现算：加一个迁移文件不该让断言静默过期 */
+  const MIGRATION_COUNT = fs.readdirSync(path.join(SERVER_DIR, 'migrations'))
+    .filter((f: string) => f.endsWith('.sql')).length;
+  eq('1.1 首次迁移执行全部迁移文件', MIGRATION_COUNT, mig1.applied.length);
+  eq('1.2 再次迁移全部跳过（幂等）', { applied: 0, skipped: MIGRATION_COUNT },
+    { applied: mig2.applied.length, skipped: mig2.skipped.length });
   eq('1.3 演示数据 3 份', 3, s1.length);
 
   const health = await get('/api/health');
@@ -933,6 +939,320 @@ try {
 
   const badToken = await postAt(BASE, '/api/orders', orderBody('short'), cookieOf(sessA));
   eq('23.10 token 太短 → 400', 'BAD_PARAM', badToken.body.error.code);
+
+  /* ================= Issue #18：本地模拟支付 ================= */
+
+  const txnCount = async (orderNo: string) =>
+    Number((await db.query(
+      `select count(*)::int c from payment_transactions where order_no = $1`, [orderNo]))[0].c);
+  const attemptCount = async (orderNo: string) =>
+    Number((await db.query(
+      `select count(*)::int c from payment_attempts where order_no = $1`, [orderNo]))[0].c);
+  const pay = (no: string, body: any, cookie: any) =>
+    postAt(BASE, `/api/orders/${no}/pay`, body, cookie);
+
+  console.log('\n二十四、模拟支付：金额取订单快照，成功后进入待商家接单');
+  const orderP1 = await postAt(BASE, '/api/orders', orderBody('tok-24-p1'), cookieOf(sessA));
+  const PO1 = orderP1.body.order;
+  eq('24.1 建一张 25 元的单', 2500, PO1.amounts.totalCents);
+
+  /* 先改菜单价，再支付：金额必须还是快照里的 25 元 */
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 4000 });
+  const pay1 = await pay(PO1.no, { clientToken: 'pay-24-0001', amountCents: 1 }, cookieOf(sessA));
+  eq('24.2 支付成功', 'succeeded', pay1.body.outcome);
+  eq('24.3 实付仍是快照金额 25 元（改价不影响）', 2500, pay1.body.payment.amountCents);
+  eq('24.4 流水金额也是 25 元', 2500, pay1.body.payment.transaction.amountCents);
+  eq('24.5 请求里的 amountCents 被忽略', 2500, pay1.body.order.amounts.totalCents);
+  eq('24.6 订单推进到待商家接单', 'pending_acceptance', pay1.body.order.status);
+  eq('24.7 只有一笔有效流水', 1, await txnCount(PO1.no));
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 2600 });
+
+  const payAgain = await pay(PO1.no, { clientToken: 'pay-24-0001' }, cookieOf(sessA));
+  eq('24.8 已支付后再次请求 → already-paid', 'already-paid', payAgain.body.outcome);
+  eq('24.9 返回同一笔流水', pay1.body.payment.transaction.txnNo,
+    payAgain.body.payment.transaction.txnNo);
+  eq('24.10 流水仍然只有一笔', 1, await txnCount(PO1.no));
+
+  const pRead = await getAt(BASE, `/api/orders/${PO1.no}/payments`, cookieOf(sessA));
+  eq('24.11 按订单号查回支付记录', 'pending_acceptance', pRead.body.payment.orderStatus);
+  check('24.12 记录里有流水与尝试', !!pRead.body.payment.transaction
+    && pRead.body.payment.attempts.length === 1);
+
+  console.log('\n二十五、重复与并发只成功一次');
+  const p2 = await postAt(BASE, '/api/orders', orderBody('tok-25-p2'), cookieOf(sessA));
+  const PO2 = p2.body.order.no;
+  const [d1, d2] = await Promise.all([
+    pay(PO2, { clientToken: 'pay-25-same' }, cookieOf(sessA)),
+    pay(PO2, { clientToken: 'pay-25-same' }, cookieOf(sessA))
+  ]);
+  eq('25.1 并发同一 token 都返回 200', [200, 200], [d1.status, d2.status]);
+  check('25.2 两笔返回同一流水号',
+    d1.body.payment.transaction.txnNo === d2.body.payment.transaction.txnNo);
+  eq('25.3 库里只有一笔有效流水', 1, await txnCount(PO2));
+  eq('25.4 同一 token 只有一条尝试', 1, await attemptCount(PO2));
+  eq('25.5 订单只推进一次', 'pending_acceptance',
+    (await getAt(BASE, `/api/orders/${PO2}`, cookieOf(sessA))).body.order.status);
+
+  /* 两个不同 token 并发：也是只有一笔 */
+  const p3 = await postAt(BASE, '/api/orders', orderBody('tok-25-p3'), cookieOf(sessA));
+  const PO3 = p3.body.order.no;
+  const [e1, e2] = await Promise.all([
+    pay(PO3, { clientToken: 'pay-25-a111' }, cookieOf(sessA)),
+    pay(PO3, { clientToken: 'pay-25-b222' }, cookieOf(sessA))
+  ]);
+  eq('25.6 不同 token 并发 → 成功流水仍只有一笔', 1, await txnCount(PO3));
+  eq('25.7 两次请求都正常返回（无 500）', [200, 200], [e1.status, e2.status]);
+  const succ = await db.query(
+    `select count(*)::int c from payment_attempts where order_no = $1 and status = 'succeeded'`,
+    [PO3]);
+  eq('25.8 只有一条尝试被记为成功', 1, succ[0].c);
+  eq('25.9 订单只推进一次', 'pending_acceptance',
+    (await getAt(BASE, `/api/orders/${PO3}`, cookieOf(sessA))).body.order.status);
+
+  /* 重复处理同一成功结果（例如渠道回调重放） */
+  for (let i = 0; i < 3; i++) await pay(PO3, { clientToken: 'pay-25-a111' }, cookieOf(sessA));
+  eq('25.10 重复通知三次，流水仍只有一笔', 1, await txnCount(PO3));
+
+  console.log('\n二十六、失败可重试，失败记录保留');
+  const p4 = await postAt(BASE, '/api/orders', orderBody('tok-26-p4'), cookieOf(sessA));
+  const PO4 = p4.body.order.no;
+  const f1 = await pay(PO4, { clientToken: 'pay-26-fail', simulate: 'failure' }, cookieOf(sessA));
+  eq('26.1 明确失败 → failed', 'failed', f1.body.outcome);
+  eq('26.2 失败后订单仍是待支付', 'pending_payment', f1.body.order.status);
+  eq('26.3 失败尝试已落库', 'failed', f1.body.payment.attempts[0].status);
+  check('26.4 失败带有原因码', !!f1.body.payment.attempts[0].failureCode,
+    JSON.stringify(f1.body.payment.attempts[0]));
+  eq('26.5 失败不产生流水', 0, await txnCount(PO4));
+
+  const fReplay = await pay(PO4, { clientToken: 'pay-26-fail', simulate: 'failure' }, cookieOf(sessA));
+  eq('26.6 同一失败尝试重放不再新增尝试', 1, fReplay.body.payment.attempts.length);
+
+  const f2 = await pay(PO4, { clientToken: 'pay-26-ok' }, cookieOf(sessA));
+  eq('26.7 换一次尝试后成功', 'succeeded', f2.body.outcome);
+  eq('26.8 失败与成功两条尝试都保留', ['failed', 'succeeded'],
+    f2.body.payment.attempts.map((a: any) => a.status));
+  eq('26.9 成功流水只有一笔', 1, await txnCount(PO4));
+  eq('26.10 订单已推进', 'pending_acceptance', f2.body.order.status);
+
+  console.log('\n二十七、结果未知：先查原尝试，不另开一笔');
+  const p5 = await postAt(BASE, '/api/orders', orderBody('tok-27-p5'), cookieOf(sessA));
+  const PO5 = p5.body.order.no;
+  const unknown = await pay(PO5, { clientToken: 'pay-27-pend', simulate: 'pending' }, cookieOf(sessA));
+  eq('27.1 渠道没给结果 → pending', 'pending', unknown.body.outcome);
+  eq('27.2 订单仍是待支付', 'pending_payment', unknown.body.order.status);
+  eq('27.3 尝试停在确认中', 'processing', unknown.body.payment.attempts[0].status);
+  eq('27.4 此时没有任何流水', 0, await txnCount(PO5));
+
+  const lookUp = await getAt(BASE, `/api/orders/${PO5}/payments`, cookieOf(sessA));
+  eq('27.5 查询能找回这次尝试', 'processing', lookUp.body.payment.attempts[0].status);
+  eq('27.6 查询不会新开一笔', 1, await attemptCount(PO5));
+  eq('27.7 查询结果里没有流水', null, lookUp.body.payment.transaction);
+
+  const resolved = await pay(PO5, { clientToken: 'pay-27-pend' }, cookieOf(sessA));
+  eq('27.8 同一次尝试重新提交后成功', 'succeeded', resolved.body.outcome);
+  eq('27.9 仍然只有一条尝试', 1, await attemptCount(PO5));
+  eq('27.10 只有一笔流水', 1, await txnCount(PO5));
+
+  console.log('\n二十八、跨学生隔离与演示模式限制');
+  const otherPay = await pay(PO1.no, { clientToken: 'pay-28-bbbb' }, cookieOf(sessB));
+  eq('28.1 B 替 A 支付 → 404', 404, otherPay.status);
+  eq('28.2 错误码 ORDER_NOT_FOUND', 'ORDER_NOT_FOUND', otherPay.body.error.code);
+  eq('28.3 B 读 A 的支付记录 → 404',
+    404, (await getAt(BASE, `/api/orders/${PO1.no}/payments`, cookieOf(sessB))).status);
+
+  const anonPay = await postAt(BASE, `/api/orders/${PO1.no}/pay`, { clientToken: 'pay-28-nosess' });
+  eq('28.4 无会话支付 → 401', 401, anonPay.status);
+  eq('28.5 错误码 SESSION_REQUIRED', 'SESSION_REQUIRED', anonPay.body.error.code);
+
+  const demoOffPay = await postAt(BASE_DEFAULT, `/api/orders/${PO1.no}/pay`,
+    { clientToken: 'pay-28-default' }, cookieOf(sessA));
+  eq('28.6 默认模式 → 403（模拟资金操作只在演示模式）', 403, demoOffPay.status);
+  eq('28.7 错误码 DEMO_DISABLED', 'DEMO_DISABLED', demoOffPay.body.error.code);
+
+  const prodPay = await postAt(BASE_PROD, `/api/orders/${PO1.no}/pay`,
+    { clientToken: 'pay-28-prod' }, cookieOf(sessA));
+  eq('28.8 生产模式即使误开开关 → 403', 403, prodPay.status);
+  eq('28.9 错误码 DEMO_DISABLED', 'DEMO_DISABLED', prodPay.body.error.code);
+  eq('28.10 生产模式也读不到支付记录',
+    401, (await getAt(BASE_PROD, `/api/orders/${PO1.no}/payments`, cookieOf(sessA))).status);
+
+  console.log('\n二十九、服务重启后按订单号仍能查到支付结果');
+  {
+    const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i18-'));
+    let db3 = await openDb({ dataDir: tmp3 });
+    await migrate(db3);
+    await seed(db3);
+
+    let srv3 = createApp(db3, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base3 = await baseOf(srv3);
+    const sess = await openSession(base3, 'stu-a');
+    const made = await postAt(base3, '/api/orders', orderBody('tok-29-1'), cookieOf(sess));
+    const no = made.body.order.no;
+    await postAt(base3, `/api/orders/${no}/pay`, { clientToken: 'pay-29-1' }, cookieOf(sess));
+    await new Promise<void>(r => srv3.close(() => r()));
+    await db3.close();
+
+    db3 = await openDb({ dataDir: tmp3 });     // 模拟服务重启
+    srv3 = createApp(db3, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base3 = await baseOf(srv3);
+    const after = await getAt(base3, `/api/orders/${no}/payments`, cookieOf(sess));
+    eq('29.1 重启后仍能按订单号查到支付记录', 200, after.status);
+    eq('29.2 订单状态仍是待商家接单', 'pending_acceptance', after.body.payment.orderStatus);
+    eq('29.3 流水金额与订单快照一致', 2500, after.body.payment.transaction.amountCents);
+    eq('29.4 重启后流水仍只有一笔',
+      1, Number((await db3.query(
+        `select count(*)::int c from payment_transactions where order_no = $1`, [no]))[0].c));
+    await new Promise<void>(r => srv3.close(() => r()));
+    await db3.close();
+    fs.rmSync(tmp3, { recursive: true, force: true });
+  }
+
+  /* ============ Issue #18 修复：确认中不得重复发起 ============ */
+
+  const attemptRows = async (orderNo: string) =>
+    (await db.query(
+      `select client_token, status, gateway_calls, gateway_queries, reused_count
+         from payment_attempts where order_no = $1 order by id`, [orderNo])) as any[];
+  const activeCount = async (orderNo: string) =>
+    Number((await db.query(
+      `select count(*)::int c from payment_attempts
+        where order_no = $1 and status = 'processing'`, [orderNo]))[0].c);
+
+  console.log('\n三十、确认中的订单不会被第二次发起');
+
+  /* 30.A 串行：A 待定后换请求号 B */
+  const pa = await postAt(BASE, '/api/orders', orderBody('tok-30-a'), cookieOf(sessA));
+  const NOA = pa.body.order.no;
+  const aPending = await pay(NOA, { clientToken: 'pay-30-a-0001', simulate: 'pending' }, cookieOf(sessA));
+  eq('30.1 A 发起后进入确认中', 'pending', aPending.body.outcome);
+  eq('30.2 A 只扣款一次', 1, aPending.body.payment.attempts[0].gatewayCalls);
+  eq('30.3 A 没有查询过渠道', 0, aPending.body.payment.attempts[0].gatewayQueries);
+
+  const bWhilePending = await pay(NOA, { clientToken: 'pay-30-b-0002' }, cookieOf(sessA));
+  eq('30.4 串行提交 B 被指回 A（pending）', 'pending', bWhilePending.body.outcome);
+  eq('30.5 响应标记为复用原尝试', true, bWhilePending.body.reused);
+  eq('30.6 仍然只有一条尝试', 1, (await attemptRows(NOA)).length);
+  eq('30.7 渠道扣款次数仍为 1', 1, (await attemptRows(NOA))[0].gateway_calls);
+  eq('30.8 A 上记了一次复用', 1, (await attemptRows(NOA))[0].reused_count);
+  eq('30.9 没有第二条活跃尝试', 1, await activeCount(NOA));
+
+  /* 查原尝试可以多次，且不改变扣款次数 */
+  for (let i = 0; i < 3; i++) {
+    await getAt(BASE, `/api/orders/${NOA}/payments`, cookieOf(sessA));
+  }
+  eq('30.10 反复查询不改变扣款次数', 1, (await attemptRows(NOA))[0].gateway_calls);
+  eq('30.11 反复查询也不新增尝试', 1, (await attemptRows(NOA)).length);
+
+  /* A 后来确认成功：只一条流水 */
+  const aResolved = await pay(NOA, { clientToken: 'pay-30-a-0001' }, cookieOf(sessA));
+  eq('30.12 A 重新提交后确认成功', 'succeeded', aResolved.body.outcome);
+  eq('30.13 仍是一条尝试', 1, (await attemptRows(NOA)).length);
+  eq('30.14 扣款仍然只有一次', 1, (await attemptRows(NOA))[0].gateway_calls);
+  check('30.15 查询渠道至少一次（A 的重新提交）', (await attemptRows(NOA))[0].gateway_queries >= 1);
+  eq('30.16 只产生一条有效流水', 1, await txnCount(NOA));
+  eq('30.17 订单进入待商家接单', 'pending_acceptance',
+    (await getAt(BASE, `/api/orders/${NOA}`, cookieOf(sessA))).body.order.status);
+
+  const bAfterPaid = await pay(NOA, { clientToken: 'pay-30-b-0002' }, cookieOf(sessA));
+  eq('30.18 支付完成后 B 再提交 → already-paid', 'already-paid', bAfterPaid.body.outcome);
+  eq('30.19 B 没有生成第二条尝试', 1, (await attemptRows(NOA)).length);
+
+  /* 30.B 两个不同请求号同时首次提交 */
+  const pb = await postAt(BASE, '/api/orders', orderBody('tok-30-b'), cookieOf(sessA));
+  const NOB = pb.body.order.no;
+  const [x1, x2] = await Promise.all([
+    pay(NOB, { clientToken: 'pay-30-x-0001' }, cookieOf(sessA)),
+    pay(NOB, { clientToken: 'pay-30-y-0002' }, cookieOf(sessA))
+  ]);
+  eq('30.20 两笔并发都正常返回（无 500）', [200, 200], [x1.status, x2.status]);
+  eq('30.21 并发下仍只有一条尝试', 1, (await attemptRows(NOB)).length);
+  eq('30.22 并发下只扣款一次', 1, (await attemptRows(NOB))[0].gateway_calls);
+  eq('30.23 并发下只有一条有效流水', 1, await txnCount(NOB));
+  eq('30.24 订单只推进一次', 'pending_acceptance',
+    (await getAt(BASE, `/api/orders/${NOB}`, cookieOf(sessA))).body.order.status);
+
+  /* 30.C 服务重启后换请求号重试 */
+  {
+    const tmp4 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i18f-'));
+    let db4 = await openDb({ dataDir: tmp4 });
+    await migrate(db4);
+    await seed(db4);
+
+    let srv4 = createApp(db4, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base4 = await baseOf(srv4);
+    const sess4 = await openSession(base4, 'stu-a');
+    const made = await postAt(base4, '/api/orders', orderBody('tok-30-c'), cookieOf(sess4));
+    const no = made.body.order.no;
+    await postAt(base4, `/api/orders/${no}/pay`,
+      { clientToken: 'pay-30-c-0001', simulate: 'pending' }, cookieOf(sess4));
+
+    await new Promise<void>(r => srv4.close(() => r()));
+    await db4.close();
+
+    db4 = await openDb({ dataDir: tmp4 });          // 重启
+    srv4 = createApp(db4, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base4 = await baseOf(srv4);
+
+    /* 重启后用另一个请求号再发起 */
+    const afterRestart = await postAt(base4, `/api/orders/${no}/pay`,
+      { clientToken: 'pay-30-d-0002' }, cookieOf(sess4));
+    eq('30.25 重启后换号重试仍是确认中', 'pending', afterRestart.body.outcome);
+    eq('30.26 重启后也没有新建尝试',
+      1, Number((await db4.query(
+        `select count(*)::int c from payment_attempts where order_no = $1`, [no]))[0].c));
+    eq('30.27 重启后扣款次数仍是 1',
+      1, Number((await db4.query(
+        `select gateway_calls from payment_attempts where order_no = $1`, [no]))[0].gateway_calls));
+
+    /* 原尝试再查询一次就能确认成功 */
+    const confirm = await postAt(base4, `/api/orders/${no}/pay`,
+      { clientToken: 'pay-30-c-0001' }, cookieOf(sess4));
+    eq('30.28 重启后查询原尝试即可确认成功', 'succeeded', confirm.body.outcome);
+    eq('30.29 重启后仍只有一条流水',
+      1, Number((await db4.query(
+        `select count(*)::int c from payment_transactions where order_no = $1`, [no]))[0].c));
+
+    await new Promise<void>(r => srv4.close(() => r()));
+    await db4.close();
+    fs.rmSync(tmp4, { recursive: true, force: true });
+  }
+
+  /* 30.D A 明确失败之后才允许新尝试 */
+  const pd = await postAt(BASE, '/api/orders', orderBody('tok-30-d'), cookieOf(sessA));
+  const NOD = pd.body.order.no;
+  await pay(NOD, { clientToken: 'pay-30-e-0001', simulate: 'pending' }, cookieOf(sessA));
+  eq('30.30 先进入确认中', 1, await activeCount(NOD));
+
+  const aFailed = await pay(NOD, { clientToken: 'pay-30-e-0001', simulate: 'failure' }, cookieOf(sessA));
+  eq('30.31 查询后明确失败', 'failed', aFailed.body.outcome);
+  eq('30.32 失败记录保留', 'failed', (await attemptRows(NOD))[0].status);
+  check('30.33 失败带原因码', !!(await db.query(
+    `select failure_code from payment_attempts where order_no = $1`, [NOD]))[0].failure_code);
+  eq('30.34 A 失败后没有活跃尝试', 0, await activeCount(NOD));
+
+  const bAfterFail = await pay(NOD, { clientToken: 'pay-30-f-0002' }, cookieOf(sessA));
+  eq('30.35 A 失败后 B 可以成功', 'succeeded', bAfterFail.body.outcome);
+  eq('30.36 两条尝试都在', 2, (await attemptRows(NOD)).length);
+  eq('30.37 各扣款一次，共两次', [1, 1],
+    (await attemptRows(NOD)).map((r: any) => r.gateway_calls));
+  eq('30.38 成功流水仍只有一笔', 1, await txnCount(NOD));
+
+  /* 30.E 数据库层面兜底：订单已有确认中尝试时，再插一条必须被拒 */
+  {
+    const pe = await postAt(BASE, '/api/orders', orderBody('tok-30-e'), cookieOf(sessA));
+    const NOE = pe.body.order.no;
+    await pay(NOE, { clientToken: 'pay-30-g-0001', simulate: 'pending' }, cookieOf(sessA));
+
+    let rejected = false;
+    let code = '';
+    try {
+      await db.query(
+        `insert into payment_attempts (order_no, student_id, client_token, status, amount_cents)
+         values ($1, 'stu-a', 'pay-30-direct-dup', 'processing', 2500)`, [NOE]);
+    } catch (e: any) { rejected = true; code = String(e?.code || ''); }
+    check('30.39 确认中时再插一条被唯一索引拒绝', rejected, '没被拒绝');
+    eq('30.40 是唯一约束（23505）', '23505', code);
+  }
 
   /* ---------------- 汇总 ---------------- */
   const failed = CHECKS.filter(c => !c.ok);

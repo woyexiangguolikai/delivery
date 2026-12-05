@@ -70,7 +70,7 @@ npm start
 | 连不上数据库 | 打印「连不上数据库」+ 目标主机端口 + 原因，退出码 2，不监听 |
 | 缺迁移 / 一个都没跑过 | 打印「缺少 N 个迁移：004_sessions.sql …」+ 已应用的版本，提示先 `npm run db:migrate`，退出码 2，不监听 |
 | 能连上但 `schema_migrations` 结构不对 | 打印「读不了迁移版本表」，退出码 2 |
-| 所需迁移齐了 | 打印「迁移已应用 4 个，与代码一致」，继续启动 |
+| 所需迁移齐了 | 打印「迁移已应用 N 个，与代码一致」，继续启动 |
 | 所需迁移齐了，但库里有代码不认识的版本 | 打印「所需迁移已齐（4 个）」+ 列出多出来的版本，只告警，继续启动（这时不会说「与代码一致」）|
 
 发布包缺迁移清单时的实际输出（注意：这一步还没打开数据库）：
@@ -117,8 +117,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（247 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（140 项；真实浏览器点击，含两个独立浏览器会话）
+npm test                       # 接口级集成测试（343 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（173 项；真实浏览器点击，含会话隔离与模拟支付）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -148,6 +148,9 @@ dishes           菜品（id / shop_id / name / price_cents / sold_out / stock�
 promotions       优惠规则（id / shop_id 或 site_id / kind=threshold_off / threshold_cents / off_cents / active）
 students         本地测试学生（id / name），订单归属靠它
 sessions         本地测试会话（id / student_id / 时间戳），身份的唯一来源
+payment_attempts 支付尝试（每次发起一行，含失败；order_no + client_token 唯一；
+                 同一订单同时最多一条 processing —— 部分唯一索引）
+payment_transactions 有效成功流水（order_no 唯一 → 一个订单最多一笔）
 orders           待支付订单（no / student_id / client_token / 状态 / 归属快照 / 四项金额 / 优惠规则 / quote_snapshot）
 order_items      订单明细快照（菜名 / 规格 / 数量 / 成交单价 / 行小计）
 ```
@@ -178,6 +181,8 @@ order_items      订单明细快照（菜名 / 规格 / 数量 / 成交单价 / 
 | POST | `/api/orders` | **创建待支付订单**：服务端重新校验并落快照（需会话） |
 | GET | `/api/orders` | 我的订单列表（需会话） |
 | GET | `/api/orders/:no` | 我的某一笔订单（需会话，别人的单返回 404） |
+| POST | `/api/orders/:no/pay` | **本地模拟支付**（仅本机演示模式 + 会话）：按订单快照金额支付 |
+| GET | `/api/orders/:no/payments` | 我的支付尝试与有效流水（需会话） |
 
 **演示接口（默认关闭，`DEMO_OPS=1` 且非生产模式才可用）**
 
@@ -297,6 +302,43 @@ curl -b /tmp/dsh.txt -X POST http://127.0.0.1:5178/api/orders \
 | `ORDER_NOT_FOUND` | 404 | 订单号不存在，**或不属于当前学生**（不泄露存在性） |
 | 其余 | 同报价接口 | 重新校验时任何一项不成立都会原样抛出 |
 
+## 本地模拟支付
+
+待支付订单可以在订单详情页点「模拟支付」。这不是真实支付：**不接汇付、不用商户凭据、不产生真实扣款**，
+只在本机演示模式（`DEMO_OPS=1` 且非生产）下可用；默认与生产模式调用会 `403 DEMO_DISABLED`。
+
+**金额只取订单快照**（`orders.total_cents`），不按当前菜单重算；请求里带 `amountCents` 也不会被读取。
+
+```bash
+# 发起支付（同一订单同一 clientToken 只算一次尝试）
+curl -b /tmp/dsh.txt -X POST http://127.0.0.1:5178/api/orders/SO20261205-1001/pay \
+  -H 'Content-Type: application/json' \
+  -d '{"clientToken":"pay-abc12345"}'
+```
+
+演示用的三种渠道结果（`simulate` 只在模拟渠道里生效）：
+
+| simulate | 结果 | 订单 |
+|---|---|---|
+| 省略 / `success` | `outcome: succeeded` | 推进到 `pending_acceptance` |
+| `failure` | `outcome: failed`，记录失败原因 | 保持 `pending_payment`，可换新 token 重试 |
+| `pending` | `outcome: pending`，尝试停在 `processing` | 保持 `pending_payment`；查询/重新提交同一次尝试再定 |
+
+**不变量**
+
+1. 一个订单最多一条有效成功流水 —— `payment_transactions.order_no` 唯一约束兜底；
+2. 流水、订单状态推进、尝试标记在**同一个事务**里落库；
+3. 同一订单**同时最多一条「确认中」尝试**（部分唯一索引兜底）：确认中时换请求号再发起，
+   会被指回原尝试（`reused: true`），不新建、不再扣款；
+4. 同一 `clientToken` 重复提交（双击、超时重试）只产生一条尝试，返回同一结果；
+5. 已支付的订单再请求支付，返回 `already-paid` 与原来那笔流水，不再扣款；
+6. 判断与建尝试在**锁住订单行**的同一个事务里完成，并发下也不会各自建一条；
+7. `gateway_calls` / `gateway_queries` / `reused_count` 三个计数可从接口读到，
+   验收时直接数「渠道到底被扣了几次」。
+
+页面上的四种状态：待支付 → 确认中 → 失败可重试 → 已支付 · 待商家接单。
+「确认中」可以用 `GET /api/orders/:no/payments` 查回原尝试，不会另开一笔。
+
 ## 错误响应
 
 对外统一是 `{ "error": { "code": "...", "message": "...", "details": {...} } }`：
@@ -350,6 +392,7 @@ server/
   migrations/002_quote_rules.sql 包装费与优惠规则
   migrations/003_orders.sql     订单与订单明细（含幂等唯一约束与金额校验）
   migrations/004_sessions.sql   本地测试会话（身份的唯一来源）
+  migrations/005_payments.sql   支付尝试与有效成功流水
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
   seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   seed/003_students.sql         两个本地测试学生
@@ -362,8 +405,8 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 演示控制台
-  tests/integration.test.ts     接口级（247 项，含三种模式、报价、会话与订单）
-  tests/page.mjs                页面级（140 项，CDP 真点击，多浏览器上下文）
+  tests/integration.test.ts     接口级（343 项，含三种模式、报价、会话、订单与支付）
+  tests/page.mjs                页面级（173 项，CDP 真点击，多浏览器上下文）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```

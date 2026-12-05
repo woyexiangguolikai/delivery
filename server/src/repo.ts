@@ -6,6 +6,9 @@
 import { randomBytes } from 'node:crypto';
 import type { Db, Tx } from './db.ts';
 import { ApiError, bad, conflict, notFound } from './errors.ts';
+import {
+  localMockGateway, type ChargeIntent, type ChargeResult, type MockOutcome, type PaymentGateway
+} from './payment.ts';
 
 export type ShopStatus = 'open' | 'paused' | 'closed';
 
@@ -749,6 +752,279 @@ export async function listOrders(db: Db, studentId: string): Promise<OrderView[]
   const out: OrderView[] = [];
   for (const r of rows) out.push(toOrderView(r, await itemsOf(db, r.id)));
   return out;
+}
+
+/* ---------------- 本地模拟支付 ----------------
+ *
+ * 支付尝试（payment_attempts）与有效成功流水（payment_transactions）分开存，
+ * 订单状态另存。三条不变量：
+ *   1. 金额只来自订单快照（orders.total_cents），客户端传什么都不看；
+ *   2. 一个订单最多一条成功流水 —— 靠 payment_transactions.order_no 唯一约束；
+ *   3. 成功流水、订单推进、尝试标记在同一个事务里落库，不会一半一半。
+ */
+
+export interface PaymentAttemptView {
+  clientToken: string;
+  status: 'processing' | 'succeeded' | 'failed';
+  amountCents: number;
+  failureCode: string | null;
+  failureMessage: string | null;
+  /** 真正向渠道发起扣款的次数（一条尝试最多 1 次） */
+  gatewayCalls: number;
+  /** 向渠道查询既有结果的次数（不产生新扣款） */
+  gatewayQueries: number;
+  /** 有多少次请求被指回这条正在确认的尝试 */
+  reusedCount: number;
+  createdAt: string;
+}
+
+export interface PaymentTxnView {
+  txnNo: string;
+  amountCents: number;
+  gateway: string;
+  createdAt: string;
+}
+
+export interface PaymentsView {
+  orderNo: string;
+  orderStatus: string;
+  /** 应付金额：取自订单快照 */
+  amountCents: number;
+  attempts: PaymentAttemptView[];
+  transaction: PaymentTxnView | null;
+}
+
+export type PayOutcome = 'succeeded' | 'failed' | 'pending' | 'already-paid';
+
+export interface PayResult {
+  order: OrderView;
+  payment: PaymentsView;
+  outcome: PayOutcome;
+  /** 本次请求被指回已有的「确认中」尝试：没有新建，也没有扣款 */
+  reused: boolean;
+}
+
+const toAttemptView = (r: any): PaymentAttemptView => ({
+  clientToken: r.client_token,
+  status: r.status,
+  amountCents: Number(r.amount_cents),
+  failureCode: r.failure_code ?? null,
+  failureMessage: r.failure_message ?? null,
+  gatewayCalls: Number(r.gateway_calls ?? 0),
+  gatewayQueries: Number(r.gateway_queries ?? 0),
+  reusedCount: Number(r.reused_count ?? 0),
+  createdAt: new Date(r.created_at).toISOString()
+});
+
+const toTxnView = (r: any): PaymentTxnView => ({
+  txnNo: r.txn_no,
+  amountCents: Number(r.amount_cents),
+  gateway: r.gateway,
+  createdAt: new Date(r.created_at).toISOString()
+});
+
+async function loadOwnedOrder(db: Db | Tx, studentId: string, orderNo: string) {
+  const rows = await db.query(
+    `select * from orders where no = $1 and student_id = $2`, [orderNo, studentId]);
+  if (!rows[0]) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于当前学生');
+  return rows[0];
+}
+
+export async function paymentsOf(db: Db, studentId: string, orderNo: string): Promise<PaymentsView> {
+  const order = await loadOwnedOrder(db, studentId, orderNo);
+  const attempts = await db.query(
+    `select * from payment_attempts where order_no = $1 order by created_at, id`, [orderNo]);
+  const txns = await db.query(
+    `select * from payment_transactions where order_no = $1`, [orderNo]);
+
+  return {
+    orderNo: order.no,
+    orderStatus: order.status,
+    amountCents: Number(order.total_cents),
+    attempts: attempts.map(toAttemptView),
+    transaction: txns[0] ? toTxnView(txns[0]) : null
+  };
+}
+
+export interface PayInput {
+  clientToken: string;
+  simulate?: MockOutcome;
+}
+
+function txnNo(seq: number): string {
+  return `PT${beijingDate()}-${String(seq).padStart(4, '0')}`;
+}
+
+function isUniqueViolation(e: unknown): boolean {
+  return (e as any)?.code === '23505';
+}
+
+async function resultOf(
+  db: Db, studentId: string, orderId: number, outcome: PayOutcome, reused = false
+): Promise<PayResult> {
+  const row = (await db.query(`select * from orders where id = $1`, [orderId]))[0];
+  return {
+    order: toOrderView(row, await itemsOf(db, orderId)),
+    payment: await paymentsOf(db, studentId, row.no),
+    outcome,
+    reused
+  };
+}
+
+/** 渠道给了结论之后统一落库：失败只改尝试，成功走事务 */
+async function applyChargeResult(
+  db: Db, studentId: string, order: any, attempt: any, res: ChargeResult
+): Promise<PayResult> {
+  if (res.kind === 'failed') {
+    await db.query(
+      `update payment_attempts
+          set status = 'failed', failure_code = $2, failure_message = $3, updated_at = now()
+        where id = $1`, [attempt.id, res.code, res.message]);
+    return resultOf(db, studentId, order.id, 'failed');
+  }
+
+  if (res.kind === 'pending') {
+    await db.query(
+      `update payment_attempts set gateway_ref = $2, updated_at = now() where id = $1`,
+      [attempt.id, res.gatewayRef]);
+    return resultOf(db, studentId, order.id, 'pending');
+  }
+
+  /* 成功：流水 + 订单推进 + 尝试标记，同一个事务 */
+  const paid = await db.withTransaction(async (tx) => {
+    const seq = await tx.query(`select nextval('payment_txn_seq')::int as n`);
+    const inserted = await tx.query(
+      `insert into payment_transactions (txn_no, order_no, student_id, amount_cents, attempt_id, gateway)
+       values ($1, $2, $3, $4, $5, $6)
+       on conflict (order_no) do nothing
+       returning *`,
+      [txnNo(seq[0].n), order.no, studentId, Number(order.total_cents), attempt.id, attempt.gateway]);
+
+    if (!inserted[0]) {
+      /* 并发下别人先落了成功：读到那一笔，本次不重复记账 */
+      const winner = (await tx.query(
+        `select * from payment_transactions where order_no = $1`, [order.no]))[0];
+      if (winner && Number(winner.attempt_id) !== Number(attempt.id)) {
+        await tx.query(
+          `update payment_attempts
+              set status = 'failed', failure_code = 'DUPLICATE_SUCCESS',
+                  failure_message = '该订单已有成功支付，本次未重复扣款', updated_at = now()
+            where id = $1`, [attempt.id]);
+      }
+      return winner;
+    }
+
+    await tx.query(
+      `update orders set status = 'pending_acceptance'
+        where no = $1 and status = 'pending_payment'`, [order.no]);
+    await tx.query(
+      `update payment_attempts
+          set status = 'succeeded', gateway_ref = $2, updated_at = now()
+        where id = $1`, [attempt.id, res.gatewayRef]);
+    return inserted[0];
+  });
+
+  const ownsTxn = paid && Number(paid.attempt_id) === Number(attempt.id);
+  return resultOf(db, studentId, order.id, ownsTxn ? 'succeeded' : 'already-paid');
+}
+
+/**
+ * 支付。
+ *
+ * 「同一订单同时只能有一条确认中的尝试」由部分唯一索引兜底；
+ * 不同请求号打进来时，一律指回那条尝试（只增加 reused 计数），
+ * 既不新建尝试，也不向渠道发起扣款。
+ * 同一个请求号再次提交，才是「查询原支付」——只 query，不再 charge。
+ */
+export async function payOrder(
+  db: Db,
+  studentId: string,
+  orderNo: string,
+  input: PayInput,
+  gateway: PaymentGateway = localMockGateway
+): Promise<PayResult> {
+  /* 第一步：锁住订单行，在同一把锁下判断「已有尝试 / 正在确认 / 新建」。
+     不锁的话，A 刚从确认中变成成功的瞬间，B 可能读到旧的 pending_payment
+     并再插一条尝试 —— 那就是重复扣款的窗口。 */
+  const prep = await db.withTransaction(async (tx) => {
+    const row = (await tx.query(
+      `select * from orders where no = $1 and student_id = $2 for update`,
+      [orderNo, studentId]))[0];
+    if (!row) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于当前学生');
+
+    if (row.status === 'pending_acceptance' || row.status === 'paid') {
+      return { kind: 'settled' as const, row };
+    }
+    if (row.status !== 'pending_payment') {
+      throw conflict('ORDER_NOT_PAYABLE', `订单当前状态是 ${row.status}，不能支付`);
+    }
+
+    const mine = (await tx.query(
+      `select * from payment_attempts where order_no = $1 and client_token = $2`,
+      [orderNo, input.clientToken]))[0];
+    if (mine) return { kind: 'existing' as const, row, attempt: mine };
+
+    /* 别的请求号正在确认：指回它，既不新建也不扣款 */
+    const active = (await tx.query(
+      `select * from payment_attempts
+        where order_no = $1 and status = 'processing' order by id limit 1`, [orderNo]))[0];
+    if (active) {
+      await tx.query(
+        `update payment_attempts set reused_count = reused_count + 1 where id = $1`, [active.id]);
+      return { kind: 'reused' as const, row, attempt: active };
+    }
+
+    /* 新尝试：部分唯一索引兜底并发 */
+    const created = (await tx.query(
+      `insert into payment_attempts (order_no, student_id, client_token, status, amount_cents, gateway)
+       values ($1, $2, $3, 'processing', $4, $5)
+       returning *`,
+      [orderNo, studentId, input.clientToken, Number(row.total_cents), gateway.name]))[0];
+    return { kind: 'new' as const, row, attempt: created };
+  });
+
+  const order = prep.row;
+  const intent: ChargeIntent = {
+    orderNo,
+    amountCents: Number(order.total_cents),   // 金额只认快照
+    attemptToken: input.clientToken,
+    simulate: input.simulate
+  };
+
+  if (prep.kind === 'settled') {
+    return resultOf(db, studentId, order.id, 'already-paid');
+  }
+  if (prep.kind === 'reused') {
+    return resultOf(db, studentId, order.id, 'pending', true);
+  }
+  if (prep.kind === 'existing') {
+    return settleExisting(db, studentId, order, prep.attempt, intent, gateway);
+  }
+
+  /* 走到这里才是真正「这一次扣款」，且整个订单同时只有这一条尝试会进来 */
+  await db.query(
+    `update payment_attempts set gateway_calls = gateway_calls + 1 where id = $1`,
+    [prep.attempt.id]);
+  const res = await gateway.charge(intent);
+  return applyChargeResult(db, studentId, order, prep.attempt, res);
+}
+
+/** 本 token 已有尝试：已出结果就返回；还在确认中就是「查询原支付」 */
+async function settleExisting(
+  db: Db, studentId: string, order: any, attempt: any, intent: ChargeIntent, gateway: PaymentGateway
+): Promise<PayResult> {
+  if (attempt.status === 'succeeded') {
+    return resultOf(db, studentId, order.id, 'already-paid');
+  }
+  if (attempt.status === 'failed') {
+    return resultOf(db, studentId, order.id, 'failed');
+  }
+
+  await db.query(
+    `update payment_attempts set gateway_queries = gateway_queries + 1 where id = $1`,
+    [attempt.id]);
+  const res = await gateway.query(intent);
+  return applyChargeResult(db, studentId, order, attempt, res);
 }
 
 /* ---------------- 演示数据操作（仅供验收，不含权限体系） ---------------- */

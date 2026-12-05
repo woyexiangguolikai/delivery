@@ -6,7 +6,12 @@
 (function (g) {
   var Q = new URLSearchParams(location.search);
   var no = Q.get('no') || '';
-  var S = { phase: 'boot', order: null, error: null, session: null, demoEnabled: false };
+  var S = {
+    phase: 'boot', order: null, error: null,
+    session: null, demoEnabled: false,
+    payments: null,     // 本单的支付尝试与有效流水
+    paying: false       // 正在提交，防连点
+  };
 
   var $ = UI.$, esc = UI.esc, money = Api.money;
 
@@ -34,6 +39,13 @@
     try {
       var r = await Api.call('/api/orders/' + encodeURIComponent(no));
       S.order = r.order; S.error = null; S.phase = 'ready';
+      S.payments = null;
+      if (r.order.status === 'pending_payment') {
+        /* 支付记录单独取：页面靠它区分「待支付 / 确认中 / 失败可重试 / 已支付」 */
+        S.payments = await Api.call('/api/orders/' + encodeURIComponent(no) + '/payments')
+          .then(function (x) { return x.payment; })
+          .catch(function () { return null; });
+      }
     } catch (e) {
       S.order = null; S.error = e;
       S.phase = (e.status === 401) ? 'no-session' : 'error';
@@ -41,6 +53,76 @@
     render();
   }
   function retry() { load(); }
+
+  function statusText(s) {
+    return ({
+      pending_payment: '待支付',
+      pending_acceptance: '已支付 · 待商家接单',
+      paid: '已支付',
+      cancelled: '已取消'
+    })[s] || s;
+  }
+
+  /* ---------------- 模拟支付 ----------------
+   * 金额不由页面决定：请求里只有 clientToken，服务端按订单快照算。
+   * token 按「订单 + 这一次尝试」生成，双击与超时重试复用同一个；
+   * 成功或失败后清掉，下一次重试就是新的尝试。
+   */
+  function payTokenKey() { return 'dshPayToken:' + no; }
+  function payToken() {
+    try {
+      var t = sessionStorage.getItem(payTokenKey());
+      if (t) return t;
+      var nt = 'pay-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+      sessionStorage.setItem(payTokenKey(), nt);
+      return nt;
+    } catch (e) {
+      return 'pay-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    }
+  }
+  function clearPayToken() {
+    try { sessionStorage.removeItem(payTokenKey()); } catch (e) {}
+  }
+  function lastAttempt() {
+    var list = (S.payments && S.payments.attempts) || [];
+    return list.length ? list[list.length - 1] : null;
+  }
+
+  async function pay(reuseToken) {
+    if (S.paying) return;
+    var token = reuseToken && lastAttempt() ? lastAttempt().clientToken : payToken();
+    S.paying = true;
+    render();
+    try {
+      var r = await Api.post('/api/orders/' + encodeURIComponent(no) + '/pay', { clientToken: token });
+      S.order = r.order;
+      S.payments = r.payment;
+      if (r.outcome !== 'pending') clearPayToken();
+      if (r.outcome === 'succeeded' || r.outcome === 'already-paid') {
+        UI.toast('支付成功，订单已进入待商家接单');
+      } else if (r.outcome === 'failed') {
+        UI.toast('支付失败，可以重试');
+      } else {
+        UI.toast('支付结果未知，请查询');
+      }
+    } catch (e) {
+      UI.toast(e.message || '支付请求失败');
+    } finally {
+      S.paying = false;
+      render();
+    }
+  }
+
+  async function queryPayments() {
+    try {
+      var r = await Api.call('/api/orders/' + encodeURIComponent(no) + '/payments');
+      S.payments = r.payment;
+      if (r.payment.transaction) clearPayToken();
+      await load();
+    } catch (e) {
+      UI.toast(e.message || '查询失败');
+    }
+  }
 
   function clock(iso) {
     var d = new Date(iso);
@@ -113,10 +195,12 @@
     var pending = o.status === 'pending_payment';
 
     return '<div class="order-hero" id="order-hero" data-status="' + esc(o.status) + '">' +
-        '<div class="st">' + (pending ? '待支付' : o.status) + '</div>' +
+        '<div class="st">' + esc(statusText(o.status)) + '</div>' +
         '<p>' + (pending
-          ? '订单已创建，价格已锁定。支付通道留到后续 Issue，现在不用付款。'
-          : '订单状态：' + esc(o.status)) + '</p>' +
+          ? '订单已创建，金额按下单快照锁定。'
+          : (o.status === 'pending_acceptance'
+            ? '支付已完成，等待商家接单。'
+            : '订单状态：' + esc(statusText(o.status)))) + '</p>' +
         '<div class="no mono" id="order-no">' + esc(o.no) + '</div>' +
         '<div class="at">' + esc(clock(o.createdAt)) + ' 下单</div>' +
       '</div>' +
@@ -148,15 +232,70 @@
         '<p class="note">订单金额是下单时的快照，之后菜单改价、换楼或服务重启都不影响这一单。</p>' +
       '</div>' +
 
+      payBoxHTML(o) +
+
       '<p class="small muted" style="margin:16px 2px;line-height:1.7">' +
-        '本页只读。当前会话：<span class="mono">' + esc(S.session ? S.session.studentId : '—') + '</span>' +
+        '当前会话：<span class="mono">' + esc(S.session ? S.session.studentId : '—') + '</span>' +
         '（换一个会话打开这个订单号会被服务端拒绝）。</p>';
+  }
+
+  /* 支付模块：四种可见状态 —— 待支付 / 确认中 / 失败可重试 / 已支付 */
+  function payBoxHTML(o) {
+    var paid = o.status === 'pending_acceptance' || o.status === 'paid';
+    var p = S.payments || { attempts: [], transaction: null };
+    var last = p.attempts.length ? p.attempts[p.attempts.length - 1] : null;
+
+    if (paid) {
+      return '<div class="paybox paid" id="pay-box" data-state="paid">' +
+        '<b>已支付 · 待商家接单</b>' +
+        '<p>实付 ' + money(o.amounts.totalCents) + '（下单快照金额）' +
+          (p.transaction ? '，流水 ' + esc(p.transaction.txnNo) : '') + '</p>' +
+        '<p class="small muted">商家接单、分账、退款与骑手工资不在本轮范围。</p>' +
+        '</div>';
+    }
+
+    if (!S.demoEnabled) {
+      return '<div class="paybox" id="pay-box" data-state="unavailable">' +
+        '<b>模拟支付不可用</b>' +
+        '<p>当前不是本机演示模式，不能发起模拟资金操作。</p></div>';
+    }
+
+    if (S.paying) {
+      return '<div class="paybox waiting" id="pay-box" data-state="confirming">' +
+        '<b>支付结果确认中</b><p>正在向服务端确认这一笔，请不要重复付款。</p></div>';
+    }
+
+    if (last && last.status === 'processing') {
+      return '<div class="paybox waiting" id="pay-box" data-state="confirming">' +
+        '<b>支付结果确认中</b>' +
+        '<p>上次提交没有拿到结果。先查询原尝试，确认没有再重付。</p>' +
+        '<div class="payacts">' +
+          '<button class="btn btn--signal" id="pay-query" onclick="queryPayments()">查询结果</button>' +
+          '<button class="btn btn--ghost" id="pay-resubmit" onclick="pay(true)">重新提交本次尝试</button>' +
+        '</div></div>';
+    }
+
+    if (last && last.status === 'failed') {
+      return '<div class="paybox failed" id="pay-box" data-state="failed">' +
+        '<b>支付失败，可以重试</b>' +
+        '<p>' + esc(last.failureMessage || '渠道拒绝了这次支付') +
+          '（失败记录已保留，重试会开一次新的尝试）</p>' +
+        '<button class="btn btn--signal" id="pay-retry" onclick="pay(false)">重新支付 ' +
+          money(o.amounts.totalCents) + '</button></div>';
+    }
+
+    return '<div class="paybox" id="pay-box" data-state="pending">' +
+      '<b>待支付 ' + money(o.amounts.totalCents) + '</b>' +
+      '<p>金额取自下单时的订单快照，不按当前菜单重新计价。</p>' +
+      '<button class="btn btn--signal" id="pay-btn" onclick="pay(false)">模拟支付</button>' +
+      '<p class="small muted">这是本机模拟支付，不接真实支付渠道，不产生真实扣款。</p></div>';
   }
 
   function goHome() { location.href = '/'; }
 
   $('#status').innerHTML = UI.statusHTML();
   g.retry = retry; g.goHome = goHome; g.pickIdentity = pickIdentity;
+  g.pay = pay; g.queryPayments = queryPayments;
 
   (async function boot() {
     await loadSession();

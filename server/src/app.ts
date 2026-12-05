@@ -298,6 +298,38 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     res.json({ order: await repo.getOrder(db, sess.studentId, need(req.params.no, 'no')) });
   }));
 
+  /* ---------------- 本地模拟支付 ----------------
+   * 资金操作只在「显式开启的本机演示模式」可用：默认模式与生产模式
+     直接 403（即使生产误设 DEMO_OPS=1，resolveMode 也不会让 demoEnabled 为真）。
+     金额只取订单快照，请求里带 amountCents 也不看。 */
+
+  app.post('/api/orders/:no/pay', demoGate, wrap(async (req, res) => {
+    const sess = await requireSession(req);
+    const no = need(req.params.no, 'no');
+
+    const clientToken = need(req.body?.clientToken, 'clientToken');
+    if (clientToken.length < 8 || clientToken.length > 64) {
+      throw bad('BAD_PARAM', 'clientToken 长度需在 8–64 之间');
+    }
+
+    /* 演示用：让渠道稳定地成功 / 失败 / 返回未知。生产里这个入口根本进不来。 */
+    const simulate = req.body?.simulate;
+    if (simulate !== undefined && !['success', 'failure', 'pending'].includes(simulate)) {
+      throw bad('BAD_PARAM', 'simulate 只能是 success / failure / pending');
+    }
+
+    const r = await repo.payOrder(db, sess.studentId, no, { clientToken, simulate });
+    res.status(200).json({
+      payment: r.payment, order: r.order, outcome: r.outcome, reused: r.reused
+    });
+  }));
+
+  /* 支付记录：只读，只给本人。用于「结果未知时先查原尝试」。 */
+  app.get('/api/orders/:no/payments', wrap(async (req, res) => {
+    const sess = await requireSession(req);
+    res.json({ payment: await repo.paymentsOf(db, sess.studentId, need(req.params.no, 'no')) });
+  }));
+
   /* ---------------- 演示接口（默认关闭） ---------------- */
 
   app.get('/api/demo/overview', demoGate, wrap(async (_req, res) => {
