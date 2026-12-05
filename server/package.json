@@ -1,0 +1,29 @@
+{
+  "name": "dsh-campus-server",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "description": "校园外卖 · 按楼栋查询门店与菜单（Issue #6）",
+  "scripts": {
+    "db:migrate": "tsx src/migrate.ts",
+    "db:seed": "tsx src/seed.ts",
+    "db:reset": "tsx src/reset.ts",
+    "start": "tsx src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx tests/integration.test.ts",
+    "test:page": "node tests/page.mjs",
+    "test:startup": "tsx tests/startup.test.ts"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "express": "^4.22.3",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.25",
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

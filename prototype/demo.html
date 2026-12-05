@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>四端联动走查台 · #0186</title>
+<link rel="stylesheet" href="assets/tokens.css">
+<style>
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--page);color:var(--ink-1);font-size:13px;line-height:1.6}
+  .top{
+    position:sticky;top:0;z-index:30;
+    background:rgba(241,228,215,.96);border-bottom:1px solid var(--border-2);
+    padding:12px 22px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+  }
+  .top h1{font-size:15px;font-weight:750;letter-spacing:-.01em}
+  .top .meta{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+  .stepctl{margin-left:auto;display:flex;align-items:center;gap:8px}
+  .stepctl .n{font-family:var(--mono);font-size:12px;color:var(--ink-2)}
+  .stepctl .n b{font-size:16px;color:var(--ink-1);font-weight:600}
+
+  .wrap{display:grid;grid-template-columns:268px minmax(0,1fr);gap:18px;padding:18px 22px 40px;align-items:start}
+  .side{position:sticky;top:70px;display:flex;flex-direction:column;gap:14px}
+  .card{background:var(--bg);border:1px solid var(--border);border-radius:13px;box-shadow:var(--shadow)}
+  .card h2{font-size:11px;letter-spacing:.1em;color:var(--ink-3);font-weight:650;padding:12px 14px;border-bottom:1px solid var(--border)}
+  .steps{display:flex;flex-direction:column;padding:6px}
+  .steps button{
+    display:grid;grid-template-columns:20px 1fr;gap:8px;text-align:left;
+    padding:7px 8px;border-radius:8px;font:inherit;color:var(--ink-2);font-size:12px;line-height:1.45;
+  }
+  .steps button .i{font-family:var(--mono);font-size:10.5px;color:var(--ink-3);padding-top:1px}
+  .steps button:hover{background:var(--inset)}
+  .steps button.on{background:var(--ink-1);color:var(--on-ink)}
+  .steps button.on .i{color:rgba(var(--light-rgb),.6)}
+  .segmini{display:inline-flex;background:var(--inset);border-radius:7px;padding:2px;gap:2px}
+  .segmini button{height:22px;padding:0 7px;border-radius:5px;font-size:10.5px;font-weight:650;color:var(--ink-3)}
+  .segmini button.on{background:var(--ink-1);color:var(--on-ink)}
+  .steps button.done .i{color:var(--jade)}
+  .steps button.on.done .i{color:var(--n-jade,#8FBE94)}
+
+  .scen{display:flex;flex-wrap:wrap;gap:6px;padding:10px 12px 12px}
+  .scen button{
+    font-size:11.5px;font-weight:600;padding:5px 9px;border-radius:7px;
+    border:1px solid var(--border-2);color:var(--ink-2);background:transparent;
+  }
+  .scen button.on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+  .scen button:hover:not(.on){background:var(--inset)}
+
+  .main{min-width:0}
+  .phones{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .ph{background:var(--bg);border:1px solid var(--border);border-radius:13px;overflow:hidden;box-shadow:var(--shadow)}
+  .ph .h{display:flex;align-items:center;gap:7px;padding:9px 12px;border-bottom:1px solid var(--border);font-size:12px;font-weight:650}
+  .ph .h .tag{margin-left:auto}
+  .ph .frame{position:relative;height:566px;background:var(--paper)}
+  .ph iframe{width:390px;height:844px;border:0;transform:scale(.67);transform-origin:0 0}
+  .ph .note{padding:9px 12px;font-size:11.5px;color:var(--ink-3);line-height:1.55;border-top:1px solid var(--border);min-height:52px}
+
+  .desk{margin-top:14px;background:var(--bg);border:1px solid var(--border);border-radius:13px;overflow:hidden;box-shadow:var(--shadow)}
+  .desk .h{display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid var(--border);font-size:12px;font-weight:650}
+  .desk .frame{height:548px;overflow:hidden;background:var(--bg)}
+  .desk iframe{width:1440px;height:900px;border:0;transform:scale(.6);transform-origin:0 0}
+  .desk .note{padding:9px 12px;font-size:11.5px;color:var(--ink-3);border-top:1px solid var(--border)}
+
+  .tag{display:inline-flex;align-items:center;height:19px;padding:0 7px;border-radius:99px;font-size:10.5px;font-weight:650;letter-spacing:.02em;background:var(--inset);color:var(--ink-2)}
+  .tag--jade{background:var(--jade-soft);color:var(--jade)}
+  .tag--signal{background:var(--accent-soft);color:var(--accent-deep)}
+  .tag--ox{background:var(--ox-soft);color:var(--ox)}
+  .tag--warn{background:var(--amber-soft);color:var(--amber)}
+
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:34px;padding:0 12px;border-radius:9px;
+    font:inherit;font-size:12px;font-weight:650;border:1px solid transparent;cursor:pointer}
+  .btn--ink{background:var(--ink-1);color:var(--on-ink)}
+  .btn--ghost{background:transparent;border-color:var(--border-2);color:var(--ink-1)}
+  .btn--signal{background:var(--accent);color:var(--on-accent)}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+
+  .legend{display:flex;gap:14px;padding:10px 14px 12px;font-size:11px;color:var(--ink-3);flex-wrap:wrap}
+  .legend i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px;vertical-align:1px}
+
+  @media (max-width:1180px){
+    .wrap{grid-template-columns:1fr}
+    .side{position:static;flex-direction:row;flex-wrap:wrap}
+    .side .card{flex:1;min-width:260px}
+  }
+</style>
+</head>
+<body>
+
+<div class="top">
+  <div>
+    <h1>四端联动走查 · 同一笔订单</h1>
+    <div class="meta">A7-1202-0186 · 湘味小炒 → 3 号楼架空层驿站 → 7 号楼 2 单元</div>
+  </div>
+  <div class="stepctl">
+    <button class="btn btn--ghost" onclick="prevStep()">上一步</button>
+    <span class="n">第 <b id="sn">0</b> / 共 10 步</span>
+    <button class="btn btn--signal" onclick="nextStep()">下一步</button>
+    <button class="btn btn--ghost" onclick="resetAll()">重置</button>
+  </div>
+</div>
+
+<div class="wrap">
+  <aside class="side">
+    <div class="card">
+      <h2>演示脚本</h2>
+      <div class="steps" id="steps"></div>
+    </div>
+    <div class="card">
+      <h2>异常场景</h2>
+      <div class="scen" id="scen"></div>
+      <div class="legend">
+        <span><i style="background:var(--accent)"></i>当前场景</span>
+        <span><i style="background:var(--border-2)"></i>未启用</span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>怎么读这个页面</h2>
+      <div style="padding:10px 14px 13px;font-size:11.5px;color:var(--ink-3);line-height:1.7">
+        四个画面都读同一份状态。你在这里点下一步，或者直接在任一画面里操作，其他三端会在一秒内跟着变。
+      </div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <div class="phones">
+      <div class="ph">
+        <div class="h">学生 · 订单<span class="tag" id="t-stu">配送中</span></div>
+        <div class="frame"><iframe id="f-stu" src="app/student.html#/order" title="学生端"></iframe></div>
+        <div class="note" id="n-stu"></div>
+      </div>
+      <div class="ph">
+        <div class="h">商家 · 接单<span class="tag" id="t-mer">待接单</span></div>
+        <div class="frame"><iframe id="f-mer" src="app/merchant.html#/desk" title="商家端"></iframe></div>
+        <div class="note" id="n-mer"></div>
+      </div>
+      <div class="ph">
+        <div class="h">骑手 · 进行中<span class="segmini" style="margin-left:auto"><button class="on" id="ridA" onclick="setRider('A')">兼职 A</button><button id="ridB" onclick="setRider('B')">全职 B</button></span><span class="tag" id="t-rid" style="margin-left:6px">一段</span></div>
+        <div class="frame"><iframe id="f-rid" src="app/rider.html#/task" title="骑手端"></iframe></div>
+        <div class="note" id="n-rid"></div>
+      </div>
+    </div>
+
+    <div class="desk">
+      <div class="h">站长 · 订单与财务<span class="tag" id="t-adm">汇总状态</span></div>
+      <div class="frame"><iframe id="f-adm" src="app/admin.html#/orders" title="管理后台"></iframe></div>
+      <div class="note" id="n-adm"></div>
+    </div>
+  </div>
+</div>
+
+<script src="assets/store.js"></script>
+<script>
+var STEPS = [
+  { t: '学生支付完成', stu: '等待商家接单。金额、规格、交付点已经存成快照。', mer: '待接 1，倒计时开始。', rid: '大厅没有任务。', adm: '订单进入待接单，超时会计入异常。' },
+  { t: '商家接单', stu: '状态变成「商家制作中」。', mer: '移动到制作中，小票可打印。', rid: '仍在等出餐。', adm: '待接单 → 制作中。' },
+  { t: '商家出餐', stu: '「已出餐，等待取餐」。', mer: '进入待取，打印状态可见（含失败重试）。', rid: '大厅出现一段任务，计件 ¥2。', adm: '履约进度记录出餐时间。' },
+  { t: '兼职 A 抢一段', stu: '状态不变，仍是已出餐。', mer: '待取，等骑手来拿。', rid: 'A 的任务：去商家取餐。', adm: '负责人变为李佳。' },
+  { t: 'A 确认取餐', stu: '开始「配送中」。之后不再新增节点。', mer: '已交接，接单台不再显示。', rid: '下一步：到 3 号楼架空层驿站入站。', adm: '汇总状态配送中。' },
+  { t: 'A 确认入站', stu: '仍是「配送中」。', mer: '无变化。', rid: '一段完成；大厅出现唯一一条二段任务。', adm: '后台仍是配送中，看不到段次。' },
+  { t: '全职 B 抢二段', stu: '仍是「配送中」。', mer: '无变化。', rid: 'B 的任务：到驿站凭标识取走。', adm: '负责人变为王明远。' },
+  { t: 'B 确认出站', stu: '仍是「配送中」。', mer: '无变化。', rid: '下一步：送到 7 号楼 2 单元。', adm: '金额不变。' },
+  { t: 'B 确认送达', stu: '变成「已送达」。', mer: '订单完成。', rid: 'A 入站完成（¥2），B 送达后二段工作量 +1。', adm: '可结算，分账待触发。' },
+  { t: '学生确认取餐 + 站长对账', stu: '变成「已取餐」。', mer: '账单按原单可查。', rid: 'A 一段 ¥2.00；B 工作量 +1。', adm: '薪酬与对账能对上这一单。' }
+];
+var SCEN = [
+  ['none', '正常流程'],
+  ['soldout', '付款前售罄'],
+  ['seg2taken', '二段已被抢'],
+  ['refund', '部分退款处理中'],
+  ['emptybill', '空账单']
+];
+
+/* 走查台只看演示订单：没有订单就先载入预置的 36 元那一单，不让四端一起空白 */
+if (!Store.hasOrder(Store.get())) Store.goto(0);
+
+function cur() { return Store.get(); }
+
+function paint() {
+  var s = cur();
+  UI_sn(s.step);
+  document.getElementById('sn').textContent = s.step;
+  document.getElementById('steps').innerHTML = STEPS.map(function (x, i) {
+    return '<button class="' + (i === s.step ? 'on' : '') + (i < s.step ? ' done' : '') + '" onclick="gotoStep(' + i + ')">' +
+      '<span class="i">' + String(i).padStart(2, '0') + '</span><span>' + x.t + '</span></button>';
+  }).join('');
+  document.getElementById('scen').innerHTML = SCEN.map(function (x) {
+    return '<button class="' + (s.scenario === x[0] ? 'on' : '') + '" onclick="setScen(\'' + x[0] + '\')">' + x[1] + '</button>';
+  }).join('');
+
+  var d = STEPS[s.step];
+  document.getElementById('n-stu').textContent = d.stu;
+  document.getElementById('n-mer').textContent = d.mer;
+  document.getElementById('n-rid').textContent = d.rid;
+  document.getElementById('n-adm').textContent = d.adm;
+
+  var O = Store.current(s);
+  var st = Store.studentState(s);
+  setTag('t-stu', st.label, st.key === 'ship' ? 'signal' : (st.key === 'done' || st.key === 'got' ? 'jade' : ''));
+  var ms = { paid: ['待接单', 'warn'], accepted: ['制作中', 'jade'], ready: ['待取', 'jade'], seg1Claimed: ['待取', 'jade'], picked: ['已交接', ''], atStation: ['已交接', ''], seg2Claimed: ['已交接', ''], seg2Picked: ['已交接', ''], delivered: ['已完成', 'jade'], received: ['已完成', 'jade'], rejected: ['已拒单', 'ox'] }[O ? O.status : 'none'] || ['—', ''];
+  setTag('t-mer', ms[0], ms[1]);
+  var rt = Store.riderTask(s);
+  setTag('t-rid', rt ? (rt.kind === 'seg1' ? '一段' : '二段') : '空闲', rt && rt.state === 'open' ? 'signal' : '');
+  var rf = (O && O.refunds) || [];
+  var liveRf = rf.filter(function (r) { return r.state === 'pending' || r.state === 'processing'; }).length;
+  setTag('t-adm', liveRf ? '有售后' : '汇总状态', liveRf ? 'ox' : '');
+}
+function setTag(id, txt, kind) {
+  var el = document.getElementById(id);
+  el.textContent = txt;
+  el.className = 'tag' + (kind ? ' tag--' + kind : '');
+}
+function UI_sn(n) {}
+
+function setRider(w){document.getElementById('f-rid').src='app/rider.html?me='+w+'#/task';document.getElementById('ridA').className=w==='A'?'on':'';document.getElementById('ridB').className=w==='B'?'on':'';}
+function gotoStep(n) { Store.goto(n); paint(); }
+function nextStep() { var s = cur(); if (s.step < 9) { Store.goto(s.step + 1); paint(); } }
+function prevStep() { var s = cur(); if (s.step > 0) { Store.goto(s.step - 1); paint(); } }
+function resetAll() { Store.goto(0); paint(); }
+function setScen(x) { Store.setScenario(x); paint(); }
+
+Store.on(paint);
+paint();
+</script>
+</body>
+</html>

@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#F1E4D7">
+<title>商家端 · 湘味小炒</title>
+<link rel="stylesheet" href="../assets/tokens.css">
+<link rel="stylesheet" href="../assets/app.css">
+<style>
+  .hd{padding:2px 0 0;display:flex;align-items:flex-start;gap:10px}
+  .hd h1{font-size:19px;font-weight:800;letter-spacing:-.02em;line-height:1.25}
+  .hd h1 span{font-size:12px;font-weight:500;color:var(--ink-3);margin-left:5px}
+  .hd .m{display:flex;align-items:center;gap:7px;margin-top:6px;font-size:11.5px;color:var(--ink-3);flex-wrap:wrap}
+  .bell{position:relative;width:40px;height:40px;border-radius:50%;border:1px solid var(--border);background:var(--bg);display:grid;place-items:center;color:var(--ink-2);flex:none}
+  .bell::after{content:"";position:absolute;top:8px;right:9px;width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--bg)}
+  .seg{height:40px;padding:3px;display:grid;grid-template-columns:repeat(3,1fr);gap:3px;background:var(--inset);border:1px solid var(--border);border-radius:11px;margin-top:12px}
+  .seg button{border-radius:9px;font-size:12.5px;font-weight:600;color:var(--ink-2);display:flex;align-items:center;justify-content:center;gap:5px}
+  .seg button b{font-family:var(--mono);font-size:11.5px;color:var(--ink-3);font-weight:500}
+  .seg button.on{background:var(--ink-1);color:var(--on-ink);box-shadow:var(--shadow)}
+  .seg button.on b{color:rgba(var(--light-rgb),.75)}
+
+  .tk{position:relative;background:var(--bg);border:1px solid var(--border);border-radius:16px;box-shadow:var(--shadow);overflow:hidden;margin-top:11px}
+  .tk .timer{height:3px;background:rgba(var(--ink-rgb),.12)}
+  .tk .timer i{display:block;height:100%;background:rgba(var(--ink-rgb),.24)}
+  .tk.urgent .timer{background:var(--accent-soft)}
+  .tk.urgent .timer i{background:var(--accent)}
+  .tk .top{display:flex;align-items:center;gap:7px;padding:12px 15px 0}
+  .tk .no{font-family:var(--mono);font-size:14.5px;font-weight:600}
+  .tk .cd{text-align:right;margin-left:auto}
+  .tk .cd b{display:block;font-family:var(--mono);font-size:19px;font-weight:600;color:var(--ink-2);letter-spacing:-.02em}
+  .tk.urgent .cd b{color:var(--accent)}
+  .tk .cd span{display:block;font-size:11px;color:var(--ink-3);margin-top:1px}
+  .tk .items{padding:8px 15px 0}
+  .tk .items div{display:flex;align-items:baseline;gap:8px;padding:4px 0;font-size:13.5px}
+  .tk .items .n{flex:1}
+  .tk .items .n em{font-style:normal;color:var(--ink-3);font-size:11.5px;margin-left:5px}
+  .tk .items .q{font-family:var(--mono);font-size:12.5px;color:var(--ink-2)}
+  .tk .note{margin:8px 15px 0;padding:8px 9px;background:var(--amber-soft);border-radius:8px;display:flex;gap:7px}
+  .tk .note b{font-size:11px;color:var(--amber);font-weight:700;flex:none;padding-top:1px}
+  .tk .note p{font-size:11.5px;color:#6B4710;line-height:1.45}
+  .tk .cut{position:relative;height:1px;margin-top:12px;border-top:1px dashed var(--border-2)}
+  .tk .cut::before,.tk .cut::after{content:"";position:absolute;top:-6px;width:12px;height:12px;border-radius:50%;background:var(--paper)}
+  .tk .cut::before{left:-6px}.tk .cut::after{right:-6px}
+  .tk .ft{display:flex;align-items:center;gap:9px;padding:10px 15px 12px}
+  .tk .sum{flex:1;min-width:0;font-size:11px;color:var(--ink-3)}
+  .tk .sum b{display:block;font-family:var(--mono);font-size:14.5px;color:var(--ink-1);font-weight:600;margin-top:2px}
+
+  .mrow{background:var(--bg);border:1px solid var(--border);border-radius:13px;padding:12px 14px;margin-top:9px}
+  .mrow .l{display:flex;align-items:center;gap:9px}
+  .mrow .l .mono{font-size:13.5px;font-weight:600}
+  .mrow .l .m{flex:1;font-size:11px;color:var(--ink-3)}
+  .mrow .t{display:flex;align-items:center;gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border);font-size:11px;color:var(--ink-3)}
+  .mrow .t .fail{color:var(--ox);font-weight:650;display:inline-flex;align-items:center;gap:4px}
+  .mrow .t .link{margin-left:auto;font-size:11.5px;font-weight:650;color:var(--ink-1);border-bottom:1px solid var(--border-2);padding-bottom:1px}
+  .sw{display:flex;align-items:center;gap:10px;padding:13px 15px}
+  .sw .g{flex:1}
+  .sw .g b{display:block;font-size:13.5px;font-weight:650}
+  .sw .g span{display:block;font-size:11.5px;color:var(--ink-3);margin-top:2px}
+  .tog{width:44px;height:26px;border-radius:99px;background:var(--border-2);position:relative;flex:none;transition:background .18s}
+  .tog::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:var(--bg);transition:transform .18s}
+  .tog.on{background:var(--jade)}
+  .tog.on::after{transform:translateX(18px)}
+  .dish{display:flex;align-items:center;gap:10px;padding:11px 15px}
+  .dish + .dish{border-top:1px solid var(--border)}
+  .dish .g{flex:1;min-width:0}
+  .dish b{font-size:13.5px;font-weight:650}
+  .dish .s{font-size:11.5px;color:var(--ink-3);margin-top:2px}
+  .dish .p{font-family:var(--mono);font-size:13px;margin-right:8px}
+  .mini{font-size:11px;font-weight:650;padding:4px 8px;border-radius:6px;border:1px solid var(--border-2);color:var(--ink-2)}
+  .mini.on{color:var(--ox);border-color:rgba(122,30,22,.3);background:var(--ox-soft)}
+  .money-row{display:flex;justify-content:space-between;padding:9px 0;font-size:12.5px;color:var(--ink-2)}
+  .money-row b{font-family:var(--mono);font-weight:500;color:var(--ink-1)}
+  .money-total{display:flex;justify-content:space-between;align-items:flex-end;padding:13px 0 2px;border-top:1px solid var(--border);margin-top:4px}
+  .money-total .v{font-family:var(--mono);font-size:26px;font-weight:600;letter-spacing:-.03em}
+  .editfield{margin:10px 0}
+  .editfield label{display:block;font-size:11px;color:var(--ink-3);margin-bottom:5px}
+  .editfield input{width:100%;height:38px;border:1px solid var(--border-2);border-radius:9px;background:var(--bg);padding:0 10px;font:inherit;font-size:13px}
+  .rfrow{display:flex;align-items:center;gap:9px;padding:12px 16px;border-bottom:1px solid var(--border)}
+  .rfrow .g{flex:1;min-width:0}
+  .rfrow b{font-size:13px;font-weight:650}
+  .rfrow .s{font-size:11px;color:var(--ink-3);margin-top:3px;line-height:1.45}
+</style>
+</head>
+<body class="app-body">
+<div class="app" id="app">
+  <div id="sb"></div>
+  <header id="bar"></header>
+  <main class="page" id="page"></main>
+  <nav class="tabbar" id="tabs"></nav>
+  <div id="bottom"></div>
+  <div class="scrim" id="scrim" onclick="UI.closeSheet()"></div>
+  <div class="sheet" id="sheet"></div>
+</div>
+<script src="../assets/store.js"></script>
+<script src="../assets/ui.js"></script>
+<script>
+var S, T, O, local = { seg: null, printTry: 0, billDay: 0, rejectNo: null };
+/* 演示里这家店只卖湘味小炒的单；别的店的单不该出现在这个商家的工作台上 */
+var MYSHOP = 'xiang';
+
+function route() { return (location.hash || '#/desk').slice(2).split('?')[0].split('/')[0] || 'desk'; }
+function qno() {
+  var h = location.hash || '', i = h.indexOf('?');
+  if (i < 0) return null;
+  var m = h.slice(i + 1).match(/(?:^|&)no=([^&]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
+function render() {
+  S = Store.get();
+  var want = qno();
+  if (want) Store.focus(want);
+  O = Store.current(S);
+  T = Store.totals(S);
+  var r = route();
+  var tabs = [['desk', '接单', 'list'], ['menu', '菜单', 'store'], ['after', '售后', 'headset'], ['bill', '账单', 'wallet']];
+  UI.$('#sb').innerHTML = UI.statusHTML();
+  UI.$('#tabs').innerHTML = tabs.map(function (t) {
+    return '<a href="#/' + t[0] + '" class="' + (r === t[0] ? 'on' : '') + '"><span class="wrap">' + UI.ic(t[2], 21) + t[1] + '</span></a>';
+  }).join('');
+  ({ desk: vDesk, menu: vMenu, after: vAfter, bill: vBill }[r] || vDesk)();
+}
+
+/* 本店订单：按支付顺序。每张卡都带自己的单号，操作只落在这一单上。 */
+function myOrders() {
+  return Store.ordersOf(S).filter(function (o) { return o.shopId === MYSHOP; });
+}
+function segOf(o) {
+  var st = o.status;
+  if (st === 'paid') return 'wait';
+  if (st === 'accepted') return 'cook';
+  if (st === 'ready' || st === 'seg1Claimed') return 'take';
+  return null;
+}
+
+/* ---------------- 接单工作台 ---------------- */
+function vDesk() {
+  UI.$('#bar').innerHTML = '';
+  var list = myOrders();
+  var counts = { wait: 0, cook: 0, take: 0 };
+  list.forEach(function (o) { var k = segOf(o); if (k) counts[k] += 1; });
+  var seg = local.seg || (counts.wait ? 'wait' : counts.cook ? 'cook' : counts.take ? 'take' : 'wait');
+  var cards = list.filter(function (o) { return segOf(o) === seg; });
+  var openNow = Store.isOpen(MYSHOP, S);
+
+  UI.$('#page').innerHTML =
+    '<div class="hd"><div style="flex:1"><h1>湘味小炒<span>云栖店</span></h1>' +
+      '<div class="m"><span style="display:inline-flex;align-items:center;gap:5px;color:' + (openNow ? 'var(--jade)' : 'var(--ink-3)') + ';font-weight:650">' +
+      '<span class="dot"></span>' + (openNow ? '营业中' : '已暂停接单') + '</span><span>·</span>' +
+      '<span>待接 ' + counts.wait + ' · 制作中 ' + counts.cook + ' · 待取 ' + counts.take + '</span></div></div>' +
+      '<button class="bell" onclick="UI.toast(\'演示：新单铃声已开启\')">' + UI.ic('bell', 19) + '</button></div>' +
+    (openNow ? '' : '<div class="closedbar" style="margin:12px 0 0">' + UI.ic('ban', 16) +
+      '<span>已暂停接单：学生端这家店不计入可送，已加购的餐品保留，恢复后可直接继续。</span></div>') +
+    '<div class="seg">' +
+      ['wait:待接', 'cook:制作中', 'take:待取'].map(function (x) {
+        var k = x.split(':')[0];
+        return '<button class="' + (seg === k ? 'on' : '') + '" onclick="local.seg=\'' + k + '\';render()">' + x.split(':')[1] + ' <b>' + counts[k] + '</b></button>';
+      }).join('') + '</div>' +
+
+    (cards.length
+      ? cards.map(function (o) {
+          var t = Store.totals(S, o.no);
+          return seg === 'wait' ? cardWait(o, t) : seg === 'cook' ? cardCook(o, t) : cardTake(o, t);
+        }).join('')
+      : emptyBox(seg === 'wait' ? '没有待接的单' : seg === 'cook' ? '没有制作中的单' : '没有待取的单',
+          seg === 'wait' ? '新单会响铃并出现在这里，不同单号会并排列出。' : seg === 'cook' ? '接单后会进入这一段。' : '出餐后骑手会来取。')) +
+    (counts.wait + counts.cook + counts.take ? '' : '<p class="small muted" style="margin:14px 0;line-height:1.7">本店已经没有在接单台上的单：都已交接给骑手。</p>');
+  UI.$('#bottom').innerHTML = '';
+}
+
+/* 每张卡都吃自己那一单的金额（t）和单号（o.no）：
+   接单、出餐、打印、拒单都带单号，两单同时在台上也不会互相串。 */
+function cardWait(o, t) {
+  return '<article class="tk urgent"><div class="timer"><i style="width:42%"></i></div>' +
+    '<div class="top"><span class="no">#' + o.no.slice(-4) + '</span><span class="tag">新单</span>' +
+    '<span class="cd"><b id="cd-' + o.no + '">00:52</b><span>接单剩余</span></span></div>' +
+    '<div class="items">' + t.items.map(function (i) {
+      return '<div><span class="n">' + i.name + (i.spec ? '<em>' + i.spec + '</em>' : '') + '</span><span class="q">×' + i.qty + '</span></div>';
+    }).join('') + '</div>' +
+    '<div class="note"><b>备注</b><p>' + UI.esc(o.note) + '</p></div>' +
+    '<div class="cut"></div>' +
+    '<div class="ft"><div class="sum">' + o.no + ' · ' + t.items.reduce(function (a, b) { return a + b.qty; }, 0) + ' 件<b>实付 ' + UI.money(t.total) + '</b></div>' +
+    '<button class="btn btn--sm btn--danger" id="rej-' + o.no + '" onclick="rejectSheet(\'' + o.no + '\')">拒单</button>' +
+    '<button class="btn btn--sm btn--signal" id="acc-' + o.no + '" onclick="Store.accept(\'' + o.no + '\');local.seg=null;UI.toast(\'已接单 ' + o.no.slice(-4) + '\')">接单</button></div></article>';
+}
+function cardCook(o, t) {
+  var fail = o.print === 'fail';
+  return '<article class="tk"><div class="timer"><i style="width:64%"></i></div>' +
+    '<div class="top"><span class="no">#' + o.no.slice(-4) + '</span><span class="tag tag--jade">制作中</span>' +
+    '<span class="cd"><b>' + UI.hhmm(o.acceptedOff) + '</b><span>接单时间</span></span></div>' +
+    '<div class="items">' + t.items.map(function (i) {
+      return '<div><span class="n">' + i.name + (i.spec ? '<em>' + i.spec + '</em>' : '') + '</span><span class="q">×' + i.qty + '</span></div>';
+    }).join('') + '</div>' +
+    '<div class="note"><b>备注</b><p>' + UI.esc(o.note) + '</p></div>' +
+    '<div class="cut"></div>' +
+    '<div class="ft"><div class="sum">小票<b>' + (fail ? '打印失败' : '已打印 ' + UI.hhmm(o.acceptedOff)) + '</b></div>' +
+    '<button class="btn btn--sm btn--ghost" onclick="doPrint(\'' + o.no + '\')">' + (fail ? '重试打印' : '补打') + '</button>' +
+    '<button class="btn btn--sm btn--ink" id="cook-' + o.no + '" onclick="Store.cook(\'' + o.no + '\');local.seg=null;UI.toast(\'已出餐，等待骑手\')">出餐</button></div></article>';
+}
+function cardTake(o, t) {
+  return '<article class="tk"><div class="timer"><i style="width:100%;background:var(--jade)"></i></div>' +
+    '<div class="top"><span class="no">#' + o.no.slice(-4) + '</span><span class="tag tag--jade">待取</span>' +
+    '<span class="cd"><b>' + UI.hhmm(o.cookedOff) + '</b><span>出餐时间</span></span></div>' +
+    '<div class="items">' + t.items.map(function (i) {
+      return '<div><span class="n">' + i.name + (i.spec ? '<em>' + i.spec + '</em>' : '') + '</span><span class="q">×' + i.qty + '</span></div>';
+    }).join('') + '</div>' +
+    '<div class="cut"></div>' +
+    '<div class="ft"><div class="sum">已交接？<b>等骑手取餐</b></div>' +
+    '<button class="btn btn--sm btn--ghost" onclick="doPrint(\'' + o.no + '\')">补打小票</button></div></article>';
+}
+function emptyBox(t, p) {
+  return '<div class="empty">' + UI.ic('receipt', 30) + '<b>' + t + '</b><p>' + p + '</p></div>';
+}
+function doPrint(no) {
+  var o = Store.orderBy(S, no || (O && O.no));
+  if (!o) return;
+  if (o.print === 'fail' || local.printTry === 0) {
+    local.printTry++;
+    Store.print(false, o.no);
+    UI.toast('打印机无响应，小票未出');
+  } else {
+    Store.print(true, o.no);
+    UI.toast('已重新打印，未生成新订单');
+  }
+}
+function rejectSheet(no) {
+  local.rejectNo = no;
+  var reasons = ['菜品售罄', '门店太忙，暂时接不了', '超出配送范围', '地址无法送达'];
+  UI.$('#sheet').innerHTML = '<div class="grab"></div><h3>拒单原因</h3>' +
+    '<p class="lead">只退这一单（' + no + '）。拒单会触发原路退款，并通知学生，此操作不可撤回。</p>' +
+    reasons.map(function (r, i) {
+      return '<button class="opt ' + (i === 0 ? 'on' : '') + '" onclick="doReject(\'' + r + '\')"><span class="rd"></span><span class="oi"><b>' + r + '</b></span></button>';
+    }).join('') +
+    '<button class="btn btn--ghost btn--block" style="margin-top:6px" onclick="UI.closeSheet()">先不拒</button>';
+  UI.openSheet('sheet');
+}
+function doReject(r) {
+  var x = Store.reject(local.rejectNo, r);
+  UI.closeSheet();
+  UI.toast(x.ok ? '已拒单，这一单全额退款处理中' : '这一单现在不能拒单');
+  local.seg = null;
+  render();
+}
+
+/* ---------------- 菜单 ---------------- */
+function vMenu() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>菜单与库存</h1>' +
+    '<button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：新增商品\')">新增</button></div>';
+  var cats = ['招牌', '主食', '汤', '素菜'];
+  var openNow = Store.isOpen('xiang', S);
+  UI.$('#page').innerHTML =
+    '<div class="card" style="margin-top:4px"><div class="sw"><div class="g"><b>营业状态</b><span>' +
+      (openNow ? '正常接单，新单会响铃' : '暂停接单：学生端不再计入可送，购物车保留') + '</span></div>' +
+      '<button class="tog ' + (openNow ? 'on' : '') + '" aria-label="切换营业状态" onclick="toggleOpen()"></button></div></div>' +
+    cats.map(function (c) {
+      var list = S.menu.filter(function (m) { return m.cat === c; });
+      return '<div class="sec-t"><h2>' + c + '</h2><span>' + list.length + ' 个</span></div>' +
+        '<div class="card" style="padding:0">' + list.map(function (m) {
+          return '<div class="dish" id="m-' + m.id + '"><div class="g"><b>' + m.name + '</b>' +
+            '<div class="s">' + (m.spec || '标准份') + ' · 库存 ' + m.stock + '</div></div>' +
+            '<span class="p">' + UI.money(m.price) + '</span>' +
+            '<button class="mini ' + (m.soldOut ? 'on' : '') + '" onclick="Store.soldOut(\'' + m.id + '\',' + !m.soldOut + ')">' + (m.soldOut ? '已售罄' : '在售') + '</button>' +
+            '<button class="mini" style="margin-left:6px" onclick="editDish(\'' + m.id + '\')">编辑</button></div>';
+        }).join('') + '</div>';
+    }).join('') +
+    '<p class="small muted" style="margin:16px 0;line-height:1.7">售罄只影响后续购买，已成交订单仍按付款时的规格与原价展示。改价与改库存同样只作用于之后的新单。</p>';
+  UI.$('#bottom').innerHTML = '';
+}
+
+/* 改价 / 改库存：只写目录与余量，不碰任何已付订单（订单读的是付款时的快照） */
+function editDish(id) {
+  var d = Store.dishOf(id, S);
+  UI.$('#sheet').innerHTML = '<div class="grab"></div><h3>编辑 ' + d.name + '</h3>' +
+    '<p class="lead">改价只影响之后的新单；已付订单按付款时的快照结算，不会被改写。</p>' +
+    '<div class="editfield"><label>单价（元）</label><input id="e-price" type="number" step="0.01" value="' + (d.price / 100).toFixed(2) + '"></div>' +
+    '<div class="editfield"><label>剩余库存（份）</label><input id="e-stock" type="number" step="1" value="' + d.stock + '"></div>' +
+    '<button class="btn btn--ink btn--block" style="margin-top:10px" onclick="saveDish(\'' + id + '\')">保存</button>' +
+    '<button class="btn btn--ghost btn--block" style="margin-top:8px" onclick="UI.closeSheet()">取消</button>';
+  UI.openSheet('sheet');
+}
+function saveDish(id) {
+  var p = parseFloat((UI.$('#e-price') || {}).value);
+  var st = parseInt((UI.$('#e-stock') || {}).value, 10);
+  if (!(p >= 0) || isNaN(st) || st < 0) { UI.toast('请填有效的价格与库存'); return; }
+  Store.setPrice(id, Math.round(p * 100));
+  Store.setStock(id, st);
+  UI.closeSheet();
+  UI.toast('已保存，已付订单不受影响');
+  render();
+}
+
+/* 营业开关：写的是这家店的接单状态（Store.paused），不是演示数据。
+   暂停不删店、不清购物车；学生端下一次读取就是新状态。 */
+function toggleOpen() {
+  var next = !Store.isOpen('xiang', Store.get());
+  Store.setShopOpen('xiang', next);
+  UI.toast(next ? '已恢复接单' : '已暂停接单，学生端不再计入可送');
+  render();
+}
+
+/* ---------------- 售后 ---------------- */
+/* 售后是流水：同一单可能有多笔（先退一件、再退一件），
+   这里按记录逐条列出，处理完的不会被后一笔覆盖。 */
+function rfLabel(st) {
+  return st === 'done' ? '已退款' : st === 'processing' ? '退款处理中' : st === 'pending' ? '待处理' : '已撤回';
+}
+function vAfter() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>售后</h1><span></span></div>';
+  /* 跨单列：每笔退款都带单号，按哪一单退的一目了然，不会把 B 单的退款记到 A 单上 */
+  var rows = [];
+  myOrders().forEach(function (o) {
+    (o.refunds || []).forEach(function (r) { rows.push({ o: o, r: r }); });
+  });
+  var live = rows.filter(function (x) { return x.r.state === 'pending' || x.r.state === 'processing'; });
+  var sumRefunded = rows.reduce(function (a, x) { return a + (x.r.state === 'done' ? x.r.amount : 0); }, 0);
+  var sumInFlight = rows.reduce(function (a, x) { return a + (x.r.state === 'pending' || x.r.state === 'processing' ? x.r.amount : 0); }, 0);
+
+  UI.$('#page').innerHTML = '<div style="padding-top:6px">' +
+    (rows.length
+      ? '<div class="card">' + rows.map(function (x) {
+          var r = x.r;
+          return '<div class="rfrow"><div class="g"><b>' + (r.itemName || '整单拒单') + (r.qty ? ' ×' + r.qty : '') + '</b>' +
+            '<div class="s">' + x.o.no + ' · ' + (r.reason || '') + ' · ' + (r.state === 'done' ? '已原路退回' : r.state === 'processing' ? '等待渠道到账' : '学生提交，待你处理') + '</div></div>' +
+            '<div style="text-align:right"><div class="mono" style="font-size:14px;font-weight:600">' + UI.money(r.amount) + '</div>' +
+            '<span class="tag ' + (r.state === 'done' ? 'tag--jade' : 'tag--warn') + '" style="margin-top:3px">' + rfLabel(r.state) + '</span></div>' +
+            (r.state === 'pending'
+              ? '<button class="btn btn--sm btn--signal" onclick="Store.approveRefund(\'' + x.o.no + '\',\'' + r.id + '\');render()">同意</button>'
+              : '') +
+            '</div>';
+        }).join('') + '</div>'
+      : '<div class="empty">' + UI.ic('headset', 30) + '<b>没有待处理的售后</b><p>学生提交少送、漏送后会出现在这里，超时未处理会转给站长。</p></div>') +
+    (rows.length
+      ? '<div class="card pad" style="margin-top:10px;padding-top:4px;padding-bottom:4px">' +
+        '<div class="money-row"><span>本店退款合计（已退）</span><b>' + UI.money(sumRefunded) + '</b></div>' +
+        '<div class="money-row"><span>处理中（钱还没出去）</span><b>' + UI.money(sumInFlight) + '</b></div></div>'
+      : '') +
+    '<div class="sec-t"><h2>处理规则</h2></div>' +
+    '<div class="card pad"><p class="small muted" style="line-height:1.75;margin:0">' +
+      '拒单未履约按实付全额退（商品、包装费、配送费一起退，平台优惠同步冲销）；' +
+      '少餐部分退款按该商品在实付里分摊到的金额退，包装费与配送费不退。' +
+      '<br>配送费是否退还、部分退款的审批人顺序<b>待站长确认</b>，本演示不擅自定案。</p></div>' +
+    (live.length ? '<p class="hint" style="margin-top:12px">同一笔重复点「同意」不会重复退款；渠道重复回调也只生效一次。退款按单号记在原单上，不跨单。</p>' : '') +
+    '</div>';
+  UI.$('#bottom').innerHTML = '';
+}
+
+/* ---------------- 账单 ---------------- */
+/* 账单只读每笔订单的快照 + 退款流水，不读实时菜单：
+   菜单改价之后，已成交那一单的应结仍然是成交时的数。
+   多笔订单逐笔列，最后一行合计——合计是加出来的，不是拿某一单充数。 */
+function vBill() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:14px"><h1>账单</h1>' +
+    '<button class="btn btn--sm btn--ghost" onclick="UI.toast(\'演示：导出当日账单\')">导出</button></div>';
+  var list = myOrders();
+  var empty = !list.length || S.scenario === 'emptybill' || local.billDay === 1;
+  var seg = '<div class="seg2" style="margin:10px 0 0"><button class="' + (local.billDay === 0 ? 'on' : '') + '" onclick="local.billDay=0;render()">今天</button>' +
+    '<button class="' + (local.billDay === 1 ? 'on' : '') + '" onclick="local.billDay=1;render()">昨天</button></div>';
+  if (empty) {
+    UI.$('#page').innerHTML = seg +
+      '<div class="empty" style="padding-top:60px">' + UI.ic('receipt', 34) + '<b>这一天没有成交</b>' +
+      '<p>没有订单就没有账单。结算状态、抽成和应结都会显示为 0，不会补一条空记录。</p></div>';
+    UI.$('#bottom').innerHTML = '';
+    return;
+  }
+  var tot = { merchant: 0, refunded: 0, inFlight: 0, paid: 0 };
+  var cards = list.map(function (o) {
+    var t = Store.totals(S, o.no);
+    var rl = o.refunds || [];
+    tot.merchant += t.merchant;
+    tot.refunded += t.refunded;
+    tot.inFlight += t.refundInFlight;
+    tot.paid += t.total;
+    return '<div class="card" style="margin-top:10px;padding:14px 16px">' +
+      '<div style="display:flex;align-items:center;gap:8px;padding-bottom:9px;border-bottom:1px solid var(--border)">' +
+        '<span class="mono" style="font-size:12.5px;font-weight:600">' + o.no + '</span>' +
+        '<span class="tag ' + (rl.length ? 'tag--warn' : '') + '" style="margin-left:auto">' + (rl.length ? '含退款' : '待结算') + '</span></div>' +
+      '<div class="money-row" style="margin-top:4px"><span>学生实付</span><b>' + UI.num(t.total) + '</b></div>' +
+      '<div class="money-row"><span>商品</span><b>' + UI.num(t.subtotal) + '</b></div>' +
+      '<div class="money-row"><span>包装费</span><b>' + UI.num(t.packing) + '</b></div>' +
+      '<div class="money-row"><span>抽成 ' + Math.round(t.rate * 100) + '%（含包装）</span><b>−' + UI.num(t.commission) + '</b></div>' +
+      (t.refundInFlight ? '<div class="money-row"><span>退款处理中（未计入）</span><b>' + UI.num(t.refundInFlight) + '</b></div>' : '') +
+      '<div class="money-row"><span>退款（已退）</span><b>' + (t.refunded ? '−' + UI.num(t.refunded) : '0.00') + '</b></div>' +
+      '<div class="money-total"><span style="font-size:12px;color:var(--ink-3);padding-bottom:4px">本店应结</span>' +
+      '<span class="v">' + UI.money(t.merchant) + '</span></div>' +
+      (rl.length
+        ? '<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border-2)">' + rl.map(function (r) {
+            return '<div class="rfrow" style="padding:6px 0;border:0"><div class="g"><b>' + (r.itemName || '整单拒单') + (r.qty ? ' ×' + r.qty : '') + '</b>' +
+              '<div class="s">' + rfLabel(r.state) + ' · 冲回本店 ' + UI.num(r.merchantClaw) + '</div></div>' +
+              '<span class="mono" style="font-size:13px">' + (r.state === 'done' ? '−' + UI.num(r.amount) : UI.num(r.amount)) + '</span></div>';
+          }).join('') + '</div>'
+        : '') +
+      '</div>';
+  }).join('');
+
+  UI.$('#page').innerHTML = seg +
+    cards +
+    '<div class="card" style="margin-top:12px;padding:14px 16px">' +
+      '<div class="money-row"><span>成交笔数</span><b>' + list.length + '</b></div>' +
+      '<div class="money-row"><span>学生实付合计</span><b>' + UI.num(tot.paid) + '</b></div>' +
+      '<div class="money-row"><span>已退合计</span><b>' + UI.num(tot.refunded) + '</b></div>' +
+      '<div class="money-row"><span>处理中合计（未计入）</span><b>' + UI.num(tot.inFlight) + '</b></div>' +
+      '<div class="money-total"><span style="font-size:12px;color:var(--ink-3);padding-bottom:4px">本店应结合计</span>' +
+      '<span class="v">' + UI.money(tot.merchant) + '</span></div>' +
+    '</div>' +
+    '<p class="small muted" style="margin:10px 2px 0;line-height:1.7">首单券 ¥5.00 由平台出资，不从本店应结里扣。退款按单号冲回原单的同比例抽成，不会出现负应结，也不会记到别的单上。</p>' +
+    '<div class="card" style="margin-top:10px"><div class="row"><div class="grow"><div class="t">结算状态</div>' +
+      '<div class="s">送达后触发分账，T+1 结算到银行卡</div></div><span class="tag tag--warn">待结算</span></div>' +
+      '<div class="row"><div class="grow"><div class="t">明细</div><div class="s">' + list.length + ' 笔订单，可逐笔回到原单</div></div>' +
+      '<span class="mono small">' + list.map(function (o) { return o.no.slice(-4); }).join(' / ') + '</span></div></div>' +
+    '<p class="small muted" style="margin:14px 0;line-height:1.7">费率、优惠出资方与结算周期为演示值，签约前由项目方与站长确认。</p>';
+  UI.$('#bottom').innerHTML = '';
+}
+
+window.addEventListener('hashchange', function () { local.seg = null; render(); });
+Store.on(render);
+render();
+
+/* 接单倒计时：真实递减，到 0 显示已超时。两单同时在台上时各自倒数。 */
+var cdLeft = 52;
+setInterval(function () {
+  var els = document.querySelectorAll('[id^="cd-"]');
+  if (!els.length) return;
+  cdLeft = Math.max(0, cdLeft - 1);
+  Array.prototype.forEach.call(els, function (el) {
+    el.textContent = cdLeft > 0 ? '00:' + String(cdLeft).padStart(2, '0') : '已超时';
+    if (cdLeft === 0) el.style.color = 'var(--ox)';
+  });
+}, 1000);
+</script>
+</body>
+</html>

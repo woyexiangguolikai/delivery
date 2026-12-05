@@ -1,0 +1,1146 @@
+/* 页面级验收：真实浏览器 + 真实 HTTP 服务，从页面点击验证 Issue #6 的六组场景。
+ *
+ *   npm run test:page
+ *
+ * 拓扑刻意分成两个进程：
+ *   静态页服务（本文件内置）—— 页面从这儿加载，测试期间一直活着；
+ *   API 服务（node --import tsx src/server.ts）—— 单独起，可以中途杀掉再拉起，
+ *   这样才能验证「服务不可用 → 页面提示加载失败 + 重试 → 恢复后继续选餐」。
+ *
+ * 点击一律走 Input.dispatchMouseEvent 并做命中检测，点不到就报错，不静默跳过。
+ */
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SERVER_ROOT = path.resolve(HERE, '..');
+const REPO_ROOT = path.resolve(SERVER_ROOT, '..');
+const PUBLIC_DIR = path.join(SERVER_ROOT, 'public');
+const PROTOTYPE_DIR = path.join(REPO_ROOT, 'prototype');
+const SHOTS = path.join(SERVER_ROOT, 'shots');
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* 页面测试用自己的一份数据库：临时目录 + 从空库迁移 + 导入演示数据。
+   不碰 server/data/pg，也不依赖别人先跑过什么。 */
+const DATA_TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i6-db-'));
+
+function runScript(script) {
+  return new Promise((res, rej) => {
+    const p = spawn(process.execPath, ['--import', 'tsx', script], {
+      cwd: SERVER_ROOT,
+      env: { ...process.env, PGLITE_DIR: DATA_TMP },
+      stdio: ['ignore', 'ignore', 'inherit'],
+      windowsHide: true
+    });
+    p.on('exit', c => c === 0 ? res() : rej(new Error(script + ' 退出码 ' + c)));
+  });
+}
+
+/* ---------------- API 进程管理 ---------------- */
+
+const API_PORT = 5300 + Math.floor(Math.random() * 300);
+const API_BASE = `http://127.0.0.1:${API_PORT}`;
+let apiProc = null;
+
+function spawnApi() {
+  const p = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
+    cwd: SERVER_ROOT,
+    env: {
+      ...process.env,
+      PGLITE_DIR: DATA_TMP,
+      PORT: String(API_PORT),
+      SERVE_STATIC: '0',
+      HOST: '127.0.0.1',
+      /* 页面测试要走「改价 / 暂停营业」这些演示动作，
+         必须显式开启 —— 默认启动时它们是关的（#8） */
+      DEMO_OPS: '1'
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true
+  });
+  p.stderr.on('data', d => {
+    const s = String(d);
+    if (!/NODE_TLS_REJECT|trace-warnings/.test(s)) process.stderr.write('[api] ' + s);
+  });
+  return p;
+}
+
+async function apiUp() {
+  try {
+    const r = await fetch(API_BASE + '/api/health');
+    return r.ok;
+  } catch { return false; }
+}
+
+async function startApi() {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    apiProc = spawnApi();
+    for (let i = 0; i < 60; i++) {
+      if (await apiUp()) return;
+      if (apiProc.exitCode !== null) break;   // 端口还被占着，退出来重试
+      await sleep(150);
+    }
+    try { apiProc.kill(); } catch {}
+    await sleep(300);
+  }
+  throw new Error('API 服务没有起来');
+}
+
+async function stopApi() {
+  if (!apiProc) return;
+  try { apiProc.kill(); } catch {}
+  for (let i = 0; i < 60; i++) {
+    if (!(await apiUp())) { apiProc = null; return; }
+    await sleep(120);
+  }
+  throw new Error('API 服务没有停下来');
+}
+
+/* ---------------- 静态页服务 ---------------- */
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml'
+};
+
+function resolveFile(urlPath) {
+  if (urlPath.startsWith('/prototype/')) {
+    return { file: path.join(PROTOTYPE_DIR, urlPath.slice('/prototype/'.length)), root: PROTOTYPE_DIR };
+  }
+  const rel = urlPath === '/' ? 'index.html' : urlPath.slice(1);
+  return { file: path.join(PUBLIC_DIR, rel), root: PUBLIC_DIR };
+}
+
+const staticServer = http.createServer(async (req, res) => {
+  const url = decodeURIComponent((req.url || '/').split('?')[0]);
+  const { file, root } = resolveFile(url);
+  if (!file.startsWith(root)) { res.writeHead(403).end(); return; }
+  try {
+    let buf = await fsp.readFile(file);
+    const ext = path.extname(file);
+    if (ext === '.html') {
+      /* 页面与 API 不同源，用一个全局变量把 API 地址注入进去 */
+      const inject = `<script>window.__API_BASE__=${JSON.stringify(API_BASE)};</script>`;
+      buf = Buffer.from(String(buf).replace('</head>', `${inject}\n</head>`), 'utf8');
+    }
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+    res.end(buf);
+  } catch {
+    res.writeHead(404).end('not found');
+  }
+});
+
+/* ---------------- 浏览器 ---------------- */
+
+function findBrowser() {
+  if (process.env.EDGE_PATH) return process.env.EDGE_PATH;
+  return [
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'
+  ].find(p => fs.existsSync(p));
+}
+
+class CDP {
+  constructor(ws) {
+    this.ws = ws; this.seq = 0; this.waiters = new Map(); this.listeners = new Map();
+    ws.onmessage = ev => {
+      const m = JSON.parse(ev.data);
+      if (m.id && this.waiters.has(m.id)) {
+        const w = this.waiters.get(m.id); this.waiters.delete(m.id);
+        m.error ? w.reject(new Error(m.error.message)) : w.resolve(m.result);
+      } else if (m.method) (this.listeners.get(m.method) || []).forEach(f => f(m.params));
+    };
+  }
+  static async connect(url) {
+    const ws = new WebSocket(url);
+    await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('ws error')); });
+    return new CDP(ws);
+  }
+  send(method, params = {}, sessionId = null) {
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      this.waiters.set(id, { resolve, reject });
+      const msg = { id, method, params };
+      if (sessionId) msg.sessionId = sessionId;   // 多浏览器上下文时的目标会话
+      this.ws.send(JSON.stringify(msg));
+      setTimeout(() => {
+        if (this.waiters.has(id)) { this.waiters.delete(id); reject(new Error('CDP 超时: ' + method)); }
+      }, 20000);
+    });
+  }
+  once(method) {
+    return new Promise(res => {
+      const fn = p => { off(); res(p); };
+      const off = () => this.listeners.set(method, (this.listeners.get(method) || []).filter(x => x !== fn));
+      this.listeners.set(method, (this.listeners.get(method) || []).concat(fn));
+    });
+  }
+}
+
+/* ---------------- 断言 ---------------- */
+
+const results = [];
+function check(name, cond, detail = '') {
+  results.push({ name, ok: !!cond, detail: cond ? '' : detail });
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${cond ? '' : '  ← ' + detail}`);
+  return !!cond;
+}
+function eq(name, want, got) {
+  const ok = JSON.stringify(want) === JSON.stringify(got);
+  return check(name, ok, `预期 ${JSON.stringify(want)} / 实际 ${JSON.stringify(got)}`);
+}
+
+/* ---------------- 主流程 ---------------- */
+
+let ok = true;
+let profile = null;
+let proc = null;
+let cdp = null;
+const pageErrors = [];
+
+try {
+  fs.mkdirSync(SHOTS, { recursive: true });
+  console.log('[setup] 从空库迁移 + 导入演示数据（' + DATA_TMP + '）');
+  await runScript('src/migrate.ts');
+  await runScript('src/seed.ts');
+  await startApi();
+  await new Promise(r => staticServer.listen(0, '127.0.0.1', r));
+  const WEB = `http://127.0.0.1:${staticServer.address().port}`;
+  console.log(`[setup] API ${API_BASE} / 页面 ${WEB}`);
+
+  const BROWSER = findBrowser();
+  if (!BROWSER) throw new Error('找不到 Edge/Chrome，可用 EDGE_PATH 指定');
+
+  const dbgPort = 9700 + Math.floor(Math.random() * 200);
+  profile = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i6-'));
+  proc = spawn(BROWSER, [
+    '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run',
+    '--no-default-browser-check', '--disable-extensions', '--mute-audio',
+    `--user-data-dir=${profile}`, `--remote-debugging-port=${dbgPort}`,
+    '--window-size=390,844', 'about:blank'
+  ], { stdio: 'ignore', windowsHide: true });
+
+  let wsUrl = null;
+  for (let i = 0; i < 150 && !wsUrl; i++) {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${dbgPort}/json/list`)).json();
+      const page = list.find(t => t.type === 'page');
+      if (page) wsUrl = page.webSocketDebuggerUrl;
+    } catch {}
+    if (!wsUrl) await sleep(100);
+  }
+  if (!wsUrl) throw new Error('浏览器没有在 15 秒内就绪');
+
+  cdp = await CDP.connect(wsUrl);
+  await cdp.send('Page.enable');
+  await cdp.send('Runtime.enable');
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  cdp.listeners.set('Runtime.exceptionThrown', [p => pageErrors.push(
+    p?.exceptionDetails?.exception?.description || p?.exceptionDetails?.text || 'exception')]);
+
+  /* Target.* 是浏览器级命令，只能从 browser 端点发；
+     多浏览器上下文（两个独立 cookie 罐）靠它。 */
+  const version = await (await fetch(`http://127.0.0.1:${dbgPort}/json/version`)).json();
+  const browserCdp = await CDP.connect(version.webSocketDebuggerUrl);
+
+  async function evaluate(expression) {
+    const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) {
+      throw new Error('页面执行出错: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+    }
+    return r.result.value;
+  }
+  const text = () => evaluate('document.body.innerText');
+  const attr = (sel, name) => evaluate(
+    `(()=>{const e=document.querySelector(${JSON.stringify(sel)});return e?e.getAttribute(${JSON.stringify(name)}):null})()`);
+
+  async function goto(url) {
+    const loaded = cdp.once('Page.loadEventFired');
+    await cdp.send('Page.navigate', { url });
+    await Promise.race([loaded, sleep(8000)]);
+    await sleep(420);
+  }
+  async function reload() {
+    const loaded = cdp.once('Page.loadEventFired');
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await Promise.race([loaded, sleep(8000)]);
+    await sleep(420);
+  }
+  async function waitFor(expr, ms = 6000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      try { if (await evaluate(expr)) return true; } catch {}
+      await sleep(120);
+    }
+    return false;
+  }
+  async function click(sel) {
+    const box = await evaluate(`(()=>{
+      const el=document.querySelector(${JSON.stringify(sel)});
+      if(!el) return null;
+      el.scrollIntoView({block:'center'});
+      const r=el.getBoundingClientRect();
+      const x=r.left+r.width/2, y=r.top+r.height/2;
+      const hit=document.elementFromPoint(x,y);
+      return {x,y,ok:!!hit&&(hit===el||el.contains(hit)),tag:hit?(hit.className||hit.tagName):'null'};
+    })()`);
+    if (!box) throw new Error('找不到元素 ' + sel);
+    if (!box.ok) throw new Error(`命中检测失败 ${sel} → ${box.tag}`);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 });
+    await sleep(260);
+  }
+  async function type(sel, value) {
+    await click(sel);
+    await evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(sel)});if(e){e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));}})()`);
+    await cdp.send('Input.insertText', { text: value });
+    await sleep(200);
+  }
+  async function shot(name) {
+    /* 截图只截真机视口：页面内滚动不影响 document，但窗口比模拟视口高，
+       不裁剪会把 .app 之外的内容（例如被 translateY 推下去的弹层）也拍进来 */
+    await evaluate("(()=>{window.scrollTo(0,0);"
+      + "var t=document.getElementById('toast');if(t)t.classList.remove('on');"
+      + "document.querySelectorAll('.sheet').forEach(function(s){s.classList.remove('on')});"
+      + "var sc=document.getElementById('scrim');if(sc)sc.classList.remove('on');"
+      + "var p=document.getElementById('page');if(p)p.scrollTop=0;})()");
+    await sleep(240);
+    /* clip 固定成模拟视口：窗口比视口高，不裁剪会把 .app 之外的内容拍进来 */
+    const { data } = await cdp.send('Page.captureScreenshot', {
+      format: 'png',
+      captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width: 390, height: 844, scale: 2 }
+    });
+    await fsp.writeFile(path.join(SHOTS, name), Buffer.from(data, 'base64'));
+  }
+  const count = sel => evaluate(`document.querySelectorAll(${JSON.stringify(sel)}).length`);
+
+  /* ============ 一、默认落地：星湖校区 + 7 号楼 ============ */
+
+  console.log('\n一、首页默认落地（星湖校区 · 7 号楼）');
+  await goto(WEB + '/');
+  await waitFor("document.querySelectorAll('.shop').length > 0");
+  const homeText = await text();
+  const addr = await evaluate("document.querySelector('.addrline').innerText");
+  check('1.1 地址行显示星湖校区与 7 号楼',
+    addr.includes('星湖校区') && addr.includes('7 号楼'), addr.replace(/\n/g, ' | '));
+  check('1.2 首页显示「3 家可送」', homeText.includes('3') && homeText.includes('家可送'),
+    (homeText.match(/[0-9]+ 家可送/) || [''])[0]);
+  eq('1.3 首页渲染 3 张门店卡', 3, await count('.shop'));
+  eq('1.4 三张卡的店铺 id', ['xh-nai', 'xh-mai', 'xh-xiang'],
+    await evaluate("[...document.querySelectorAll('.shop')].map(e=>e.dataset.shop)"));
+  check('1.5 暂停的粥小铺在「暂不可接单」一栏',
+    homeText.includes('暂不可接单的店') && homeText.includes('粥小铺'));
+  /* 演示控制台入口由 /api/health 的 mode.demoEnabled 决定，
+     这次是显式演示模式，所以它应该露出来 */
+  check('1.6 显式演示模式下，控制台入口可见',
+    await waitFor("document.querySelector('#console-btn') && getComputedStyle(document.querySelector('#console-btn')).display !== 'none'", 3000));
+  await shot('01-home-xh-b7.png');
+
+  /* ============ 二、首页与店内三个数字一致 ============ */
+
+  console.log('\n二、首页卡片与门店页的起送/配送/时效一致');
+  const cards = await evaluate(`[...document.querySelectorAll('.shop')].map(e=>({
+    shop:e.dataset.shop, min:e.dataset.min, fee:e.dataset.fee, eta:e.dataset.eta,
+    name:e.querySelector('.sv-name b').innerText
+  }))`);
+  for (const c of cards) {
+    await goto(WEB + '/');
+    await waitFor("document.querySelectorAll('.shop').length > 0");
+    await click(`#shop-${c.shop}`);
+    await waitFor("!!document.querySelector('#shop-meta')");
+    const meta = {
+      min: await attr('#shop-meta', 'data-min'),
+      fee: await attr('#shop-meta', 'data-fee'),
+      eta: await attr('#shop-meta', 'data-eta')
+    };
+    eq(`2.x ${c.name} 首页与店内三项一致`,
+      [c.min, c.fee, c.eta], [meta.min, meta.fee, meta.eta]);
+  }
+
+  const freeCard = cards.find(c => c.shop === 'xh-xiang');
+  eq('2.1 湘里小炒在 7 号楼是 0 元配送', '0', freeCard && freeCard.fee);
+
+  await goto(WEB + '/');
+  await waitFor("document.querySelectorAll('.shop').length > 0");
+  const cardText = await evaluate("document.querySelector('#shop-xh-xiang').innerText");
+  check('2.2 首页把它写成「免配送费」而不是 ¥0.00',
+    cardText.includes('免配送费') && !cardText.includes('¥0.00'), cardText.replace(/\n/g, ' | '));
+
+  /* ============ 三、切到另一校的 7 号楼 ============ */
+
+  console.log('\n三、切换到云谷校区的 7 号楼');
+  await click('#pick-btn');
+  check('3.1 选择器打开', await waitFor("document.querySelector('#bldg').classList.contains('on')"));
+  const sheetText = await text();
+  check('3.2 选择器里两个校区都有 7 号楼',
+    (sheetText.match(/7 号楼/g) || []).length >= 2);
+  await click('#pick-yg-yg-b7');
+  await sleep(500);
+  const ygText = await text();
+  const ygShops = await evaluate("[...document.querySelectorAll('.shop')].map(e=>e.dataset.shop)");
+  eq('3.3 云谷 7 号楼渲染 3 张卡', 3, ygShops.length);
+  eq('3.4 全是云谷的门店', ['yg-jian', 'yg-kafei', 'yg-mixian'], ygShops);
+  check('3.5 星湖的门店一家都不出现', ygShops.every(id => !id.startsWith('xh-')));
+  check('3.6 地址行切到云谷校区', ygText.includes('云谷校区'));
+  await shot('02-home-yg-b7.png');
+
+  /* ============ 四、混用两校参数 ============ */
+
+  console.log('\n四、请求里混用两校的楼栋与门店');
+  await goto(WEB + '/shop.html?site=xh&building=yg-b7&shop=xh-xiang');
+  await waitFor("!!document.querySelector('#load-fail')");
+  const mix1 = await text();
+  check('4.1 星湖校区 + 云谷楼栋 → 页面报错', mix1.includes('BUILDING_SITE_MISMATCH'), mix1.slice(0, 120));
+  check('4.2 没有渲染任何菜品', (await count('.dish')) === 0);
+  check('4.3 报错页给出三个参数，便于排查',
+    mix1.includes('site=xh') && mix1.includes('building=yg-b7') && mix1.includes('shop=xh-xiang'));
+
+  await goto(WEB + '/shop.html?site=xh&building=xh-b7&shop=yg-mixian');
+  await waitFor("!!document.querySelector('#load-fail')");
+  const mix2 = await text();
+  check('4.4 星湖楼栋 + 云谷门店 → 页面报错', mix2.includes('SHOP_SITE_MISMATCH'), mix2.slice(0, 120));
+  check('4.5 同样没有渲染菜品', (await count('.dish')) === 0);
+  await shot('03-mixed-sites.png');
+
+  /* ============ 五、免配送费 vs 不可送 ============ */
+
+  console.log('\n五、同一家店：一个楼栋免配送费，另一个楼栋不可送');
+  await goto(WEB + '/shop.html?site=xh&building=xh-b7&shop=xh-xiang');
+  await waitFor("!!document.querySelector('#shop-meta')");
+  const freeText = await text();
+  eq('5.1 7 号楼配送费为 0', '0', await attr('#shop-meta', 'data-fee'));
+  check('5.2 页面写明「免配送费」', freeText.includes('免配送费'));
+  check('5.3 菜单正常渲染', (await count('.dish')) === 3);
+  await shot('04-shop-free-delivery.png');
+
+  await goto(WEB + '/shop.html?site=xh&building=xh-b11&shop=xh-xiang');
+  await waitFor("!!document.querySelector('#undeliverable')");
+  const noText = await text();
+  check('5.4 11 号楼显示「不配送到此楼栋」', noText.includes('不配送到此楼栋'), noText.slice(0, 100));
+  check('5.5 列出了它实际送的楼栋', noText.includes('3 号楼') && noText.includes('7 号楼'), noText.replace(/\n/g, ' | ').slice(0, 160));
+  check('5.6 不可送时没有菜单', (await count('.dish')) === 0);
+  /* 两种状态必须是两套页面：可送的有门店信息条 + 菜单，不可送的是「不配送到此楼栋」空态。
+     注意不可送页里会列出它实际送的楼栋，那里出现「免配送费」是正常的，
+     所以判据看的是页面结构，不是有没有这三个字。 */
+  check('5.7 与「免配送费」是两种不同页面状态',
+    (await count('#shop-meta')) === 0 && (await count('#undeliverable')) === 1 &&
+    freeText.includes('免配送费') === true);
+  await shot('05-shop-undeliverable.png');
+
+  /* ============ 六、暂停营业 ============ */
+
+  console.log('\n六、商家暂停营业：可送店数与店内状态同步');
+  /* 第三组把选择切到了云谷，且选择会持久化；这一组要回到星湖 7 号楼 */
+  await goto(WEB + '/');
+  await click('#pick-btn');
+  await click('#pick-xh-xh-b7');
+  await waitFor("document.querySelectorAll('.shop').length > 0");
+  eq('6.0 已回到星湖 7 号楼的 3 家', 3, await count('.shop'));
+
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#status-paused-xh-mai')");
+  await click('#status-paused-xh-mai');
+  await waitFor("document.querySelector('#status-open-xh-mai') && !document.querySelector('#status-open-xh-mai').disabled");
+  check('6.1 控制台已把麦香面馆暂停', true);
+
+  await goto(WEB + '/');
+  await waitFor("document.querySelectorAll('.shop').length > 0");
+  const pausedText = await text();
+  const afterIds = await evaluate("[...document.querySelectorAll('.shop')].map(e=>e.dataset.shop)");
+  eq('6.2 首页可送店数 3 → 2', 2, afterIds.length);
+  check('6.3 麦香面馆从可送区移走', !afterIds.includes('xh-mai'));
+  check('6.4 它出现在「暂不可接单」并标注暂停接单',
+    pausedText.includes('暂不可接单的店') && pausedText.includes('麦香面馆') && pausedText.includes('暂停接单'));
+  await shot('06-home-paused.png');
+
+  await click('#shop-xh-mai');
+  await waitFor("!!document.querySelector('#shop-meta')");
+  const shopPausedText = await text();
+  eq('6.5 店内营业状态同步为 paused', 'paused', await attr('#shop-meta', 'data-status'));
+  check('6.6 店内提示「商家暂停接单」', shopPausedText.includes('商家暂停接单'));
+  eq('6.7 暂停时不能加购（没有加号按钮）', 0, await count('.addbtn'));
+  check('6.8 菜单仍可查看', (await count('.dish')) === 3);
+  await shot('07-shop-paused.png');
+
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#status-open-xh-mai')");
+  await click('#status-open-xh-mai');
+  await waitFor("document.querySelector('#status-paused-xh-mai') && !document.querySelector('#status-paused-xh-mai').disabled");
+  await goto(WEB + '/');
+  await waitFor("document.querySelectorAll('.shop').length > 0");
+  eq('6.9 恢复营业后回到 3 家', 3, await count('.shop'));
+
+  /* ============ 七、改数据库里的菜价 ============ */
+
+  console.log('\n七、改数据库里的菜价，刷新门店页看到新价');
+  await goto(WEB + '/shop.html?site=xh&building=xh-b7&shop=xh-xiang');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  const priceBefore = await evaluate("document.querySelector('#price-xh-xiang-beef').innerText");
+  eq('7.1 改价前 ¥26.00', '¥26.00', priceBefore);
+
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  await type('#price-xh-xiang-beef', '30.00');
+  await click('#save-xh-xiang-beef');
+  await waitFor("document.querySelector('#price-xh-xiang-beef').value === '30.00'");
+
+  await goto(WEB + '/shop.html?site=xh&building=xh-b7&shop=xh-xiang');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  eq('7.2 刷新后显示 ¥30.00', '¥30.00',
+    await evaluate("document.querySelector('#price-xh-xiang-beef').innerText"));
+  eq('7.3 卡片上的价格属性同步', '3000', await attr('#dish-xh-xiang-beef', 'data-price'));
+  await shot('08-price-changed.png');
+
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  await type('#price-xh-xiang-beef', '26.00');
+  await click('#save-xh-xiang-beef');
+  await waitFor("document.querySelector('#price-xh-xiang-beef').value === '26.00'");
+  await goto(WEB + '/shop.html?site=xh&building=xh-b7&shop=xh-xiang');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  eq('7.4 已复原 ¥26.00', '¥26.00',
+    await evaluate("document.querySelector('#price-xh-xiang-beef').innerText"));
+
+  /* ============ 八、服务不可用与恢复 ============ */
+
+  console.log('\n八、服务不可用 → 加载失败 + 重试 → 恢复后继续选餐');
+  await stopApi();
+  check('8.1 API 已停止', !(await apiUp()));
+
+  await goto(WEB + '/');
+  await waitFor("!!document.querySelector('#load-fail')", 8000);
+  const failText = await text();
+  check('8.2 首页显示「门店加载失败」', failText.includes('门店加载失败'), failText.slice(0, 100));
+  check('8.3 提供重试按钮', (await count('#retry')) === 1);
+  check('8.4 说明是连不上服务而不是数据为空',
+    failText.includes('没能连上服务端') || failText.includes('NETWORK'), failText.replace(/\n/g, ' | ').slice(0, 200));
+  check('8.5 失败时不显示任何门店卡', (await count('.shop')) === 0);
+  await shot('09-service-down.png');
+
+  await startApi();
+  check('8.6 API 已恢复', await apiUp());
+  await click('#retry');
+  const recovered = await waitFor("document.querySelectorAll('.shop').length > 0", 8000);
+  check('8.7 点重试后门店重新出现', recovered);
+  eq('8.8 恢复后仍是 3 家', 3, await count('.shop'));
+
+  await click('#shop-xh-xiang');
+  await waitFor("!!document.querySelector('#add-xh-xiang-rice')");
+  await click('#add-xh-xiang-rice');
+  await waitFor("!!document.querySelector('#step-xh-xiang-rice')");
+  check('8.9 恢复后可以继续选餐（加一份米饭）', (await count('#step-xh-xiang-rice')) === 1);
+  eq('8.10 购物车小计 ¥2.00', '¥2.00',
+    await evaluate("document.querySelector('#cart-sub').innerText"));
+  check('8.11 底部提示还差多少起送',
+    (await evaluate("document.querySelector('#cart-hint').innerText")).includes('起送'));
+  await shot('10-recovered.png');
+
+  check('8.12 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
+  /* ============ 九、结算页：同一辆购物车换楼、改价、售罄、暂停 ============ */
+
+  console.log('\n九、结算页报价：同一辆购物车换楼 / 改价 / 售罄 / 暂停');
+
+  const SHOP_X = WEB + '/shop.html?site=xh&building=xh-b7&shop=xh-xiang';
+  const CHECKOUT = WEB + '/checkout.html?site=xh&building=xh-b7&shop=xh-xiang';
+
+  /* 结算页可能停在报价成功或报价被拒，两种都等 */
+  const settleQuote = () => waitFor(
+    "!!document.querySelector('#amt-total') || !!document.querySelector('#block')", 8000);
+  const blockCode = () => evaluate(
+    "(()=>{var b=document.querySelector('#block');return b?b.dataset.code:''})()");
+  const totalText = () => evaluate(
+    "(()=>{var e=document.querySelector('#quote-total');return e?e.innerText:''})()");
+  const cartQty = () => evaluate(
+    "(()=>{try{var c=JSON.parse(localStorage.getItem('dshServerCart')||'null');"
+    + "return c&&c.items?Object.keys(c.items).reduce(function(a,k){return a+c.items[k]},0):0}catch(e){return -1}})()");
+
+  /* 准备一辆干净的购物车：1 份小炒黄牛肉（¥26） */
+  await goto(SHOP_X);
+  await evaluate("localStorage.removeItem('dshServerCart');localStorage.removeItem('dshQuoteSeen')");
+  await reload();
+  await waitFor("!!document.querySelector('#add-xh-xiang-beef')");
+  await click('#add-xh-xiang-beef');
+  await waitFor("!!document.querySelector('#step-xh-xiang-beef')");
+
+  await click('#checkout');
+  await waitFor("!!document.querySelector('#quote-total') && document.querySelector('#quote-total').innerText !== '—'");
+  check('9.1 从门店页点「去结算」进入结算页', (await evaluate('location.pathname')) === '/checkout.html');
+  eq('9.2 合计 ¥25.00（26 + 2 + 0 − 3）', '¥25.00', await totalText());
+  eq('9.3 商品小计 ¥26.00', '¥26.00', await evaluate("document.querySelector('#amt-subtotal').innerText"));
+  eq('9.4 包装费 ¥2.00', '¥2.00', await evaluate("document.querySelector('#amt-packing').innerText"));
+  eq('9.5 7 号楼配送费 ¥0.00', '¥0.00', await evaluate("document.querySelector('#amt-delivery').innerText"));
+  check('9.6 优惠一栏写着减了 3 元',
+    (await evaluate("document.querySelector('#amt-discount').innerText")).includes('3.00'));
+  check('9.7 页面写出了这笔钱怎么算的',
+    (await count('#rules li')) === 6);
+  await shot('11-checkout-free-delivery.png');
+
+  check('9.8 结算页底部给出确认入口（能否点取决于会话，见第十节）',
+    await evaluate("!!document.querySelector('#confirm-btn')"));
+
+  /* 换到 3 号楼：同一辆车，配送费从 0 变 2 元 */
+  await click('#pick-btn');
+  await click('#pick-xh-xh-b3');
+  await settleQuote();
+  eq('9.9 换到 3 号楼合计 ¥27.00（多 2 元配送费）', '¥27.00', await totalText());
+  eq('9.10 3 号楼配送费 ¥2.00', '¥2.00', await evaluate("document.querySelector('#amt-delivery').innerText"));
+
+  /* 换到 11 号楼：不可送，必须停止确认但保留购物车 */
+  await click('#pick-btn');
+  await click('#pick-xh-xh-b11');
+  await settleQuote();
+  eq('9.11 换到 11 号楼 → NOT_DELIVERABLE', 'NOT_DELIVERABLE', await blockCode());
+  check('9.12 不能确认（按钮停用）',
+    await evaluate("(()=>{var b=document.querySelector('#confirm-btn');return !!b&&b.disabled})()"));
+  eq('9.13 购物车没有被清空（仍 1 件）', 1, await cartQty());
+  check('9.14 说明里给了换楼的入口',
+    (await count('#swap-building')) === 1);
+  await shot('12-checkout-undeliverable.png');
+
+  /* 切回 7 号楼：报价恢复 */
+  await click('#pick-btn');
+  await click('#pick-xh-xh-b7');
+  await settleQuote();
+  eq('9.15 切回 7 号楼恢复 ¥25.00', '¥25.00', await totalText());
+  /* 这一节还没有会话，按钮按设计不可点；建立会话后的可提交状态见第十节 */
+  check('9.16 恢复报价后按钮存在，能否点取决于会话',
+    (await count('#confirm-btn')) === 1);
+
+  /* 改数量：回门店加一份，再回结算 */
+  await goto(SHOP_X);
+  await waitFor("!!document.querySelector('#step-xh-xiang-beef')");
+  await click('#step-xh-xiang-beef button:last-of-type');
+  await waitFor("document.querySelector('#cart-hint').innerText.indexOf('2 件') >= 0");
+  await click('#checkout');
+  await settleQuote();
+  eq('9.17 改成 2 份后合计 ¥49.00（52 + 2 − 5）', '¥49.00', await totalText());
+  check('9.18 优惠换成了门店券（减 5）',
+    (await evaluate("document.querySelector('#amt-discount').innerText")).includes('5.00'));
+
+  /* 商家改价：26.00 → 30.00 */
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  await type('#price-xh-xiang-beef', '30.00');
+  await click('#save-xh-xiang-beef');
+  await waitFor("document.querySelector('#price-xh-xiang-beef').value === '30.00'");
+
+  await goto(CHECKOUT);
+  await settleQuote();
+  check('9.19 结算页提示商家改价', (await count('#change-banner')) === 1);
+  const changeText = await evaluate("document.querySelector('#change-banner').innerText");
+  check('9.20 写清哪道菜变了价', changeText.includes('小炒黄牛肉') && changeText.includes('26.00') && changeText.includes('30.00'),
+    changeText.replace(/\n/g, ' | '));
+  eq('9.21 改价后的合计 ¥57.00（60 + 2 − 5）', '¥57.00', await totalText());
+  await shot('13-checkout-price-changed.png');
+
+  /* 售罄 */
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#sold-xh-xiang-beef')");
+  await click('#sold-xh-xiang-beef');
+  await waitFor("document.querySelector('#sold-xh-xiang-beef').innerText.indexOf('恢复在售') >= 0");
+  await goto(CHECKOUT);
+  await settleQuote();
+  eq('9.22 售罄 → DISH_SOLD_OUT', 'DISH_SOLD_OUT', await blockCode());
+  eq('9.23 售罄时购物车仍在（2 件）', 2, await cartQty());
+  await shot('14-checkout-sold-out.png');
+
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#sold-xh-xiang-beef')");
+  await click('#sold-xh-xiang-beef');
+  await waitFor("document.querySelector('#sold-xh-xiang-beef').innerText.indexOf('置为售罄') >= 0");
+
+  /* 暂停营业 */
+  await click('#status-paused-xh-xiang');
+  await waitFor("document.querySelector('#status-open-xh-xiang') && !document.querySelector('#status-open-xh-xiang').disabled");
+  await goto(CHECKOUT);
+  await settleQuote();
+  eq('9.24 暂停营业 → SHOP_PAUSED', 'SHOP_PAUSED', await blockCode());
+  eq('9.25 暂停时购物车仍在（2 件）', 2, await cartQty());
+  check('9.26 提示里给了「稍后重试」',
+    (await evaluate("document.querySelector('#block-actions').innerText")).includes('稍后重试'));
+
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#status-open-xh-xiang')");
+  await click('#status-open-xh-xiang');
+  await waitFor("document.querySelector('#status-paused-xh-xiang') && !document.querySelector('#status-paused-xh-xiang').disabled");
+  await goto(CHECKOUT);
+  await settleQuote();
+  eq('9.27 恢复营业后报价回到 ¥57.00', '¥57.00', await totalText());
+
+  /* 跨店菜品：篡改本地购物车，把别的店的菜塞进来 */
+  await evaluate(`localStorage.setItem('dshServerCart', JSON.stringify({
+    shopId:'xh-xiang', siteId:'xh', buildingId:'xh-b7',
+    items:{ 'xh-xiang-beef':1, 'yg-mixian-suan':1 }
+  }))`);
+  await goto(CHECKOUT);
+  await settleQuote();
+  eq('9.28 跨店菜品 → DISH_NOT_IN_SHOP', 'DISH_NOT_IN_SHOP', await blockCode());
+  check('9.29 报错指出这道菜不属于本店',
+    (await evaluate("document.querySelector('#block').innerText")).includes('DISH_NOT_IN_SHOP'));
+
+  /* 复原：价格回 26.00，购物车回到 1 份 */
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  await type('#price-xh-xiang-beef', '26.00');
+  await click('#save-xh-xiang-beef');
+  await waitFor("document.querySelector('#price-xh-xiang-beef').value === '26.00'");
+  await evaluate(`localStorage.setItem('dshServerCart', JSON.stringify({
+    shopId:'xh-xiang', siteId:'xh', buildingId:'xh-b7', items:{ 'xh-xiang-beef':1 }
+  }))`);
+  await goto(CHECKOUT);
+  await settleQuote();
+  eq('9.30 复原后合计回到 ¥25.00', '¥25.00', await totalText());
+
+  /* ============ 十、会话 → 确认报价 → 待支付订单 ============ */
+
+  console.log('\n十、建立会话后确认报价并创建待支付订单');
+
+  const barText = () => evaluate("(document.querySelector('#identity-bar')||{}).innerText || ''");
+  const confirmDisabled = () => evaluate("(()=>{var b=document.querySelector('#confirm-btn');return !b||b.disabled})()");
+
+  /* 读到的是浏览器自己的 cookie 会话，不是页面声明的身份 */
+  async function sessionInPage(studentId) {
+    return await evaluate(`fetch(${JSON.stringify(API_BASE)}+'/api/session',{method:'POST',credentials:'include',`
+      + `headers:{'Content-Type':'application/json'},body:JSON.stringify({studentId:${JSON.stringify(studentId)}})}).then(r=>r.status)`);
+  }
+  async function pageOrders() {
+    return await evaluate(`(async()=>{const r=await fetch(${JSON.stringify(API_BASE)}+'/api/orders',{credentials:'include'});`
+      + `const j=await r.json();return j.orders||[]})()`);
+  }
+
+  /* 未建立会话时：页面必须说清不能下单，按钮不可点 */
+  check('10.1 没有会话时页面提示不能下单', (await barText()).includes('还没有测试会话'), await barText());
+  check('10.2 没有会话时确认按钮不可用', await confirmDisabled());
+  await click('#confirm-btn');
+  await sleep(400);
+  check('10.3 没有会话时点确认不会离开结算页',
+    (await evaluate('location.pathname')) === '/checkout.html');
+
+  /* 用浏览器自己的 cookie 建立 stu-a 的会话 */
+  eq('10.4 建立测试会话 → 201', 201, await sessionInPage('stu-a'));
+  await reload();
+  await settleQuote();
+  check('10.5 身份条显示当前会话学生', (await barText()).includes('本地测试身份'), await barText());
+  check('10.6 会话建立后确认按钮可用', !(await confirmDisabled()));
+  await shot('18-checkout-session.png');
+
+  const beforeOrders = await pageOrders();
+  /* 连点两次：第一次把按钮变成「提交中…」，第二次点不出请求。
+     服务端那层幂等由接口测试并发打；这里验的是点了不会产生两笔。 */
+  await click('#confirm-btn');
+  try { await click('#confirm-btn'); } catch { /* 按钮已禁用，点不动是预期 */ }
+  check('10.7 确认后进入订单详情页',
+    await waitFor("location.pathname === '/order.html'", 10000));
+
+  const orderNo = await evaluate("(document.querySelector('#order-no')||{}).innerText || ''");
+  check('10.8 页面上有订单号', /^SO\d{8}-\d{4}$/.test(orderNo), orderNo);
+  eq('10.9 状态是待支付', 'pending_payment', await attr('#order-hero', 'data-status'));
+  eq('10.10 订单合计 ¥25.00', '¥25.00', await evaluate("document.querySelector('#order-total').innerText"));
+  check('10.11 明细里是小炒黄牛肉',
+    (await evaluate("document.querySelector('#order-items').innerText")).includes('小炒黄牛肉'));
+  check('10.12 说明金额按下单快照锁定',
+    (await text()).includes('下单快照') || (await text()).includes('快照锁定'),
+    (await text()).slice(0, 120));
+  await shot('15-order-pending.png');
+
+  const afterOrders = await pageOrders();
+  eq('10.13 连点两次只产生一笔订单', beforeOrders.length + 1, afterOrders.length);
+  eq('10.14 页面上的订单号就是库里那一笔', orderNo, afterOrders[0].no);
+  eq('10.15 订单归属会话里的学生', 'stu-a', afterOrders[0].studentId);
+
+  /* 刷新后仍能查看（会话在 cookie 里，刷新不丢） */
+  await reload();
+  await waitFor("!!document.querySelector('#order-no')");
+  eq('10.16 刷新后仍能查看订单', orderNo,
+    await evaluate("document.querySelector('#order-no').innerText"));
+
+  /* 改菜单价格：订单金额与单价都不能变 */
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  await type('#price-xh-xiang-beef', '40.00');
+  await click('#save-xh-xiang-beef');
+  await waitFor("document.querySelector('#price-xh-xiang-beef').value === '40.00'");
+
+  await goto(`${WEB}/order.html?no=${encodeURIComponent(orderNo)}`);
+  await waitFor("!!document.querySelector('#order-total')");
+  eq('10.17 改菜价后订单合计不变', '¥25.00',
+    await evaluate("document.querySelector('#order-total').innerText"));
+  check('10.18 订单明细仍是成交价 ¥26.00',
+    (await evaluate("document.querySelector('#order-items').innerText")).includes('¥26.00'));
+
+  await goto(WEB + '/console.html');
+  await waitFor("!!document.querySelector('#price-xh-xiang-beef')");
+  await type('#price-xh-xiang-beef', '26.00');
+  await click('#save-xh-xiang-beef');
+  await waitFor("document.querySelector('#price-xh-xiang-beef').value === '26.00'");
+
+  /* 再下一单：应当是新的订单号 */
+  await goto(SHOP_X);
+  await evaluate("localStorage.removeItem('dshServerCart');localStorage.removeItem('dshQuoteSeen')");
+  await reload();
+  await waitFor("!!document.querySelector('#add-xh-xiang-beef')");
+  await click('#add-xh-xiang-beef');
+  await waitFor("!!document.querySelector('#step-xh-xiang-beef')");
+  await click('#checkout');
+  await settleQuote();
+  await click('#confirm-btn');
+  check('10.19 第二单也进入订单详情页',
+    await waitFor("location.pathname === '/order.html'", 10000));
+  const orderNo2 = await evaluate("document.querySelector('#order-no').innerText");
+  check('10.20 独立下单拿到新的订单号', orderNo2 !== orderNo, orderNo2 + ' vs ' + orderNo);
+  eq('10.21 库里多了第二笔', afterOrders.length + 1, (await pageOrders()).length);
+
+  /* ============ 十一、确认那一刻价格变了 ============ */
+
+  console.log('\n十一、确认时服务端发现价格变了');
+
+  await goto(SHOP_X);
+  await evaluate("localStorage.removeItem('dshServerCart');localStorage.removeItem('dshQuoteSeen')");
+  await reload();
+  await waitFor("!!document.querySelector('#add-xh-xiang-beef')");
+  await click('#add-xh-xiang-beef');
+  await waitFor("!!document.querySelector('#step-xh-xiang-beef')");
+  await click('#checkout');
+  await settleQuote();
+  eq('11.0 页面先拿到 ¥25.00 的报价', '¥25.00', await totalText());
+
+  /* 绕过页面直接改价：模拟「学生看着报价，商家同时改了价」 */
+  await fetch(API_BASE + '/api/demo/dishes/xh-xiang-beef/price', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ priceCents: 3000 })
+  });
+
+  const beforeConfirm = (await pageOrders()).length;
+  await click('#confirm-btn');
+  await waitFor("!!document.querySelector('#quote-changed')", 10000);
+  check('11.1 确认时发现价格变了，页面停下来', (await count('#quote-changed')) === 1);
+  const changedText = await evaluate("document.querySelector('#quote-changed').innerText");
+  check('11.2 写清了哪一项变了（26.00 → 30.00）',
+    changedText.includes('26.00') && changedText.includes('30.00'), changedText.replace(/\n/g, ' | '));
+  eq('11.3 金额已按新价更新为 ¥27.00', '¥27.00', await totalText());
+  eq('11.4 这一次没有创建订单', beforeConfirm, (await pageOrders()).length);
+
+  const sheetInfo = await evaluate("(()=>{var s=document.querySelector('#bldg');"
+    + "var r=s.getBoundingClientRect();var cs=getComputedStyle(s);"
+    + "return {top:Math.round(r.top),h:Math.round(r.height),vh:window.innerHeight,"
+    + "on:s.classList.contains('on'),visibility:cs.visibility}})()");
+  check('11.5 没点换楼时，楼栋选择器不可见',
+    sheetInfo.visibility === 'hidden', JSON.stringify(sheetInfo));
+  await shot('17-checkout-quote-changed.png');
+
+  await click('#confirm-btn');
+  check('11.6 重新确认后才进订单页',
+    await waitFor("location.pathname === '/order.html'", 10000));
+  eq('11.7 新单按新价 ¥27.00 记账', '¥27.00',
+    await evaluate("document.querySelector('#order-total').innerText"));
+  eq('11.8 库里只多了一笔', beforeConfirm + 1, (await pageOrders()).length);
+
+  /* 复原菜价 */
+  await fetch(API_BASE + '/api/demo/dishes/xh-xiang-beef/price', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ priceCents: 2600 })
+  });
+
+  /* ============ 十二、两个独立浏览器会话 ============ */
+
+  console.log('\n十二、两个独立浏览器会话：各自身份与订单互不可见');
+
+  async function newContextPage(url) {
+    const { browserContextId } = await browserCdp.send('Target.createBrowserContext', { disposeOnDetach: false });
+    const { targetId } = await browserCdp.send('Target.createTarget', { url, browserContextId });
+    const { sessionId } = await browserCdp.send('Target.attachToTarget', { targetId, flatten: true });
+    await browserCdp.send('Page.enable', {}, sessionId);
+    await browserCdp.send('Runtime.enable', {}, sessionId);
+    /* 新上下文也要和主页面同一视口，否则按 390 裁图会把右边切掉 */
+    await browserCdp.send('Emulation.setDeviceMetricsOverride',
+      { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, sessionId);
+    return sessionId;
+  }
+  async function evalIn(sid, expr) {
+    const r = await browserCdp.send('Runtime.evaluate',
+      { expression: expr, returnByValue: true, awaitPromise: true }, sid);
+    if (r.exceptionDetails) {
+      throw new Error('上下文执行出错: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+    }
+    return r.result.value;
+  }
+  async function gotoIn(sid, url) {
+    await browserCdp.send('Page.navigate', { url }, sid);
+    await sleep(700);
+    for (let i = 0; i < 40; i++) {
+      if (await evalIn(sid, 'document.readyState === "complete"')) break;
+      await sleep(120);
+    }
+  }
+  async function shotIn(sid, name) {
+    await evalIn(sid, "(()=>{var t=document.getElementById('toast');if(t)t.classList.remove('on');"
+      + "document.querySelectorAll('.sheet').forEach(function(s){s.classList.remove('on')});window.scrollTo(0,0);})()");
+    await sleep(240);
+    const { data } = await browserCdp.send('Page.captureScreenshot', {
+      format: 'png', captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width: 390, height: 844, scale: 2 }
+    }, sid);
+    await fsp.writeFile(path.join(SHOTS, name), Buffer.from(data, 'base64'));
+  }
+
+  async function waitIn(sid, expr, ms = 6000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      try { if (await evalIn(sid, expr)) return true; } catch { /* 还没加载完 */ }
+      await sleep(120);
+    }
+    return false;
+  }
+  const fetchIn = (sid, path, init) => evalIn(sid,
+    `fetch(${JSON.stringify(API_BASE)}+${JSON.stringify(path)},${JSON.stringify({ credentials: 'include', ...init })})`
+    + `.then(async r=>({status:r.status, body:await r.json().catch(()=>null)}))`);
+
+  const sidA = await newContextPage(WEB + '/');
+  const sidB = await newContextPage(WEB + '/');
+  const sidC = await newContextPage(WEB + '/');
+  for (const [name, sid] of [['A', sidA], ['B', sidB], ['C', sidC]]) {
+    check(`12.0 会话 ${name} 的页面已就绪（origin 是静态页服务）`,
+      await waitIn(sid, "document.readyState === 'complete' && location.origin === " + JSON.stringify(WEB)),
+      String(await evalIn(sid, 'location.href')));
+  }
+
+  /* A：建立会话 → 建单 */
+  eq('12.1 A 建立 stu-a 会话',
+    201, await evalIn(sidA,
+      `fetch(${JSON.stringify(API_BASE)}+'/api/session',{method:'POST',credentials:'include',`
+      + `headers:{'Content-Type':'application/json'},body:JSON.stringify({studentId:'stu-a'})}).then(r=>r.status)`));
+
+  const payload = {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+    clientToken: 'tok-12-a-0001',
+    expected: {
+      totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+      deliveryCents: 0, discountCents: 300,
+      items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+    }
+  };
+  const createdA = await fetchIn(sidA, '/api/orders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+  });
+  eq('12.2 A 在自己的会话里建单成功', 201, createdA.status);
+  const noA = createdA.body.order.no;
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noA)}`);
+  check('12.3 A 能看到自己的订单', await waitIn(sidA, "!!document.querySelector('#order-no')"));
+  eq('12.4 A 看到的合计 ¥25.00', '¥25.00',
+    await evalIn(sidA, "(document.querySelector('#order-total')||{}).innerText || ''"));
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noA)}`);
+  check('12.5 A 刷新后仍能看到（会话在 cookie 里）',
+    await waitIn(sidA, "!!document.querySelector('#order-no')"));
+
+  /* B：另一个浏览器上下文，独立 cookie */
+  const sessB = await evalIn(sidB,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/session',{method:'POST',credentials:'include',`
+    + `headers:{'Content-Type':'application/json'},body:JSON.stringify({studentId:'stu-b'})})`
+    + `.then(async r=>({status:r.status,body:await r.json()}))`);
+  eq('12.6 B 建立 stu-b 会话', 201, sessB.status);
+  check('12.7 B 的会话属于 stu-b', sessB.body.session.studentId === 'stu-b',
+    JSON.stringify(sessB.body.session));
+
+  const listB = await fetchIn(sidB, '/api/orders', {});
+  eq('12.8 B 的订单列表里没有 A 的单',
+    0, (listB.body.orders || []).filter(o => o.no === noA).length);
+
+  const readAByB = await fetchIn(sidB, '/api/orders/' + encodeURIComponent(noA), {});
+  eq('12.9 B 按订单号读 A 的单 → 404', 404, readAByB.status);
+  eq('12.10 错误码 ORDER_NOT_FOUND', 'ORDER_NOT_FOUND', readAByB.body.error.code);
+
+  await gotoIn(sidB, `${WEB}/order.html?no=${encodeURIComponent(noA)}`);
+  check('12.11 B 打开 A 的订单页被拒',
+    await waitIn(sidB, "!!document.querySelector('#order-not-found')"));
+
+  /* 改 URL / 请求头 / 请求体都不能换身份 */
+  const byQuery = await fetchIn(sidB,
+    '/api/orders/' + encodeURIComponent(noA) + '?studentId=stu-a', {});
+  eq('12.12 查询串塞 studentId 换不了身份', 404, byQuery.status);
+
+  /* 身份头属于非简单请求头，浏览器连预检都过不了；
+     服务端忽略它的证据由接口测试用不受 CORS 限制的客户端验证（22.7）。 */
+  const headerBlocked = await evalIn(sidB,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/orders/'+${JSON.stringify(noA)},`
+    + `{credentials:'include',headers:{'X-Student-Id':'stu-a'}})`
+    + `.then(()=>'sent').catch(()=>'blocked')`);
+  eq('12.13 自定义身份头连浏览器预检都过不了', 'blocked', headerBlocked);
+
+  const newSessionInB = await evalIn(sidB,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/session',{method:'POST',credentials:'include',`
+    + `headers:{'Content-Type':'application/json'},body:JSON.stringify({studentId:'stu-b',`
+    + `X:'noop'})}).then(async r=>({status:r.status,body:await r.json()}))`);
+  eq('12.14 B 重新开会话仍是 B 自己', 'stu-b', newSessionInB.body.session.studentId);
+
+  /* C：完全没有会话 */
+  const noSessRead = await fetchIn(sidC, '/api/orders/' + encodeURIComponent(noA));
+  eq('12.15 没有会话读订单 → 401', 401, noSessRead.status);
+  eq('12.16 错误码 SESSION_REQUIRED', 'SESSION_REQUIRED', noSessRead.body.error.code);
+
+  const noSessList = await fetchIn(sidC, '/api/orders');
+  eq('12.17 没有会话列订单 → 401', 401, noSessList.status);
+
+  const noSessCreate = await fetchIn(sidC, '/api/orders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+  });
+  eq('12.18 没有会话建单 → 401', 401, noSessCreate.status);
+
+  await gotoIn(sidC, `${WEB}/order.html?no=${encodeURIComponent(noA)}`);
+  check('12.19 没有会话时订单页提示没有可信身份',
+    await waitIn(sidC, "!!document.querySelector('#order-no-session')"));
+
+  /* 公开查询不受影响 */
+  const publicShop = await fetchIn(sidC, '/api/shops?siteId=xh&buildingId=xh-b7');
+  eq('12.20 没有会话也能查门店', 200, publicShop.status);
+  const publicQuote = await fetchIn(sidC, '/api/quote', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang', items: [{ dishId: 'xh-xiang-beef', qty: 1 }] })
+  });
+  eq('12.21 没有会话也能报价', 200, publicQuote.status);
+
+  /* ============ 十三、模拟支付：页面状态与幂等 ============ */
+
+  console.log('\n十三、模拟支付的页面状态');
+
+  /* 注意括号：a || '' === 'x' 会被解析成 a || ('' === 'x')，恒真 —— 假通过 */
+  const payBoxState = `((document.querySelector('#pay-box')||{}).dataset||{}).state || ''`;
+  const payStateIs = (s) => `((${payBoxState}) === '${s}')`;
+  const orderUrl = (n) => `${WEB}/order.html?no=${encodeURIComponent(n)}`;
+
+  /* A 在第十二节建的那笔订单还没支付，直接用它 */
+  await gotoIn(sidA, orderUrl(noA));
+  check('13.1 待支付订单出现「模拟支付」',
+    await waitIn(sidA, payStateIs('pending')), await evalIn(sidA, payBoxState));
+  check('13.2 应付金额取自快照 ¥25.00',
+    (await evalIn(sidA, "(document.querySelector('#pay-box')||{}).innerText || ''")).includes('¥25.00'));
+  await shotIn(sidA, '19-order-payable.png');
+
+  /* 双击：前端只允许一次，服务端幂等由接口测试并发打 */
+  await evalIn(sidA,
+    "(()=>{var b=document.querySelector('#pay-btn');if(!b)return 'no-btn';b.click();b.click();return 'clicked'})()");
+  check('13.3 双击后进入已支付', await waitIn(sidA, payStateIs('paid')), await evalIn(sidA, payBoxState));
+  check('13.4 已支付后不再提供付款按钮',
+    await evalIn(sidA, "!document.querySelector('#pay-btn')"));
+  check('13.5 页面写明待商家接单',
+    (await evalIn(sidA, "(document.querySelector('#pay-box')||{}).textContent || ''")).includes('待商家接单'),
+    await evalIn(sidA, "(document.querySelector('#pay-box')||{}).textContent || 'no-box'"));
+
+  const afterPay = await fetchIn(sidA, `/api/orders/${noA}/payments`);
+  eq('13.6 双击只产生一条尝试', 1, (afterPay.body.payment.attempts || []).length);
+  check('13.7 只有一笔有效流水', !!afterPay.body.payment.transaction);
+  check('13.8 流水金额是 25 元', afterPay.body.payment.transaction.amountCents === 2500);
+  await shotIn(sidA, '20-order-paid.png');
+
+  /* 刷新后仍在 */
+  await gotoIn(sidA, orderUrl(noA));
+  check('13.9 刷新后仍是已支付', await waitIn(sidA, payStateIs('paid')));
+  check('13.10 刷新后金额没变',
+    (await evalIn(sidA, "(document.querySelector('#pay-box')||{}).innerText || ''")).includes('¥25.00'));
+
+  /* 失败 → 可重试 → 成功 */
+  const payPayload = {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+    clientToken: 'tok-13-fail-order',
+    expected: {
+      totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+      deliveryCents: 0, discountCents: 300,
+      items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+    }
+  };
+  const madeFail = await fetchIn(sidA, '/api/orders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payPayload)
+  });
+  eq('13.11 为失败场景新建一笔订单', 201, madeFail.status);
+  const noFail = madeFail.body.order.no;
+  await fetchIn(sidA, `/api/orders/${noFail}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-13-fail-1', simulate: 'failure' })
+  });
+  await gotoIn(sidA, orderUrl(noFail));
+  check('13.12 明确失败后页面显示可重试',
+    await waitIn(sidA, payStateIs('failed')), await evalIn(sidA, payBoxState));
+  check('13.13 失败提示里有原因',
+    (await evalIn(sidA, "(document.querySelector('#pay-box')||{}).innerText || ''")).includes('失败'));
+  await evalIn(sidA, "(()=>{var b=document.querySelector('#pay-retry');if(!b)return 'no';b.click();return 'ok'})()");
+  check('13.14 重试后成功进入待商家接单',
+    await waitIn(sidA, payStateIs('paid')), await evalIn(sidA, payBoxState));
+  const failThenOk = await fetchIn(sidA, `/api/orders/${noFail}/payments`);
+  eq('13.15 失败与成功两条尝试都保留', ['failed', 'succeeded'],
+    (failThenOk.body.payment.attempts || []).map(a => a.status));
+  eq('13.16 成功流水仍然只有一笔',
+    1, (failThenOk.body.payment.transactions || [failThenOk.body.payment.transaction]).filter(Boolean).length);
+
+  /* 超时：服务端处理了，学生没拿到响应 —— 重开页面应查回结果 */
+  const madeTimeout = await fetchIn(sidA, '/api/orders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payPayload, clientToken: 'tok-13-timeout-order' })
+  });
+  eq('13.17 为超时场景新建一笔订单', 201, madeTimeout.status);
+  const noTimeout = madeTimeout.body.order.no;
+  /* 这一发请求发出去了（服务端会处理），但页面不消费返回值 */
+  await fetchIn(sidA, `/api/orders/${noTimeout}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-13-timeout-1' })
+  });
+  await gotoIn(sidA, orderUrl(noTimeout));
+  check('13.18 重开页面能查回已支付结果',
+    await waitIn(sidA, payStateIs('paid')), await evalIn(sidA, payBoxState));
+  const timeoutRec = await fetchIn(sidA, `/api/orders/${noTimeout}/payments`);
+  eq('13.19 没有因此多开一次支付', 1, (timeoutRec.body.payment.attempts || []).length);
+
+  /* 隔离：B 与无会话都动不了 A 的单 */
+  const bPayA = await fetchIn(sidB, `/api/orders/${noFail}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-13-bbbb' })
+  });
+  eq('13.20 B 替 A 支付被拒（404）', 404, bPayA.status);
+  const cPayA = await fetchIn(sidC, `/api/orders/${noFail}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-13-nosess' })
+  });
+  eq('13.21 无会话支付被拒（401）', 401, cPayA.status);
+  eq('13.22 无会话读支付记录被拒（401）',
+    401, (await fetchIn(sidC, `/api/orders/${noFail}/payments`)).status);
+
+  check('13.23 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
+  /* ---------------- 汇总 ---------------- */
+
+  const failed = results.filter(r => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} 通过`);
+  if (failed.length) {
+    console.log('失败：\n' + failed.map(f => ' - ' + f.name + (f.detail ? ' :: ' + f.detail : '')).join('\n'));
+    ok = failed.length === 0;
+  }
+} catch (e) {
+  ok = false;
+  console.error('\n[致命] ' + (e && e.stack || e));
+} finally {
+  try { cdp && cdp.ws.close(); } catch {}
+  try { proc && proc.kill(); } catch {}
+  try { await stopApi(); } catch {}
+  staticServer.close();
+  await sleep(300);
+  if (profile) fs.rmSync(profile, { recursive: true, force: true });
+  fs.rmSync(DATA_TMP, { recursive: true, force: true });
+}
+
+process.exit(ok ? 0 : 1);

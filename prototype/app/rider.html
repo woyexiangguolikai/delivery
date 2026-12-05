@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#1A110C">
+<title>骑手端 · 云栖配送</title>
+<link rel="stylesheet" href="../assets/tokens.css">
+<link rel="stylesheet" href="../assets/app.css">
+<style>
+  :root{--n-jade:#8FBE94}
+  .idbar{display:flex;align-items:center;gap:8px;padding:4px 0 2px}
+  .idbar .who{font-size:11.5px;color:var(--n-ink-3)}
+  .idbar .sw{margin-left:auto;display:flex;background:rgba(var(--light-rgb),.08);border-radius:9px;padding:2px}
+  .idbar .sw button{height:26px;padding:0 10px;border-radius:7px;font-size:11.5px;font-weight:600;color:var(--n-ink-3)}
+  .idbar .sw button.on{background:var(--accent);color:var(--on-accent)}
+
+  .k{font-size:11.5px;font-weight:650;letter-spacing:.1em;color:var(--accent);display:flex;align-items:center;gap:6px}
+  .k::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}
+  .dest{font-size:27px;line-height:1.18;font-weight:800;letter-spacing:-.03em;margin-top:9px}
+  .dest-m{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;font-size:12.5px;color:var(--n-ink-2);margin-top:8px}
+  .dest-m .mono{color:var(--n-ink-1);font-size:12.5px}
+
+  .timebox{position:relative;overflow:hidden;margin-top:14px;display:flex;align-items:flex-end;justify-content:space-between;gap:12px;
+    padding:12px 14px 14px;background:var(--night-2);border:1px solid var(--night-line);border-radius:13px}
+  .timebox .lb{font-size:11.5px;color:var(--n-ink-3)}
+  .timebox .big{font-family:var(--mono);font-size:24px;font-weight:600;letter-spacing:-.03em;line-height:1;margin-top:4px}
+  .timebox .due{text-align:right;font-size:11px;color:var(--n-ink-3);line-height:1.55}
+  .timebox .due b{display:block;font-family:var(--mono);font-size:13px;color:var(--n-ink-1);font-weight:600}
+  .meter{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(var(--light-rgb),.09)}
+  .meter i{display:block;height:100%;background:var(--accent)}
+
+  .steps{position:relative;display:grid;grid-template-columns:repeat(4,1fr);margin:18px 0 2px}
+  .steps::before,.steps::after{content:"";position:absolute;top:5px;height:1px}
+  .steps::before{left:12.5%;width:25%;background:var(--n-jade);opacity:.55}
+  .steps::after{left:37.5%;width:50%;background-image:linear-gradient(90deg,rgba(var(--light-rgb),.34) 0 4px,transparent 4px 8px);background-size:8px 1px}
+  .steps li{display:flex;flex-direction:column;align-items:center;gap:5px;text-align:center}
+  .steps i{width:11px;height:11px;border-radius:50%;background:var(--night);border:1px solid rgba(var(--light-rgb),.26);position:relative;z-index:1}
+  .steps .done i{background:var(--n-jade);border-color:var(--n-jade)}
+  .steps .now i{background:var(--accent);border-color:var(--accent);box-shadow:0 0 0 4px rgba(184,55,24,.24)}
+  .steps b{font-size:11.5px;font-weight:600;color:var(--n-ink-3)}
+  .steps .done b{color:var(--n-ink-2)}
+  .steps .now b{color:var(--n-ink-1)}
+  .steps time{font-family:var(--mono);font-size:11px;color:var(--n-ink-3)}
+
+  .pn{margin-top:12px;background:var(--night-2);border:1px solid var(--night-line);border-radius:15px;padding:14px 15px}
+  .pn-h{display:flex;align-items:center;gap:8px;font-size:11.5px;font-weight:650;letter-spacing:.06em;color:var(--n-ink-3);margin-bottom:9px}
+  .pn-h .ln{flex:1;height:1px;background:var(--night-line)}
+  .pn-h .tag{font-family:var(--mono);font-size:11.5px;color:var(--n-ink-2);background:none;padding:0}
+
+  .opt2{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:12px;border-radius:11px;
+    border:1px solid var(--night-line);background:rgba(var(--light-rgb),.02);font:inherit;color:inherit;margin-bottom:7px}
+  .opt2 .rd{width:17px;height:17px;border-radius:50%;border:1.5px solid rgba(var(--light-rgb),.34);flex:none;display:grid;place-items:center}
+  .opt2 .rd::after{content:"";width:7px;height:7px;border-radius:50%;background:transparent}
+  .opt2.on{border-color:rgba(184,55,24,.55);background:rgba(184,55,24,.10)}
+  .opt2.on .rd{border-color:var(--accent)}
+  .opt2.on .rd::after{background:var(--accent)}
+  .opt2 .oi{flex:1}
+  .opt2 .oi b{display:block;font-size:13.5px;font-weight:600}
+  .opt2 .oi i{display:block;font-style:normal;font-size:11px;color:var(--n-ink-3);margin-top:2px}
+
+  .hallcard{background:var(--night-2);border:1px solid var(--night-line);border-radius:15px;padding:14px 15px;margin-top:10px}
+  .hallcard .t{display:flex;align-items:center;gap:7px}
+  .hallcard .t b{font-size:14px;font-weight:700}
+  .hallcard .t .tag{margin-left:auto}
+  .hallcard .p{display:flex;gap:10px;margin-top:10px;font-size:11.5px;color:var(--n-ink-2);line-height:1.6}
+  .hallcard .p .k2{color:var(--n-ink-3);width:44px;flex:none}
+  .hallcard .ft{display:flex;align-items:center;gap:9px;margin-top:12px;padding-top:11px;border-top:1px solid var(--night-line)}
+  .hallcard .ft .m{flex:1;font-size:11px;color:var(--n-ink-3)}
+  .hallcard .ft .m b{display:block;font-family:var(--mono);font-size:14px;color:var(--n-ink-1);margin-top:2px}
+
+  .split{margin-top:12px;display:flex;gap:9px;align-items:flex-start;padding:11px 13px;border:1px dashed rgba(var(--light-rgb),.20);border-radius:11px}
+  .split svg{width:15px;height:15px;flex:none;margin-top:1px;color:var(--n-ink-3)}
+  .split p{font-size:11px;line-height:1.6;color:var(--n-ink-2)}
+  .split b{color:var(--n-ink-1);font-weight:650}
+
+  .actions{position:absolute;left:0;right:0;bottom:0;z-index:40;padding:24px 18px calc(env(safe-area-inset-bottom) + 12px);
+    background:linear-gradient(to bottom,rgba(26,17,12,0) 0%,rgba(26,17,12,.92) 24%,var(--night) 50%)}
+  .act-row{display:flex;gap:8px;margin-bottom:9px}
+  .act-row button{flex:1;height:42px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;gap:5px;
+    font-size:11.5px;font-weight:600;color:var(--n-ink-2);border:1px solid var(--night-line)}
+  .act-row button svg{width:14px;height:14px}
+  .next-hint{text-align:center;font-size:11px;color:var(--n-ink-3);margin-bottom:6px}
+
+  .earn-row{display:flex;align-items:center;gap:10px;padding:12px 15px;border-bottom:1px solid var(--night-line)}
+  .earn-row .g{flex:1}
+  .earn-row b{font-size:13px;font-weight:600}
+  .earn-row .s{font-size:11px;color:var(--n-ink-3);margin-top:2px}
+  .earn-row .v{font-family:var(--mono);font-size:14px;font-weight:600}
+  .big-num{font-family:var(--mono);font-size:34px;font-weight:600;letter-spacing:-.03em;line-height:1}
+</style>
+</head>
+<body class="app-body">
+<div class="app app--night" id="app">
+  <div id="sb"></div>
+  <header id="bar"></header>
+  <main class="page page--nobar" id="page"></main>
+  <nav class="tabbar" id="tabs"></nav>
+  <div id="bottom"></div>
+  <div class="scrim" id="scrim" onclick="UI.closeSheet()"></div>
+  <div class="sheet" id="sheet"></div>
+</div>
+<script src="../assets/store.js"></script>
+<script src="../assets/ui.js"></script>
+<script>
+var S, T, O, me = ((function(){try{return new URLSearchParams(location.search).get('me')||'A'}catch(e){return 'A'}})()), local = { station: '3 号楼架空层驿站' };
+
+function route() { return (location.hash || '#/hall').slice(2).split('?')[0].split('/')[0] || 'hall'; }
+function qno() {
+  var h = location.hash || '', i = h.indexOf('?');
+  if (i < 0) return null;
+  var m = h.slice(i + 1).match(/(?:^|&)no=([^&]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+function openTask(no) { location.hash = '#/task?no=' + encodeURIComponent(no); }
+
+function render() {
+  S = Store.get();
+  var want = qno();
+  if (want) Store.focus(want);
+  O = Store.current(S);
+  T = Store.totals(S);
+  var r = route();
+  var tabs = [['hall', '大厅', 'nav'], ['task', '进行中', 'bike'], ['earn', '收入', 'wallet'], ['me', '我的', 'user']];
+  UI.$('#sb').innerHTML = UI.statusHTML();
+  UI.$('#tabs').style.display = r === 'task' ? 'none' : '';
+  UI.$('#page').className = 'page ' + (r === 'task' ? 'page--actions' : 'page--nobar');
+  UI.$('#tabs').innerHTML = tabs.map(function (t) {
+    return '<a href="#/' + t[0] + '" class="' + (r === t[0] ? 'on' : '') + '"><span class="wrap">' + UI.ic(t[2], 21) + t[1] + '</span></a>';
+  }).join('');
+  ({ hall: vHall, task: vTask, earn: vEarn, me: vMe }[r] || vHall)();
+}
+
+function idBar(title) {
+  return '<div class="idbar" style="padding:2px 0 0"><span class="who">当前身份</span>' +
+    '<span style="font-size:11.5px;font-weight:650;color:var(--n-ink-1)">' + Store.RIDERS[me].name + ' · ' + Store.RIDERS[me].tag + '</span>' +
+    '<span class="sw"><button class="' + (me === 'A' ? 'on' : '') + '" onclick="me=\'A\';render()">兼职 A</button>' +
+    '<button class="' + (me === 'B' ? 'on' : '') + '" onclick="me=\'B\';render()">全职 B</button></span></div>';
+}
+
+/* ---------------- 任务大厅 ---------------- */
+/* 每一段任务都带单号：两笔订单同时在进行时，各自一张卡，抢哪一段就落到哪一单上。 */
+function vHall() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>任务大厅</h1>' +
+    '<button class="icon-btn" onclick="UI.toast(\'演示：刷新任务\')">' + UI.ic('refresh', 19) + '</button></div>';
+  /* 段次不绑人：开放的一段、二段谁都能抢；已经接走的只会回到接单那个人的列表里 */
+  var mine = Store.riderTasks(S, me);
+  var html = idBar();
+
+  html += '<p class="small" style="color:var(--n-ink-3);margin:10px 0 0;line-height:1.6">云栖校区站 · 3 号楼架空层驿站<br>抢单后 30 秒内确认，否则释放回池。一段二段谁都能接，按单号分开抢。</p>';
+
+  if (!mine.length) {
+    html += '<div class="center" style="padding:52px 10px">' + UI.ic('box', 34) +
+      '<div style="font-size:14px;font-weight:650;margin-top:12px">暂时没有可接的任务</div>' +
+      '<div class="small" style="color:var(--n-ink-3);margin-top:6px;line-height:1.6">新任务出现会推送到这里。<br>当前订单可能还在商家手里，或已被其他骑手接走。</div></div>';
+  } else {
+    html += mine.map(function (x) {
+      var o = x.order, t = Store.totals(S, o.no);
+      var qty = t.items.reduce(function (a, b) { return a + b.qty; }, 0);
+      if (x.kind === 'seg1') {
+        return '<div class="hallcard"><div class="t"><b>一段 · 送到中转站</b><span class="tag tag--night">' +
+          (x.state === 'open' ? '待抢' : '已接') + '</span></div>' +
+          '<div class="p"><span class="k2">单</span><span class="mono">' + o.no + '</span></div>' +
+          '<div class="p"><span class="k2">取</span><span>湘味小炒（云栖店）· 一层 B-12</span></div>' +
+          '<div class="p"><span class="k2">存</span><span>3 号楼架空层驿站</span></div>' +
+          '<div class="p"><span class="k2">件</span><span>' + qty + ' 件 · 约 1.2 km</span></div>' +
+          '<div class="ft"><span class="m">本段计件<b>¥2.00</b></span>' +
+          (x.state === 'open'
+            ? '<button class="btn btn--sm btn--signal" id="take-' + o.no + '" onclick="claim(\'' + o.no + '\',\'seg1\')">抢这一段</button>'
+            : '<button class="btn btn--sm btn--ghost" onclick="openTask(\'' + o.no + '\')">继续任务</button>') +
+          '</div></div>';
+      }
+      var taken = x.state === 'taken';
+      return '<div class="hallcard"><div class="t"><b>二段 · 从中转站送达</b><span class="tag ' + (taken ? 'tag--ox' : 'tag--night') + '">' +
+        (taken ? '已被接走' : x.state === 'open' ? '待抢' : '已接') + '</span></div>' +
+        '<div class="p"><span class="k2">单</span><span class="mono">' + o.no + '</span></div>' +
+        '<div class="p"><span class="k2">取</span><span>3 号楼架空层驿站 · 凭取餐标识</span></div>' +
+        '<div class="p"><span class="k2">送</span><span>' + o.addr.building + ' · ' + o.addr.point + '</span></div>' +
+        '<div class="p"><span class="k2">件</span><span>' + qty + ' 件</span></div>' +
+        (taken
+          ? '<div class="split" style="margin-top:10px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4m0 4h.01"/></svg><p>这一段在 12 秒前被 <b>周强</b> 接走。同站同时抢只会有一个人成功，刷新后任务会消失。</p></div>' +
+             '<div class="ft"><span class="m">本段计件<b>¥3.00</b></span><button class="btn btn--sm btn--ghost" onclick="location.hash=\'#/hall\';UI.toast(\'已刷新，任务已被接走\')">刷新任务</button></div>'
+          : '<div class="ft"><span class="m">本段计件<b>¥3.00</b></span>' +
+            (x.state === 'open'
+              ? '<button class="btn btn--sm btn--signal" id="take-' + o.no + '" onclick="claim(\'' + o.no + '\',\'seg2\')">抢这一段</button>'
+              : '<button class="btn btn--sm btn--ghost" onclick="openTask(\'' + o.no + '\')">继续任务</button>') + '</div>') +
+        '</div>';
+    }).join('');
+  }
+  UI.$('#page').innerHTML = html;
+  UI.$('#bottom').innerHTML = '';
+}
+
+/* ---------------- 进行中 ---------------- */
+/* 绑在一笔单上：优先用路由里的 ?no=；没给就取「我名下的第一段」，
+   按订单号挑，不按时间取最后一笔——否则处理 A 单会落到 B 单上。 */
+function vTask() {
+  var o = O;
+  if (!o) {
+    o = Store.ordersOf(S).filter(function (x) {
+      return (x.seg1.rider === me && x.seg1.stationOff == null && ['seg1Claimed', 'picked'].indexOf(x.status) >= 0) ||
+             (x.seg2.rider === me && x.seg2.deliveredOff == null && ['seg2Claimed', 'seg2Picked'].indexOf(x.status) >= 0);
+    })[0] || null;
+  }
+  var st = o ? o.status : null;
+  local.taskNo = o ? o.no : null;
+  var T2 = Store.totals(S, o ? o.no : null);
+  /* 我在这单上是哪一段：先看没做完的，再看做完的。
+     段次不按身份预设——A 也可能在二段，B 也可能在一段。 */
+  var seg = null;
+  if (o) {
+    if (o.seg2.rider === me && o.seg2.deliveredOff == null) seg = 'seg2';
+    else if (o.seg1.rider === me && o.seg1.stationOff == null) seg = 'seg1';
+    else if (o.seg2.rider === me) seg = 'seg2done';
+    else if (o.seg1.rider === me) seg = 'seg1done';
+  }
+
+  if (!seg) {
+    UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>进行中</h1><span></span></div>';
+    UI.$('#page').innerHTML = idBar() + '<div class="center" style="padding:60px 14px">' + UI.ic('bike', 34) +
+      '<div style="font-size:14px;font-weight:650;margin-top:12px">手上没有进行中的任务</div>' +
+      '<div class="small" style="color:var(--n-ink-3);margin-top:6px">去任务大厅抢一段或二段，页面会绑定到那一单的订单号。</div></div>';
+    UI.$('#bottom').innerHTML = '';
+    return;
+  }
+
+  var cfg = {
+    seg1Claimed: { k: '下一步 · 取餐', dest: '湘味小炒（云栖店）', m: ['一层 B-12 · 出餐口', '到店报 #' + o.no.slice(-4)], btn: '确认取餐', hint: '确认后开始配送，学生看到「配送中」', step: 0 },
+    picked: { k: '下一步 · 入站', dest: local.station, m: ['距离 240 m · 骑行 2 分钟', '餐品 4 件'], btn: '确认入站', hint: '入站后一段结束，二段开放给同站骑手', step: 1 },
+    seg2Claimed: { k: '下一步 · 取走', dest: local.station, m: ['凭取餐标识取走', '核对 4 件，确认无洒漏'], btn: '确认出站', hint: '出站后学生仍看到「配送中」', step: 2 },
+    seg2Picked: { k: '下一步 · 送达', dest: o.addr.building, m: [o.addr.point + ' · 电话 138****6621', '承诺 ' + UI.hhmm(44) + ' 前'], btn: '确认送达', hint: '送达后由学生确认取餐', step: 3 }
+  }[st];
+
+  if (!cfg || seg === 'seg1done' || seg === 'seg2done') {
+    var aDone = seg === 'seg1done';
+    UI.$('#bar').innerHTML = '<div class="appbar appbar--plain"><h1>' + (aDone ? '一段完成' : '任务完成') + '</h1><span></span></div>';
+    UI.$('#page').innerHTML = idBar() +
+      '<div class="center" style="padding:38px 14px">' + UI.ic('check', 38) +
+      '<div style="font-size:20px;font-weight:800;margin-top:12px">' + (aDone ? '一段完成，已入站' : '任务完成') + '</div>' +
+      '<div class="small" style="color:var(--n-ink-3);margin-top:6px">' +
+        (aDone ? UI.hhmm(o.seg1.stationOff) + ' 已放到 3 号楼架空层驿站' : UI.hhmm(o.seg2.deliveredOff) + ' 已送达 ' + o.addr.building) + '</div></div>' +
+      '<div class="pn"><div class="pn-h"><span>本单记录</span><span class="ln"></span></div>' +
+      '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">单号</span><span class="mono">' + o.no + '</span></div>' +
+      (aDone
+        ? '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">你的段次</span><span>一段 · ' + Store.RIDERS[me].name + '</span></div>' +
+          '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">' + (Store.RIDERS[me].type === 'full' ? '工作量' : '本段计件') + '</span><span class="mono" style="color:var(--n-jade)">' +
+            (Store.RIDERS[me].type === 'full' ? '全职 +1 次（不另计件）' : UI.money(Store.PAY.seg1)) + '</span></div>' +
+          '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">二段</span><span>' + (o.seg2.rider ? '已由 ' + Store.RIDERS[o.seg2.rider].name + ' 接走' : '已开放给同站骑手') + '</span></div>'
+        : '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">你的段次</span><span>二段 · ' + Store.RIDERS[me].name + '</span></div>' +
+          '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">' + (Store.RIDERS[me].type === 'full' ? '工作量' : '本段计件') + '</span><span class="mono" style="color:var(--n-jade)">' +
+            (Store.RIDERS[me].type === 'full' ? '全职 +1 次（不另计件）' : UI.money(Store.PAY.seg2)) + '</span></div>') +
+      '</div>' +
+      (aDone ? '<div class="split" style="margin-top:12px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5"/></svg><p>去大厅看看有没有新任务。<b>重复确认入站不会重复计薪。</b></p></div>' : '');
+    UI.$('#bottom').innerHTML = '';
+    return;
+  }
+
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--left"><button class="icon-btn" onclick="location.hash=\'#/hall\'" aria-label="回大厅">' + UI.ic('back', 21) + '</button><h1>配送中</h1>' +
+    '<span class="tag tag--signal" style="justify-self:end;margin-right:6px">' + (seg === 'seg1' ? '一段' : '二段') + '</span></div>';
+
+  UI.$('#page').innerHTML =
+    '<p class="k">' + cfg.k + '</p>' +
+    '<h2 class="dest">' + cfg.dest + '</h2>' +
+    '<p class="dest-m"><span>' + cfg.m[0] + '</span><span style="color:rgba(var(--light-rgb),.28)">·</span><span>' + cfg.m[1] + '</span></p>' +
+    '<div class="timebox"><div><div class="lb">承诺送达</div><div class="big">' + UI.hhmm(44) + '</div></div>' +
+      '<div class="due">剩余<b>' + remain() + '</b>' + (seg === 'seg1' ? '一段已用 ' : '二段已用 ') + (st === 'seg1Claimed' ? '12' : st === 'picked' ? '19' : st === 'seg2Claimed' ? '2' : '5') + ' 分</div>' +
+      '<div class="meter"><i style="width:' + (st === 'seg1Claimed' ? 30 : st === 'picked' ? 48 : st === 'seg2Claimed' ? 62 : 80) + '%"></i></div></div>' +
+    '<ol class="steps">' +
+      '<li class="done"><i></i><b>取餐</b><time>' + UI.hhmm(19) + '</time></li>' +
+      '<li class="' + (st === 'seg1Claimed' || st === 'picked' ? 'now' : 'done') + '"><i></i><b>入站</b><time>' + (o.seg1.stationOff != null ? UI.hhmm(o.seg1.stationOff) : st === 'picked' ? '现在' : '—') + '</time></li>' +
+      '<li class="' + (st === 'seg2Claimed' ? 'now' : st === 'seg2Picked' ? 'done' : '') + '"><i></i><b>二段</b><time>' + (o.seg2.claimedOff != null ? UI.hhmm(o.seg2.claimedOff) : '待接') + '</time></li>' +
+      '<li class="' + (st === 'seg2Picked' ? 'now' : '') + '"><i></i><b>送达</b><time>' + (o.seg2.deliveredOff != null ? UI.hhmm(o.seg2.deliveredOff) : '--:--') + '</time></li>' +
+    '</ol>' +
+    (st === 'picked' ? stationPanel() : '') +
+    (st === 'seg2Claimed' ? '<div class="pn"><div class="pn-h"><span>取餐核对</span><span class="ln"></span><span class="tag">#' + o.no.slice(-4) + ' · 4 件</span></div>' +
+      T2.items.map(function (i) {
+        return '<div style="display:flex;align-items:baseline;gap:8px;padding:5px 0;font-size:12.5px"><span style="flex:1">' + i.name + '</span><span class="mono" style="color:var(--n-ink-2)">×' + i.qty + '</span></div>';
+      }).join('') + '</div>' : '') +
+    '<div class="split"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3m12 6l6-6"/></svg>' +
+      '<p>' + (seg === 'seg1' ? '入站后一段结束，系统只开<b>一条二段任务</b>。<br>二段由同站骑手接走，你不用等餐。' : '你接的是二段。<b>学生看不到段次</b>，全程只显示配送中。') + '</p></div>';
+
+  UI.$('#bottom').innerHTML = '<div class="actions"><div class="act-row">' +
+      '<button onclick="reportSheet()">' + UI.ic('alert', 14) + '上报异常</button>' +
+      '<button onclick="UI.toast(\'演示：联系调度\')">' + UI.ic('phone', 14) + '联系调度</button></div>' +
+      '<div class="next-hint">' + cfg.hint + '</div>' +
+      '<button class="btn btn--signal btn--lg btn--block" onclick="confirmStep(\'' + o.no + '\')">' + cfg.btn + '</button></div>';
+}
+
+function remain() {
+  var o = Store.orderBy(S, local.taskNo) || Store.current(S) || { seg1: {}, seg2: {} };
+  var used = o.seg2.claimedOff ? 29 : o.seg1.pickedOff ? 19 : 12;
+  var left = Math.max(3, 44 - used);
+  return left + ' 分钟';
+}
+function stationPanel() {
+  return '<div class="pn"><div class="pn-h"><span>放到哪个中转站</span><span class="ln"></span><span class="tag">#' + ((Store.orderBy(S, local.taskNo) || {}).no || '—').slice(-4) + ' · ' + (Store.totals(S, local.taskNo).items || []).reduce(function (a, b) { return a + b.qty; }, 0) + ' 件</span></div>' +
+    ['3 号楼架空层驿站|顺路 240 m · 已有 2 单在此|顺路', '南门驿站|绕行 610 m · 已有 5 单在此|'].map(function (x) {
+      var p = x.split('|');
+      return '<button class="opt2 ' + (local.station === p[0] ? 'on' : '') + '" onclick="local.station=\'' + p[0] + '\';render()">' +
+        '<span class="rd"></span><span class="oi"><b>' + p[0] + '</b><i>' + p[1] + '</i></span>' +
+        (p[2] ? '<span class="tag tag--signal">' + p[2] + '</span>' : '') + '</button>';
+    }).join('') + '</div>';
+}
+/* 确认动作带身份：只有这一段记录在案的骑手才改得动。
+   重复点只会得到 dup，不会重复计工作量，也不会再开一条二段任务。 */
+function claim(no, seg) {
+  var r = seg === 'seg1' ? Store.claimSeg1(no, me) : Store.claimSeg2(no, me);
+  if (!r.ok) {
+    UI.toast(r.block === 'taken'
+      ? '这一段已经被 ' + (r.by && Store.RIDERS[r.by] ? Store.RIDERS[r.by].name : '别人') + ' 接走'
+      : '现在还不能接这一段');
+    render();
+    return;
+  }
+  UI.toast('抢单成功');
+  openTask(no);
+}
+function confirmStep(no) {
+  var o = Store.orderBy(S, no);
+  if (!o) return;
+  var st = o.status, r = null;
+  if (st === 'seg1Claimed') { r = Store.pickup(o.no, me); if (r.ok) UI.toast(r.dup ? '这一单已经取过餐' : '已取餐，开始配送'); }
+  else if (st === 'picked') { r = Store.station(o.no, me); if (r.ok) UI.toast(r.dup ? '已经入过站，二段不会重复开' : '已入站，一段完成'); }
+  else if (st === 'seg2Claimed') { r = Store.leave(o.no, me); if (r.ok) UI.toast(r.dup ? '已经出过站' : '已出站'); }
+  else if (st === 'seg2Picked') { r = Store.deliver(o.no, me); if (r.ok) UI.toast(r.dup ? '已经确认过送达，不重复计工作量' : '已送达'); }
+  if (r && !r.ok) {
+    UI.toast(r.block === 'not-yours' ? '这一段不是你的，操作没有生效' : '当前状态不能确认');
+    render();
+  }
+}
+function reportSheet() {
+  var rs = ['餐品洒漏', '商家未出餐', '联系不上学生', '车辆故障', '其他'];
+  UI.$('#sheet').innerHTML = '<div class="grab"></div><h3>上报异常</h3><p class="lead">上报后调度会收到工单，当前任务不会自动释放。</p>' +
+    rs.map(function (r, i) { return '<button class="opt ' + (i === 0 ? 'on' : '') + '" onclick="UI.closeSheet();UI.toast(\'已上报：' + r + '，调度收到工单\')"><span class="rd"></span><span class="oi"><b>' + r + '</b></span></button>'; }).join('') +
+    '<button class="btn btn--ghost btn--block" onclick="UI.closeSheet()">取消</button>';
+  UI.openSheet('sheet');
+}
+
+/* ---------------- 收入 ---------------- */
+/* 按「人 + 工资期间」读薪酬：明细逐段列出、每段都能追到原订单号。
+   兼职按段计件，全职只记工作量、按当月月薪。发放记录来自站长登记的那几张凭证。 */
+function vEarn() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>收入</h1><span></span></div>';
+  var p = Store.payroll(S, me);
+  var r = Store.RIDERS[me];
+  var html = idBar() +
+    '<div style="margin-top:14px"><div style="font-size:11.5px;color:var(--n-ink-3)">' + p.period + ' 应付</div>' +
+    '<div class="big-num" style="margin-top:6px">' + UI.money(p.due) + '</div>' +
+    '<div class="small" style="color:var(--n-ink-3);margin-top:4px">' + p.dueNote + '</div></div>';
+
+  if (r.type === 'part') {
+    html += '<div class="pn"><div class="pn-h"><span>计件明细</span><span class="ln"></span><span class="tag">' + p.workload.total + ' 段</span></div>' +
+      (p.rows.length
+        ? p.rows.map(function (x) {
+            return '<div class="earn-row" style="padding-left:0;padding-right:0"><div class="g"><b>' + x.label + '</b>' +
+              '<div class="s">' + x.no + ' · ' + x.atLabel + '</div></div><span class="v">' + UI.money(x.amount) + '</span></div>';
+          }).join('')
+        : '<div style="padding:14px 0;font-size:11.5px;color:var(--n-ink-3)">还没有完成的段。确认入站（一段）或确认送达（二段）后才会记账。</div>') +
+      '</div>' +
+      '<div class="pn"><div class="pn-h"><span>本月结算</span><span class="ln"></span></div>' +
+      '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">应付</span><span class="mono">' + UI.money(p.due) + '</span></div>' +
+      '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">已登记实付</span><span class="mono">' + UI.money(p.paid) + '</span></div>' +
+      '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">待付</span><span class="mono">' + UI.money(p.remain) + '</span></div></div>';
+  } else {
+    html += '<div class="pn"><div class="pn-h"><span>本月工作量</span><span class="ln"></span></div>' +
+      '<div class="earn-row" style="padding-left:0"><div class="g"><b>一段完成</b><div class="s">送到中转站</div></div><span class="v">' + p.workload.seg1 + ' 次</span></div>' +
+      '<div class="earn-row" style="padding-left:0"><div class="g"><b>二段完成</b><div class="s">从中转站送达</div></div><span class="v">' + p.workload.seg2 + ' 次</span></div>' +
+      '<div class="earn-row" style="padding-left:0"><div class="g"><b>月薪</b><div class="s">固定，不随段数变化</div></div><span class="v">' + UI.money(p.due) + '</span></div>' +
+      (p.rows.length
+        ? '<div style="padding:10px 0 0;font-size:11px;color:var(--n-ink-3);line-height:1.7">明细：' +
+          p.rows.map(function (x) { return x.no.slice(-4) + ' ' + (x.seg === 'seg1' ? '一段' : '二段'); }).join('、') + '</div>'
+        : '') +
+      '</div>';
+  }
+
+  html += '<div class="pn"><div class="pn-h"><span>发放记录</span><span class="ln"></span><span class="tag">' + p.payouts.length + ' 笔</span></div>' +
+    (p.payouts.length
+      ? p.payouts.map(function (x) {
+          return '<div class="earn-row" style="padding-left:0;padding-right:0"><div class="g"><b>' +
+            ((x.kind === 'base' || x.kind === 'salary') ? '月薪发放' : '计件发放') + '</b><div class="s">' + x.paidAt + ' · 凭证 ' + x.voucher + ' · 经办 ' + x.handler + '</div></div>' +
+            '<span class="v">' + UI.money(x.amount) + '</span></div>';
+        }).join('')
+      : '<div style="padding:14px 0;font-size:11.5px;color:var(--n-ink-3)">站长还没有登记发放。登记后会出现在这里，可直接对凭证。</div>') +
+    '</div>' +
+    '<div class="split"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg><p>' +
+      (r.type === 'part' ? '一段与二段谁接就记谁：同一个人两天里可以既跑一段又跑二段。重复确认不会重复计薪。' :
+        '全职只增加工作量，<b>不产生计件</b>；同一月份只有一条基本工资记录。') + '</p></div>';
+
+  UI.$('#page').innerHTML = html;
+  UI.$('#bottom').innerHTML = '';
+}
+
+/* ---------------- 我的 ---------------- */
+function vMe() {
+  UI.$('#bar').innerHTML = '<div class="appbar appbar--plain" style="padding-left:18px"><h1>我的</h1><span></span></div>';
+  var r = Store.RIDERS[me];
+  UI.$('#page').innerHTML = idBar() +
+    '<div class="pn" style="margin-top:14px"><div style="display:flex;align-items:center;gap:11px">' +
+      '<span style="width:42px;height:42px;border-radius:50%;background:rgba(var(--light-rgb),.10);display:grid;place-items:center;font-size:15px;font-weight:700">' + r.name.slice(0, 1) + '</span>' +
+      '<div><b style="font-size:15px">' + r.name + '</b><div class="small" style="color:var(--n-ink-3);margin-top:3px">' + r.tag + '骑手 · 云栖校区站</div></div></div></div>' +
+    '<div class="pn"><div class="pn-h"><span>今日</span><span class="ln"></span></div>' +
+      '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">在线时长</span><span class="mono">3 小时 12 分</span></div>' +
+      '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">完成段次</span><span class="mono">' + (me === 'A' ? '5' : '6') + '</span></div>' +
+      '<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:12px"><span style="color:var(--n-ink-3)">异常工单</span><span class="mono">0</span></div></div>' +
+    '<div class="pn"><button class="row" style="padding:0;color:inherit" onclick="UI.toast(\'演示：班次设置\')"><div class="grow"><div class="t" style="font-size:13px">班次与范围</div>' +
+      '<div class="s">午班 10:30–14:00 · 3 号楼片区</div></div>' + UI.ic('chev', 15) + '</button></div>' +
+    '<p class="small" style="color:var(--n-ink-3);margin:14px 0;line-height:1.7">骑手端是全站唯一展示段次和中转状态的地方。学生、商家和后台只看汇总状态。</p>';
+  UI.$('#bottom').innerHTML = '';
+}
+
+window.addEventListener('hashchange', render);
+Store.on(render);
+render();
+</script>
+</body>
+</html>

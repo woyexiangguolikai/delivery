@@ -1,0 +1,239 @@
+/* ============================================================
+   服务端版学生页的页面级样式
+   ------------------------------------------------------------
+   tokens.css / app.css 直接引用原型那一份（颜色、按钮、卡片、
+   票据、空态、errbox、sheet 全部复用）；
+   这里只补原型写在 app/student.html <style> 里的页面级类，
+   取值与原型逐字一致，保证「沿用已确认的样式」。
+   原型本身没有被改动，它仍是独立回归入口。
+   ============================================================ */
+
+/* ---------- 首页 ---------- */
+.addrline{display:flex;align-items:center;gap:6px;width:100%;text-align:left;padding:0 0 9px;color:inherit;font:inherit}
+.addrline>svg{color:var(--accent);flex:none}
+.addrline b{font-size:15px;font-weight:750;letter-spacing:-.01em;white-space:nowrap}
+.addrline .pt{font-size:11.5px;color:var(--ink-3);white-space:nowrap}
+.addrline .chg{margin-left:auto;font-size:11.5px;font-weight:650;color:var(--accent-deep);
+  display:inline-flex;align-items:center;gap:1px;flex:none}
+.addrline .chg svg{width:13px;height:13px}
+
+.searchbar{display:flex;align-items:center;gap:8px;height:40px;padding:0 11px;
+  background:var(--bg);border:1px solid var(--border);border-radius:11px;box-shadow:var(--shadow)}
+.searchbar>svg{color:var(--ink-3);flex:none}
+.searchbar input{flex:1;min-width:0;border:0;outline:0;background:none;font:inherit;
+  font-size:13px;color:var(--ink-1);-webkit-appearance:none}
+.searchbar input::placeholder{color:var(--ink-3)}
+.searchbar .clr{width:24px;height:24px;border-radius:50%;background:var(--inset);
+  display:none;place-items:center;flex:none;color:var(--ink-3)}
+.searchbar .clr svg{width:13px;height:13px;color:inherit}
+
+.cats{display:flex;gap:6px;overflow-x:auto;margin:10px -18px 0;padding:0 18px 2px;scrollbar-width:none}
+.cats::-webkit-scrollbar{display:none}
+.cats button{flex:none;height:30px;padding:0 12px;border-radius:9px;font-size:12px;font-weight:600;
+  color:var(--ink-2);background:var(--inset)}
+.cats button.on{background:var(--ink-1);color:var(--on-ink)}
+
+.resbar{display:flex;align-items:center;gap:7px;margin:13px 0 8px}
+.resbar .c{font-size:12px;color:var(--ink-3)}
+.resbar .c b{color:var(--ink-1);font-weight:700}
+.resbar .sort{margin-left:auto;height:27px;padding:0 9px;border-radius:7px;border:1px solid var(--border-2);
+  display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:650;color:var(--ink-2)}
+.resbar .sort svg{width:12px;height:12px;color:var(--ink-3)}
+.resbar .sort:active{background:var(--inset)}
+
+/* 门店卡：左侧门头，右侧信息；推荐橱窗在原型里是横滑，
+   服务端版不返回菜品图，这里用一条「在售 N 款」信息行代替，其余排版不变 */
+.shop{background:var(--bg);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);
+  margin-bottom:10px;overflow:hidden;cursor:pointer}
+.sv-top{display:flex;gap:11px;padding:12px 13px}
+.sv-photo{width:78px;height:78px;flex:none;border-radius:10px;overflow:hidden;background:var(--inset);display:grid;place-items:center;font-size:20px;font-weight:700;color:var(--ink-3)}
+.sv-info{flex:1;min-width:0}
+.sv-name{display:flex;align-items:baseline;gap:6px}
+.sv-name b{min-width:0;flex:0 1 auto;font-size:14.5px;font-weight:700;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sv-name .sub{font-size:11.5px;color:var(--ink-3);white-space:nowrap;flex:none}
+.sv-line{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px}
+.sv-kind{font-size:11.5px;color:var(--ink-3)}
+.sv-count{font-size:11.5px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.sv-line .dot2{color:var(--border-2)}
+.sv-fee{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px;
+  font-size:11.5px;color:var(--ink-3)}
+.sv-fee b{font-family:var(--mono);font-weight:650;color:var(--ink-2)}
+.sv-fee .dot2{color:var(--border-2)}
+/* 免配送费单独标出来：和「不可送」是两件事，不能都画成 0 元 */
+.sv-fee .free{font-family:var(--font);font-weight:650;color:var(--jade)}
+
+.rest-head{display:flex;align-items:center;gap:8px;margin:15px 0 8px;font-size:11.5px;color:var(--ink-3)}
+.rest-head .ln{flex:1;height:1px;background:var(--border)}
+.restshop{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:9px 12px;
+  background:var(--bg);border:1px solid var(--border);border-radius:12px;margin-bottom:8px;color:inherit;font:inherit}
+.restshop .pic{width:42px;height:42px;border-radius:8px;background:var(--inset);display:grid;place-items:center;
+  font-size:15px;font-weight:700;color:var(--ink-3);flex:none;filter:grayscale(1);opacity:.55}
+.restshop .g{flex:1;min-width:0}
+.restshop b{display:block;font-size:13px;font-weight:650}
+.restshop .s{display:block;font-size:11px;color:var(--ink-3);margin-top:2px}
+
+/* ---------- 门店页 ---------- */
+.shop-head{padding:0 0 4px}
+.shop-head .m{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:11.5px;color:var(--ink-3);flex-wrap:wrap}
+.shop-head .m b{color:var(--ink-2);font-weight:650;font-family:var(--mono)}
+.shop-head .m .dot2{color:var(--border-2)}
+.shop-head .to{margin-top:4px;font-size:11.5px;color:var(--ink-3)}
+.shop-head .to b{color:var(--ink-2);font-weight:650}
+
+.cat{position:sticky;top:0;z-index:5;background:var(--paper);display:flex;gap:6px;overflow-x:auto;
+  padding:10px 0 8px;margin:0 -18px;padding-left:18px;padding-right:18px;scrollbar-width:none}
+.cat::-webkit-scrollbar{display:none}
+.cat button{flex:none;height:28px;padding:0 11px;border-radius:8px;font-size:12px;font-weight:600;color:var(--ink-3);background:var(--inset)}
+.cat button.on{background:var(--bg);color:var(--ink-1);box-shadow:var(--shadow)}
+
+.dish{display:flex;gap:11px;padding:11px 0;border-bottom:1px solid var(--border);align-items:center}
+.dish .pic{width:62px;height:62px;border-radius:9px;background:var(--inset);display:grid;place-items:center;
+  font-size:18px;font-weight:700;color:var(--ink-3);flex:none}
+.dish .g{flex:1;min-width:0}
+.dish b{font-size:13.5px;font-weight:650}
+.dish .sp{font-size:11px;color:var(--ink-3);margin-top:2px}
+.dish .pr{font-family:var(--mono);font-size:14px;font-weight:600;margin-top:5px}
+.dish .act{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:6px}
+.addbtn{position:relative;width:30px;height:30px;border-radius:50%;background:var(--accent);color:var(--on-accent);
+  display:grid;place-items:center;flex:none;transition:transform .14s}
+.addbtn::after{content:"";position:absolute;inset:-7px;border-radius:50%}
+.addbtn svg{width:15px;height:15px}
+.addbtn:active{transform:scale(.9)}
+.addbtn:disabled{background:var(--inset);color:var(--ink-3);cursor:not-allowed}
+.soldout{font-size:11.5px;color:var(--ink-3);border:1px solid var(--border-2);border-radius:6px;padding:2px 7px}
+
+.cartbar{position:absolute;left:0;right:0;bottom:0;z-index:45;
+  padding:9px 18px calc(env(safe-area-inset-bottom) + 11px);
+  background:var(--bg);border-top:1px solid var(--border);
+  display:flex;align-items:center;gap:12px;box-shadow:0 -10px 26px -22px rgba(var(--ink-rgb),.5)}
+.cartbar .g{flex:1;min-width:0}
+.cartbar .v{font-family:var(--mono);font-size:19px;font-weight:600;letter-spacing:-.02em}
+.cartbar .s{font-size:11px;color:var(--ink-3);margin-top:2px}
+
+/* 弹层关闭时不能只靠 translateY(103%)：弹层矮的时候（例如还没填内容的选择器），
+   103% 只把它推下去 100 多像素，正好卡在视口边缘露一条出来。
+   关闭即不可见，动画结束后再彻底隐藏。 */
+.sheet{visibility:hidden;
+  transition:transform .36s cubic-bezier(.32,.86,.28,1), visibility 0s .36s}
+.sheet.on{visibility:visible;
+  transition:transform .36s cubic-bezier(.32,.86,.28,1), visibility 0s 0s}
+
+/* 身份条：会话状态一眼可见，未建立会话时给出测试身份入口（仅本机测试模式） */
+.idbar{display:flex;align-items:center;gap:8px;margin:2px 0 8px;padding:9px 11px;border-radius:11px;
+  background:var(--inset);font-size:11.5px;color:var(--ink-2);line-height:1.4}
+.idbar>span:first-child{display:inline-flex;align-items:center;gap:5px;min-width:0;flex:1}
+.idbar svg{flex:none;color:var(--ink-3)}
+.idbar button{flex:none;height:26px;padding:0 9px;border-radius:7px;background:var(--bg);
+  border:1px solid var(--border-2);font-size:11.5px;font-weight:650;color:var(--ink-1)}
+.idbar button:active{background:var(--paper)}
+
+/* ---------- 结算页 ---------- */
+.bill{padding:2px 16px 6px}
+.bill .l{display:flex;align-items:baseline;justify-content:space-between;padding:9px 0;font-size:13px;color:var(--ink-2)}
+.bill .l + .l{border-top:1px solid var(--border)}
+.bill .l b{font-family:var(--mono);font-weight:500;color:var(--ink-1);letter-spacing:-.01em}
+.bill .l.disc b{color:var(--jade)}
+.bill .l.mut b{color:var(--ink-3)}
+.bill .l.sum{border-top:1px dashed var(--border-2);margin-top:2px;padding-top:12px}
+.bill .l.sum span{font-size:13px;font-weight:650;color:var(--ink-1)}
+.bill .l.sum b{font-size:19px;font-weight:600;letter-spacing:-.02em}
+.bill + .note{font-size:11px;color:var(--ink-3);line-height:1.6;padding:0 16px 12px;margin:-2px 0 0}
+
+/* 商家改价：哪道菜变了、总额怎么变，一次说清 */
+.changebox{padding:12px 14px;margin:12px 0;border-radius:12px;
+  background:var(--amber-soft);border:1px solid rgba(138,90,18,.22);color:var(--amber)}
+.changebox .h{display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:700}
+.changebox .h svg{flex:none}
+.changebox ul{margin:8px 0 0;padding:0;list-style:none}
+.changebox li{display:flex;align-items:baseline;justify-content:space-between;gap:10px;
+  font-size:12px;padding:4px 0;color:var(--ink-2)}
+.changebox li .n{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.changebox li .p{font-family:var(--mono);flex:none;color:var(--ink-1)}
+.changebox li .p s{color:var(--ink-3);text-decoration:line-through;margin-right:5px}
+.changebox li .p em{font-style:normal;font-weight:650;color:var(--ox)}
+.changebox .sum{margin-top:8px;padding-top:8px;border-top:1px dashed rgba(138,90,18,.35);
+  font-size:12px;display:flex;justify-content:space-between;gap:10px}
+.changebox .sum b{font-family:var(--mono);color:var(--ink-1)}
+
+.rulelist{padding:4px 16px 14px}
+.rulelist li{font-size:11.5px;color:var(--ink-3);line-height:1.7;padding-left:11px;position:relative}
+.rulelist li::before{content:"";position:absolute;left:0;top:9px;width:4px;height:4px;border-radius:50%;background:var(--border-2)}
+
+.qrow{display:flex;align-items:center;gap:10px;padding:11px 16px;border-bottom:1px solid var(--border)}
+.qrow:last-child{border-bottom:0}
+.qrow .g{flex:1;min-width:0}
+.qrow b{display:block;font-size:13.5px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qrow .sp{font-size:11px;color:var(--ink-3);margin-top:2px}
+.qrow .u{font-family:var(--mono);font-size:12px;color:var(--ink-2);margin-top:3px}
+.qrow .lt{font-family:var(--mono);font-size:13.5px;font-weight:600;width:68px;text-align:right;flex:none}
+
+.confirmed{margin:14px 0;padding:14px 16px;border-radius:12px;background:var(--jade-soft);
+  border:1px solid rgba(44,107,74,.22);color:var(--jade)}
+.confirmed b{display:block;font-size:13.5px;font-weight:700}
+.confirmed p{font-size:11.5px;line-height:1.6;margin-top:4px;color:var(--ink-2)}
+
+/* ---------- 订单详情 ---------- */
+.order-hero{padding:16px 18px;border-radius:16px;background:var(--bg);
+  border:1px solid var(--border);box-shadow:var(--shadow);margin-top:6px}
+.order-hero .st{font-size:17px;font-weight:750;color:var(--accent-deep);letter-spacing:-.01em}
+.order-hero[data-status="pending_payment"] .st{color:var(--amber)}
+.order-hero p{font-size:11.5px;color:var(--ink-3);line-height:1.6;margin-top:5px}
+.order-hero .no{font-size:15px;font-weight:650;letter-spacing:.02em;margin-top:11px;color:var(--ink-1)}
+.order-hero .at{font-size:11px;color:var(--ink-3);margin-top:3px}
+
+/* ---------- 加载 / 失败 / 重试 ---------- */
+.loading{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;
+  padding:46px 24px;text-align:center;color:var(--ink-3);font-size:12px}
+.skel{width:100%;height:78px;border-radius:14px;background:linear-gradient(90deg,var(--inset) 25%,#F3E7DA 37%,var(--inset) 63%);
+  background-size:400% 100%;animation:skel 1.3s ease infinite;margin-bottom:10px}
+@keyframes skel{0%{background-position:100% 0}100%{background-position:-100% 0}}
+.retrybox{display:flex;flex-direction:column;align-items:center;gap:10px;padding:30px 22px;text-align:center}
+.retrybox b{font-size:14px;font-weight:650}
+.retrybox p{font-size:12px;color:var(--ink-3);line-height:1.65;max-width:270px}
+.retrybox .why{font-family:var(--mono);font-size:11px;color:var(--ink-3);background:var(--inset);
+  border-radius:8px;padding:7px 9px;max-width:280px;word-break:break-all;line-height:1.5}
+.stale{display:flex;align-items:center;gap:7px;margin:0 0 10px;padding:8px 11px;border-radius:10px;
+  background:var(--amber-soft);color:var(--amber);font-size:11.5px;font-weight:600;line-height:1.5}
+.stale svg{flex:none}
+
+/* ---------- 演示控制台（桌面） ---------- */
+body.console-body{margin:0;background:var(--page);color:var(--ink-1);font-size:13px;min-height:100%}
+.wrap{max-width:1040px;margin:0 auto;padding:22px 20px 60px}
+.head{display:flex;align-items:baseline;gap:10px;margin-bottom:4px}
+.head h1{font-size:20px;font-weight:750;letter-spacing:-.02em}
+.head .tag{margin-left:auto}
+.lead{font-size:12px;color:var(--ink-3);line-height:1.7;margin-bottom:16px;max-width:720px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+@media (max-width:860px){.grid{grid-template-columns:1fr}}
+.shopbox{background:var(--bg);border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
+.shopbox h3{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:700;padding:11px 14px;border-bottom:1px solid var(--border)}
+.shopbox h3 .code{font-family:var(--mono);font-size:11px;color:var(--ink-3);font-weight:500;margin-left:auto}
+.shopbox .body{padding:10px 14px 12px}
+.shopbox .line{display:flex;align-items:center;gap:8px;padding:7px 0;font-size:12px;color:var(--ink-2)}
+.shopbox .line + .line{border-top:1px solid var(--border)}
+.shopbox .line .k{color:var(--ink-3);width:78px;flex:none}
+.shopbox .line .v{font-family:var(--mono)}
+.dishrow{display:flex;align-items:center;gap:8px;padding:7px 0;border-top:1px solid var(--border)}
+.dishrow .n{flex:1;min-width:0;font-size:12px}
+.dishrow .n i{display:block;font-style:normal;font-size:11px;color:var(--ink-3);margin-top:1px}
+.dishrow input{width:78px;height:30px;border:1px solid var(--border-2);border-radius:8px;padding:0 8px;
+  font-family:var(--mono);font-size:12px;background:var(--bg);color:var(--ink-1)}
+.dishrow .btn{--h:30px;padding:0 10px;font-size:11.5px;border-radius:8px}
+.btnrow{display:flex;gap:8px;margin-top:10px}
+.btn.xml{--h:32px;padding:0 11px;font-size:12px;border-radius:9px}
+.stat{display:inline-flex;align-items:center;gap:5px}
+
+/* ---------- 模拟支付 ---------- */
+.paybox{margin-top:12px;padding:14px 16px;border-radius:13px;background:var(--bg);
+  border:1px solid var(--border);box-shadow:var(--shadow)}
+.paybox b{display:block;font-size:14px;font-weight:750;color:var(--ink-1);letter-spacing:-.01em}
+.paybox p{font-size:11.5px;color:var(--ink-3);line-height:1.65;margin-top:5px}
+.paybox .btn{margin-top:10px;width:100%}
+.paybox.failed{border-color:rgba(168,63,47,.3);background:var(--ox-soft);color:var(--ox)}
+.paybox.failed b{color:var(--ox)}
+.paybox.paid{border-color:rgba(44,107,74,.28);background:var(--jade-soft)}
+.paybox.paid b{color:var(--jade)}
+.paybox.waiting{border-color:rgba(138,90,18,.28);background:var(--amber-soft)}
+.paybox.waiting b{color:var(--amber)}
+.payacts{display:flex;gap:8px;margin-top:10px}
+.payacts .btn{flex:1;margin-top:0}

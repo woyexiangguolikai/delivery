@@ -1,0 +1,424 @@
+# 校园外卖 · 服务端（Issue #6）
+
+按楼栋查询门店与菜单的真实链路：学生在页面上选校区、选楼栋，门店列表和菜单由服务端从数据库查出来。
+
+## 技术选型（实际跑起来的组合）
+
+| 项 | 实际用的 | 为什么 |
+|---|---|---|
+| 语言 | TypeScript 5（`tsx` 直接跑 .ts，无构建步骤） | 接口形状用类型钉住，改字段时编译期就能发现 |
+| HTTP | Express 4 | 够用，无额外抽象 |
+| 数据库 | **PostgreSQL 19 核心（PGlite 0.6.1 的 wasm 构建）** | 本机没有 PostgreSQL 服务、也没有 Docker；PGlite 是真正的 PostgreSQL 编译成 wasm，SQL 方言、约束、事务、SQLSTATE 全部一致，数据落盘在 `server/data/pg` |
+| 上云切换 | 设 `DATABASE_URL` 即改用 `pg` 驱动连真实 PostgreSQL | 迁移文件是标准 PostgreSQL SQL，两条路径执行同一批文件 |
+
+> 说明：选 PGlite 是因为这台机器上 `psql` / `pg_ctl` / `docker` 都不存在，装不了数据库服务。
+> 它不是模拟器，`select version()` 返回的是 `PostgreSQL 19.0 (PGlite 0.6.1) on wasm32`。
+> 需要用真实 PostgreSQL 验收时，起了库设上 `DATABASE_URL` 即可，代码与 SQL 都不用改。
+
+## 从空数据库开始跑
+
+```bash
+cd server
+
+npm install                    # 首次
+
+# 1. 空库 → 建表（迁移）
+npm run db:migrate
+
+# 2. 导入演示数据（虚构数据，可反复导入）
+npm run db:seed
+
+# 3. 起服务（默认模式：只开放查询）
+npm start
+```
+
+打开：
+
+| 地址 | 默认模式 | 演示模式 |
+|---|---|---|
+| http://127.0.0.1:5178/ | 学生首页：选校区 → 选楼栋 → 门店列表 | 同左 |
+| http://127.0.0.1:5178/shop.html?site=xh&building=xh-b7&shop=xh-xiang | 门店菜单 | 同左 |
+| http://127.0.0.1:5178/checkout.html?site=xh&building=xh-b7&shop=xh-xiang | 确认订单（服务端报价 → 创建待支付订单） | 同左 |
+| http://127.0.0.1:5178/order.html?no=SO20261204-1001&stu=stu-a | 订单详情（只读，待支付） | 同左 |
+| http://127.0.0.1:5178/console.html | **404，不对外提供** | 演示数据控制台：改营业状态、改菜价 |
+| http://127.0.0.1:5178/prototype/index.html | **原型的独立回归入口**（纯静态，不经过服务端） | 同左 |
+
+### 三种运行模式
+
+| 模式 | 启动方式 | 公开查询 | 演示控制台 | `/api/demo/*` |
+|---|---|---|---|---|
+| 默认 | `npm start` | 可用 | 关闭（404） | 关闭（403 `DEMO_DISABLED`） |
+| 本机演示 | `DEMO_OPS=1 npm start` | 可用 | 可用 | 可用 |
+| 生产 | `NODE_ENV=production npm start` | 可用 | 关闭（404） | 关闭（403 `DEMO_DISABLED`） |
+
+生产模式即使误设了 `DEMO_OPS=1`，演示入口仍然关闭 —— 规则在 `src/mode.ts` 里只有一处实现，
+启动日志会明确写出「已忽略 DEMO_OPS」。
+
+默认模式与本机演示模式下，`/api/health` 会自报当前状态：
+
+```json
+{ "mode": { "demoEnabled": false, "prod": false, "reason": "not-requested" } }
+```
+
+### 启动前检查（只读）
+
+`npm start` 在**监听端口之前**先做两件只读的事：连一次数据库、比对迁移版本。
+
+| 情况 | 行为 |
+|---|---|
+| 发布包的迁移目录缺失 / 目录里没有 `.sql` | 打印「发布包的迁移文件缺失，请恢复完整发布包」+ 期望目录 + 原因，退出码 2，不监听。**这一步在打开数据库之前**，不创建目录、不碰库 |
+| 连不上数据库 | 打印「连不上数据库」+ 目标主机端口 + 原因，退出码 2，不监听 |
+| 缺迁移 / 一个都没跑过 | 打印「缺少 N 个迁移：004_sessions.sql …」+ 已应用的版本，提示先 `npm run db:migrate`，退出码 2，不监听 |
+| 能连上但 `schema_migrations` 结构不对 | 打印「读不了迁移版本表」，退出码 2 |
+| 所需迁移齐了 | 打印「迁移已应用 N 个，与代码一致」，继续启动 |
+| 所需迁移齐了，但库里有代码不认识的版本 | 打印「所需迁移已齐（4 个）」+ 列出多出来的版本，只告警，继续启动（这时不会说「与代码一致」）|
+
+发布包缺迁移清单时的实际输出（注意：这一步还没打开数据库）：
+
+```
+[启动检查] 检查未通过，服务不会启动（未监听端口）
+[启动检查] 诊断：发布包的迁移文件缺失，请恢复完整发布包
+[启动检查] 期望目录：D://...//server//migrations
+[启动检查] 原因：迁移目录不存在
+[启动检查] 处理：从完整发布包里恢复 migrations 目录（含 001… 等 .sql 文件）后重新启动
+[启动检查] 这不是数据库问题：不需要重置或清空数据库；也不会创建目录、自动迁移或改数据
+```
+
+缺迁移时的实际输出：
+
+```
+[启动检查] 检查未通过，服务不会启动（未监听端口）
+[启动检查] 诊断：数据库迁移不完整（pglite，目标 本地数据目录 …\data\pg）
+[启动检查] 缺少 1 个迁移：004_sessions.sql
+[启动检查] 已应用 3 个：001_schema.sql, 002_quote_rules.sql, 003_orders.sql
+[启动检查] 处理：先运行 npm run db:migrate，再重新启动
+[启动检查] 本检查只读：没有自动迁移、没有重置或清空任何数据
+```
+
+连不上时是另一套提示，不含账号密码与完整连接串：
+
+```
+[启动检查] 诊断：连不上数据库（pg，目标 127.0.0.1:5439/demo）
+[启动检查] 原因：connect ECONNREFUSED 127.0.0.1:5439（ECONNREFUSED）
+[启动检查] 处理：确认数据库已启动、地址与网络可达、库已创建
+```
+
+**这个检查不会迁移、不会 reset、不会改任何数据** —— 它只 `select 1` 和
+`select version from schema_migrations`。
+
+一条命令回到初始状态：
+
+```bash
+npm run db:reset               # 删数据目录 → 迁移 → 导入演示数据
+```
+
+## 测试
+
+```bash
+cd server
+
+npm test                       # 接口级集成测试（303 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（162 项；真实浏览器点击，含会话隔离与模拟支付）
+npm run typecheck              # TypeScript 类型检查
+npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
+
+cd ../prototype                # 原型五套回归（本轮未改动原型）
+node tests/acceptance.mjs      # 60 项
+node tests/issue4.mjs          # 88 项
+node tests/multi-order.mjs     # 28 项
+node tests/issue5.mjs          # 39 项
+node tests/payroll-fixes.mjs   # 25 项
+```
+
+`npm test` 与 `npm run test:page` 都在系统临时目录里新建数据库，不读也不改 `server/data/pg`，
+所以本机既有的演示数据不会被测试污染；两个脚本跑完都会清掉临时目录。
+
+`npm test` 会同时起三个实例（默认 / 本机演示 / 生产+误开演示），共用同一份数据库，
+分别验证「公开查询可用」「受限写入不落库」「显式演示能改价」。
+
+## 数据模型
+
+```
+sites            校区（id / name / city / sort）
+buildings        楼栋（id / site_id / name / short_name）   ← 两校都有「7 号楼」，靠 site_id 区分
+shops            门店（id / site_id / name / category / status / min_order_cents / packing_fee_cents）
+shop_buildings   店 × 楼栋 的配送约定（delivery_fee_cents / eta_minutes）
+                 ↑ 没有这一行 = 这家店不送这栋楼
+dishes           菜品（id / shop_id / name / price_cents / sold_out / stock）
+promotions       优惠规则（id / shop_id 或 site_id / kind=threshold_off / threshold_cents / off_cents / active）
+students         本地测试学生（id / name），订单归属靠它
+sessions         本地测试会话（id / student_id / 时间戳），身份的唯一来源
+payment_attempts 支付尝试（每次发起一行，含失败；order_no + client_token 唯一）
+payment_transactions 有效成功流水（order_no 唯一 → 一个订单最多一笔）
+orders           待支付订单（no / student_id / client_token / 状态 / 归属快照 / 四项金额 / 优惠规则 / quote_snapshot）
+order_items      订单明细快照（菜名 / 规格 / 数量 / 成交单价 / 行小计）
+```
+
+三条设计约束：
+
+1. **金额一律整数分**（`*_cents`），不用浮点。
+2. **「不可送」与「免配送费」是两件事**：不可送 = `shop_buildings` 里没有这一行；
+   免配送费 = 有行且 `delivery_fee_cents = 0`。两者不能都用 0 表示。
+3. **跨校串号有两道拦截**：服务层比对 `shop.site_id` / `building.site_id`，数据库再用触发器
+   拒绝「门店与楼栋不属同一校区」的配送关系（SQLSTATE 23514）。
+
+## 接口
+
+**公开查询（任何模式都可用）**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/health` | 健康检查，返回驱动、`select version()` 与当前模式 |
+| GET | `/api/sites` | 校区列表 |
+| GET | `/api/sites/:siteId/buildings` | 该校区楼栋 |
+| GET | `/api/shops?siteId=&buildingId=` | **核心查询**：这栋楼能点的店 |
+| GET | `/api/shops/:shopId?siteId=&buildingId=` | **核心查询**：门店 + 该楼栋的配送约定 + 菜单 |
+| POST | `/api/quote` | **结算报价**（只读）：按数据库价格与规则算出应付 |
+| GET | `/api/session` | 当前测试会话（没有就 401 `SESSION_REQUIRED`） |
+| POST | `/api/session` | 建立本地测试会话（**仅本机测试模式**，否则 403） |
+| DELETE | `/api/session` | 退出当前会话（只清自己那条） |
+| POST | `/api/orders` | **创建待支付订单**：服务端重新校验并落快照（需会话） |
+| GET | `/api/orders` | 我的订单列表（需会话） |
+| GET | `/api/orders/:no` | 我的某一笔订单（需会话，别人的单返回 404） |
+| POST | `/api/orders/:no/pay` | **本地模拟支付**（仅本机演示模式 + 会话）：按订单快照金额支付 |
+| GET | `/api/orders/:no/payments` | 我的支付尝试与有效流水（需会话） |
+
+**演示接口（默认关闭，`DEMO_OPS=1` 且非生产模式才可用）**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/demo/overview` | 演示数据全量（控制台用） |
+| POST | `/api/demo/shops/:shopId/status` | 改营业状态（`open` / `paused` / `closed`） |
+| POST | `/api/demo/dishes/:dishId/price` | 改菜价（`{ "priceCents": 2800 }`） |
+| POST | `/api/demo/dishes/:dishId/sold-out` | 置售罄 / 恢复在售（`{ "soldOut": true }`） |
+
+关闭时这四个接口一律返回 `403 DEMO_DISABLED`，**并且不会碰数据库**。
+
+## 报价接口（POST /api/quote）
+
+只读，不是演示能力 —— 任何模式下都能用。
+
+```bash
+curl -X POST http://127.0.0.1:5178/api/quote \
+  -H 'Content-Type: application/json' \
+  -d '{"siteId":"xh","buildingId":"xh-b7","shopId":"xh-xiang",
+       "items":[{"dishId":"xh-xiang-beef","qty":1}]}'
+```
+
+**价格只认数据库**：请求里只接受 `dishId` 与 `qty`，
+就算带了 `priceCents` / `totalCents` 也不会被读取。
+
+```json
+{ "quote": {
+  "amounts": { "subtotalCents": 2600, "packingCents": 200,
+               "deliveryCents": 0, "discountCents": 300, "totalCents": 2500 },
+  "delivery": { "freeDelivery": true, "etaMinutes": 15, "label": "本楼栋免配送费" },
+  "packing":  { "feeCents": 200, "rule": "per_order", "label": "包装费按单收取 ¥2.00" },
+  "discount": { "totalCents": 300, "applied": {…}, "candidates": [ … ] },
+  "minOrder": { "minOrderCents": 2000, "reached": true, "gapCents": 0 },
+  "rules": [ "合计 = 商品小计 + 包装费 + 配送费 − 优惠", "…" ]
+} }
+```
+
+金额规则（都写在响应的 `rules` 里，页面与测试同一口径）：
+
+| 项 | 来源 |
+|---|---|
+| 商品小计 | `dishes.price_cents × qty`，取数据库当前值 |
+| 包装费 | `shops.packing_fee_cents`，按单收取一次 |
+| 配送费 | `shop_buildings.delivery_fee_cents`，0 元即「免配送费」 |
+| 优惠 | `promotions` 表：满 X 减 Y，门店级或校区级；**同一单只生效减免最多的一条**，其余在 `candidates` 里写明 `threshold-not-met` / `superseded` |
+| 起送价 | `shops.min_order_cents`，按**商品小计**判断（不含包装费与配送费） |
+
+校验顺序固定，学生看到的第一个原因才是稳定的：
+`参数形状 → 数量 → 楼栋归属 → 门店归属 → 菜品归属 → 可送范围 → 营业状态 → 售罄 → 库存 → 起送`。
+
+| code | HTTP | 触发 |
+|---|---|---|
+| `MISSING_PARAM` / `BAD_JSON` | 400 | 缺字段、请求体不是 JSON |
+| `BAD_QTY` | 400 | 数量为 0、负数、小数、非数字，或超过 99 |
+| `EMPTY_CART` | 400 | `items` 为空 |
+| `SITE_NOT_FOUND` / `BUILDING_NOT_FOUND` / `SHOP_NOT_FOUND` / `DISH_NOT_FOUND` | 404 | id 不存在 |
+| `BUILDING_SITE_MISMATCH` / `SHOP_SITE_MISMATCH` | 409 | 跨校串号 |
+| `DISH_NOT_IN_SHOP` | 409 | 点了别家店的菜 |
+| `NOT_DELIVERABLE` | 409 | 这家店不送这栋楼（`details.deliverableBuildings` 列出实际可送） |
+| `SHOP_PAUSED` / `SHOP_CLOSED` | 409 | 门店不可接单 |
+| `DISH_SOLD_OUT` / `DISH_STOCK_SHORT` | 409 | 售罄 / 库存不足（`details.dishes` 指到具体菜） |
+| `BELOW_MIN_ORDER` | 409 | 不足起送（`details.gapCents` / `subtotalCents`） |
+
+同一 `dishId` 出现多次会合并数量。
+
+## 待支付订单（POST /api/orders）
+
+创建前服务端会**重新报价**（营业状态、归属、可送范围、售罄、库存、起送全部重查），
+再和学生对过的价逐项对比。价格变了就不建单，返回 `409 QUOTE_CHANGED` 与变化明细，
+让学生看完新金额再确认一次。
+
+```bash
+# 1. 先在本机测试模式下建立会话（服务端把 dsh_sid 写进 cookie）
+curl -c /tmp/dsh.txt -X POST http://127.0.0.1:5178/api/session \
+  -H 'Content-Type: application/json' \
+  -d '{"studentId":"stu-a"}'
+
+# 2. 带着这个 cookie 下单
+curl -b /tmp/dsh.txt -X POST http://127.0.0.1:5178/api/orders \
+  -H 'Content-Type: application/json' \
+  -d '{"siteId":"xh","buildingId":"xh-b7","shopId":"xh-xiang",
+       "items":[{"dishId":"xh-xiang-beef","qty":1}],
+       "clientToken":"tok-abc12345",
+       "expected":{"totalCents":2500,"subtotalCents":2600,"packingCents":200,
+                   "deliveryCents":0,"discountCents":300,
+                   "items":[{"dishId":"xh-xiang-beef","unitPriceCents":2600}]}}'
+```
+
+**身份来自服务端会话，不是客户端声明**：
+
+1. 只有在「显式开启的本机测试模式」（`DEMO_OPS=1` 且非生产）下，才能 `POST /api/session`
+   选一个测试学生（`stu-a` / `stu-b`），服务端建一条 `sessions` 记录并把 id 写进
+   **HttpOnly cookie**（`dsh_sid`，`SameSite=Lax`）。JS 读不到这个 cookie。
+2. 订单接口只按 cookie 查会话，**请求体、查询串、`X-Student-Id` 一律不看** ——
+   改这些换不了身份，浏览器连自定义身份头的预检都过不了。
+3. 默认模式与生产模式没有任何创建会话的入口，订单接口因此永远 401 `SESSION_REQUIRED`；
+   生产模式即使误设 `DEMO_OPS=1` 也一样，且不认早先建立的测试会话。
+4. 公开的门店、菜单与报价接口不受影响，任何时候都能用。
+
+这仍然不是正式登录：真实环境要换成登录态（微信/短信），服务端从会话取学生，
+而不是让客户端报一个编号。
+
+**防重复提交**：`clientToken` 由前端对「这次提交」生成一次，服务端靠
+`unique (student_id, client_token)` 兜底。双击、超时重试都会拿到同一笔订单与同一个订单号；
+换一个 token 才是新的一单。
+
+**订单快照**：`orders` 存门店/楼栋/校区编号与**当时的名称**、四项金额、生效的优惠规则与
+完整报价快照；`order_items` 存菜名、规格、成交单价、数量与行小计。
+菜单改价、换楼、服务重启都不影响已创建的订单。
+
+| code | HTTP | 触发 |
+|---|---|---|
+| `SESSION_REQUIRED` | 401 | 没有会话（或当前环境不认测试会话） |
+| `STUDENT_UNKNOWN` | 401 | 建立会话时选了不在名单里的学生 |
+| `QUOTE_CHANGED` | 409 | 与服务端重算的价不一致（`details.changes` / `expectedTotalCents` / `actualTotalCents`） |
+| `ORDER_NOT_FOUND` | 404 | 订单号不存在，**或不属于当前学生**（不泄露存在性） |
+| 其余 | 同报价接口 | 重新校验时任何一项不成立都会原样抛出 |
+
+## 本地模拟支付
+
+待支付订单可以在订单详情页点「模拟支付」。这不是真实支付：**不接汇付、不用商户凭据、不产生真实扣款**，
+只在本机演示模式（`DEMO_OPS=1` 且非生产）下可用；默认与生产模式调用会 `403 DEMO_DISABLED`。
+
+**金额只取订单快照**（`orders.total_cents`），不按当前菜单重算；请求里带 `amountCents` 也不会被读取。
+
+```bash
+# 发起支付（同一订单同一 clientToken 只算一次尝试）
+curl -b /tmp/dsh.txt -X POST http://127.0.0.1:5178/api/orders/SO20261205-1001/pay \
+  -H 'Content-Type: application/json' \
+  -d '{"clientToken":"pay-abc12345"}'
+```
+
+演示用的三种渠道结果（`simulate` 只在模拟渠道里生效）：
+
+| simulate | 结果 | 订单 |
+|---|---|---|
+| 省略 / `success` | `outcome: succeeded` | 推进到 `pending_acceptance` |
+| `failure` | `outcome: failed`，记录失败原因 | 保持 `pending_payment`，可换新 token 重试 |
+| `pending` | `outcome: pending`，尝试停在 `processing` | 保持 `pending_payment`；查询/重新提交同一次尝试再定 |
+
+**不变量**
+
+1. 一个订单最多一条有效成功流水 —— `payment_transactions.order_no` 唯一约束兜底；
+2. 流水、订单状态推进、尝试标记在**同一个事务**里落库；
+3. 同一 `clientToken` 重复提交（双击、超时重试）只产生一条尝试，返回同一结果；
+4. 已支付的订单再请求支付，返回 `already-paid` 与原来那笔流水，不再扣款；
+5. 并发不同 token 同时支付，数据库只放一笔成功，另一条尝试记为 `DUPLICATE_SUCCESS`（未重复扣款）。
+
+页面上的四种状态：待支付 → 确认中 → 失败可重试 → 已支付 · 待商家接单。
+「确认中」可以用 `GET /api/orders/:no/payments` 查回原尝试，不会另开一笔。
+
+## 错误响应
+
+对外统一是 `{ "error": { "code": "...", "message": "...", "details": {...} } }`：
+
+- `code` 是稳定错误码，前端只对它做分支；
+- `message` 是给用户看的中文说明，不含表名、SQL、堆栈；
+- `details` 只在业务需要时出现（例如「不配送」时列出它实际送的楼）。
+
+| code | HTTP | 含义 |
+|---|---|---|
+| `MISSING_PARAM` | 400 | 缺 `siteId` / `buildingId` / `shopId` / `status` |
+| `BAD_JSON` | 400 | 请求体不是合法 JSON |
+| `BAD_STATUS` / `BAD_PARAM` | 400 | 状态或金额非法 |
+| `SITE_NOT_FOUND` / `BUILDING_NOT_FOUND` / `SHOP_NOT_FOUND` / `DISH_NOT_FOUND` | 404 | id 不存在 |
+| `NOT_FOUND` | 404 | 没有这个接口 |
+| `DEMO_DISABLED` | 403 | 演示模式未开启，写接口不对外 |
+| `ORIGIN_NOT_ALLOWED` | 403 | 跨域来源不在允许列表 |
+| `BUILDING_SITE_MISMATCH` | 409 | 楼栋不属于该校区 |
+| `SHOP_SITE_MISMATCH` | 409 | 门店不属于该校区 |
+| `NOT_DELIVERABLE` | 409 | 门店不送这栋楼（`details.deliverableBuildings` 列出它实际送的楼） |
+| `INTERNAL` | 500 | 服务内部错误，带 `requestId` |
+
+**数据库异常不外泄**：服务端日志会打出完整原因（含 SQLSTATE 与堆栈），
+响应体只给 `INTERNAL` + 一句「服务暂时不可用，请稍后重试」+ 一个 8 位 `requestId`，
+两边靠 `requestId` 对上。
+
+```json
+{ "error": { "code": "INTERNAL", "message": "服务暂时不可用，请稍后重试", "requestId": "a1b2c3d4" } }
+```
+
+## 跨域来源
+
+只对允许的来源回写 `Access-Control-Allow-Origin`，其余一律不回写（浏览器自己会拦），
+并始终带 `Vary: Origin`。
+
+| 模式 | 放行范围 |
+|---|---|
+| 默认 / 本机演示 | `CORS_ORIGINS` 里的精确来源 + 任意回环来源（`http://127.0.0.1:<端口>`、`http://localhost:<端口>`） |
+| 生产 | **只**放行 `CORS_ORIGINS` 里的精确来源；回环来源不放行 |
+
+页面测试的静态服务端口是随机的，靠「任意回环端口」这条才不用每跑一次就改配置；
+生产模式没有这条豁免。
+
+跨域只是浏览器的一道门，**写接口能不能用由服务端按模式判定**，与来源无关。
+
+## 目录
+
+```
+server/
+  migrations/001_schema.sql     建表 + 跨校校验触发器
+  migrations/002_quote_rules.sql 包装费与优惠规则
+  migrations/003_orders.sql     订单与订单明细（含幂等唯一约束与金额校验）
+  migrations/004_sessions.sql   本地测试会话（身份的唯一来源）
+  migrations/005_payments.sql   支付尝试与有效成功流水
+  seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
+  seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
+  seed/003_students.sql         两个本地测试学生
+  src/config.ts                 环境变量与路径
+  src/mode.ts                   运行模式的唯一判定处（默认 / 演示 / 生产）
+  src/db.ts                     PGlite / pg 双驱动的同一条接口
+  src/repo.ts                   所有查询、报价与归属校验
+  src/app.ts                    HTTP 层（跨域、演示闸门、错误出口）
+  src/preflight.ts              启动前检查（连接 + 迁移版本，只读）
+  src/server.ts                 启动入口（先检查，再监听）
+  src/migrate.ts / seed.ts / reset.ts
+  public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 演示控制台
+  tests/integration.test.ts     接口级（303 项，含三种模式、报价、会话、订单与支付）
+  tests/page.mjs                页面级（162 项，CDP 真点击，多浏览器上下文）
+  tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
+  shots/                        页面级验收的截图
+```
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PORT` | `5178` | 监听端口 |
+| `HOST` | `127.0.0.1` | 监听地址 |
+| `PGLITE_DIR` | `server/data/pg` | PGlite 数据目录 |
+| `DATABASE_URL` | 空 | 设了就走真实 PostgreSQL |
+| `SERVE_STATIC` | `1` | `0` = 只开 API（页面测试用） |
+| `MIGRATIONS_DIR` | `server/migrations` | 迁移清单目录。指到空目录/不存在的目录会让启动检查直接拒绝启动 |
+| `NODE_ENV` | `development` | `production` = 生产模式，演示入口强制关闭 |
+| `DEMO_OPS` | 空（= 关闭） | `1` = 显式开启本机演示模式；生产模式下被忽略 |
+| `CORS_ORIGINS` | 空 | 允许的跨域来源，逗号分隔，精确匹配 |
+| `ALLOW_LOOPBACK_ORIGIN` | `1` | `0` = 不放行任意回环来源（生产模式恒不放行） |
+
+所有数据均为虚构，无外部依赖、无真实支付。

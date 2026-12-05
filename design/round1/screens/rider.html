@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#1A110C">
+<title>骑手 · 进行中</title>
+<link rel="stylesheet" href="../assets/tokens.css">
+<style>
+  :root{ --n-jade:#8FBE94; }
+
+  html,body{height:100%;overflow-x:clip}
+  body{
+    overflow:hidden;background:#120B08;
+    display:flex;align-items:center;justify-content:center;
+  }
+  .phone{
+    position:relative;width:100%;height:100%;overflow:hidden;
+    background:var(--night);color:var(--n-ink-1);
+    display:flex;flex-direction:column;
+  }
+
+  /* ---------- 状态栏 / 导航 ---------- */
+  .status{
+    flex:none;
+    height:calc(env(safe-area-inset-top) + 44px);
+    padding:env(safe-area-inset-top) 24px 0;
+    display:flex;align-items:center;justify-content:space-between;
+    font-size:12.5px;font-weight:600;letter-spacing:.02em;
+    color:var(--n-ink-1);
+  }
+  .status .mono{font-size:12.5px}
+  .st-icons{display:flex;align-items:center;gap:6px}
+  .st-icons svg{display:block}
+
+  .nav{
+    flex:none;height:50px;padding:0 12px 0 8px;
+    display:grid;grid-template-columns:44px 1fr 44px;align-items:center;
+  }
+  .nav .icon-btn{color:var(--n-ink-1)}
+  .nav .icon-btn:active{background:rgba(var(--light-rgb),.10)}
+  .nav-t{display:flex;align-items:center;gap:8px;min-width:0}
+  .nav-t h1{font-size:var(--t-17);font-weight:700;letter-spacing:.01em}
+  .nav-t .chip{background:rgba(184,55,24,.20);color:#EFA78C}
+
+  /* ---------- 滚动区 ---------- */
+  #app{
+    flex:1;overflow-y:auto;overflow-x:clip;
+    padding:4px 20px calc(env(safe-area-inset-bottom) + 212px);
+    scrollbar-width:none;
+  }
+  #app::-webkit-scrollbar{width:0}
+
+  /* ---------- 目的地 ---------- */
+  .k{
+    font-size:var(--t-11);font-weight:650;letter-spacing:.10em;
+    color:var(--accent);text-transform:uppercase;
+    display:flex;align-items:center;gap:7px;
+  }
+  .k::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}
+  .dest{
+    margin-top:10px;
+    font-size:30px;line-height:1.18;font-weight:800;letter-spacing:-.03em;
+    overflow-wrap:anywhere;
+  }
+  .dest-m{
+    margin-top:9px;
+    display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;
+    font-size:var(--t-13);color:var(--n-ink-2);
+  }
+  .dest-m .mono{color:var(--n-ink-1);font-size:var(--t-13)}
+  .dest-m .dot{width:2px;height:2px;border-radius:50%;background:rgba(var(--light-rgb),.3);display:inline-block;transform:translateY(-3px)}
+
+  .timebox{
+    position:relative;overflow:hidden;
+    margin-top:16px;
+    display:flex;align-items:flex-end;justify-content:space-between;gap:14px;
+    padding:13px 15px 15px;
+    background:var(--night-2);
+    border:1px solid var(--night-line);
+    border-radius:14px;
+  }
+  .timebox .lb{font-size:var(--t-11);color:var(--n-ink-3);letter-spacing:.04em}
+  .timebox .big{
+    font-family:var(--mono);font-size:26px;font-weight:600;
+    letter-spacing:-.03em;line-height:1;margin-top:5px;
+  }
+  .timebox .big small{font-size:13px;font-weight:500;letter-spacing:0;margin-left:2px;color:var(--n-ink-2)}
+  .timebox .due{text-align:right;font-size:var(--t-11);color:var(--n-ink-3);line-height:1.5}
+  .timebox .due b{display:block;font-family:var(--mono);font-size:var(--t-14);color:var(--n-ink-1);font-weight:600}
+  .meter{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(var(--light-rgb),.09)}
+  .meter i{display:block;height:100%;width:68%;background:var(--accent)}
+
+  /* ---------- 段次轨 ---------- */
+  .steps{
+    position:relative;
+    display:grid;grid-template-columns:repeat(4,1fr);
+    margin:22px 0 2px;
+  }
+  .steps::before{
+    content:"";position:absolute;left:12.5%;width:25%;top:5px;height:1px;
+    background:var(--n-jade);opacity:.55;
+  }
+  .steps::after{
+    content:"";position:absolute;left:37.5%;width:50%;top:5px;height:1px;
+    background-image:linear-gradient(90deg,rgba(var(--light-rgb),.34) 0 4px,transparent 4px 8px);
+    background-size:8px 1px;
+  }
+  .steps li{display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center}
+  .steps i{
+    width:11px;height:11px;border-radius:50%;
+    background:var(--night);border:1px solid rgba(var(--light-rgb),.26);
+    position:relative;z-index:1;
+  }
+  .steps .done i{background:var(--n-jade);border-color:var(--n-jade)}
+  .steps .now i{background:var(--accent);border-color:var(--accent);box-shadow:0 0 0 4px rgba(184,55,24,.24)}
+  .steps b{font-size:var(--t-11);font-weight:600;color:var(--n-ink-3)}
+  .steps .done b{color:var(--n-ink-2)}
+  .steps .now b{color:var(--n-ink-1)}
+  .steps time{font-family:var(--mono);font-size:11.5px;color:var(--n-ink-3)}
+
+  /* ---------- 卡片 ---------- */
+  .pn{
+    margin-top:14px;
+    background:var(--night-2);
+    border:1px solid var(--night-line);
+    border-radius:var(--r);
+    padding:15px 16px;
+  }
+  .pn-h{
+    display:flex;align-items:center;gap:8px;
+    font-size:var(--t-11);font-weight:650;letter-spacing:.06em;
+    color:var(--n-ink-3);
+    margin-bottom:10px;
+  }
+  .pn-h .ln{flex:1;height:1px;background:var(--night-line)}
+  .pn-h .tag{
+    font-family:var(--mono);font-size:var(--t-11);letter-spacing:.02em;
+    color:var(--n-ink-2);
+  }
+
+  /* ---------- 中转站选择 ---------- */
+  .opt{
+    display:flex;align-items:center;gap:11px;
+    padding:13px 12px;border-radius:12px;
+    border:1px solid var(--night-line);
+    background:rgba(var(--light-rgb),.02);
+    text-align:left;
+    transition:border-color .16s ease,background-color .16s ease;
+  }
+  .opt + .opt{margin-top:8px}
+  .opt .rd{
+    width:18px;height:18px;border-radius:50%;flex:none;
+    border:1.5px solid rgba(var(--light-rgb),.34);
+    display:grid;place-items:center;
+  }
+  .opt .rd::after{content:"";width:8px;height:8px;border-radius:50%;background:transparent}
+  .opt.on{border-color:rgba(184,55,24,.55);background:rgba(184,55,24,.10)}
+  .opt.on .rd{border-color:var(--accent)}
+  .opt.on .rd::after{background:var(--accent)}
+  .opt .oi{flex:1;min-width:0}
+  .opt .oi b{display:block;font-size:var(--t-14);font-weight:650;letter-spacing:-.005em}
+  .opt .oi i{display:block;font-style:normal;font-size:var(--t-11);color:var(--n-ink-3);margin-top:3px}
+  .opt .pick{
+    font-size:11.5px;font-weight:650;color:#EFA78C;
+    background:rgba(184,55,24,.18);border-radius:99px;padding:3px 7px;flex:none;
+  }
+  .opt:active{transform:scale(.99)}
+
+  /* ---------- 二段说明 ---------- */
+  .split{
+    margin-top:14px;
+    display:flex;gap:10px;align-items:flex-start;
+    padding:12px 14px;
+    border:1px dashed rgba(var(--light-rgb),.20);
+    border-radius:12px;
+  }
+  .split svg{width:16px;height:16px;flex:none;margin-top:1px;color:var(--n-ink-3)}
+  .split p{font-size:var(--t-11);line-height:1.6;color:var(--n-ink-2)}
+  .split b{color:var(--n-ink-1);font-weight:650}
+
+  /* ---------- 底部操作 ---------- */
+  .actions{
+    position:absolute;left:0;right:0;bottom:0;z-index:40;
+    padding:26px 20px calc(env(safe-area-inset-bottom) + 14px);
+    background:linear-gradient(to bottom,rgba(13,23,18,0) 0%,rgba(13,23,18,.92) 26%,var(--night) 52%);
+  }
+  .act-row{display:flex;gap:8px;margin-bottom:10px}
+  .act-row button{
+    flex:1;height:44px;border-radius:11px;
+    display:inline-flex;align-items:center;justify-content:center;gap:6px;
+    font-size:var(--t-12);font-weight:600;color:var(--n-ink-2);
+    border:1px solid var(--night-line);
+    transition:background-color .16s ease,transform .16s ease;
+  }
+  .act-row button svg{width:15px;height:15px}
+  .act-row button:active{background:rgba(var(--light-rgb),.06);transform:scale(.985)}
+
+  .next-hint{
+    text-align:center;font-size:var(--t-11);color:var(--n-ink-3);
+    margin-bottom:7px;letter-spacing:.02em;
+  }
+  .next-hint b{color:var(--n-ink-2);font-weight:600}
+  .btn--lg{width:100%;font-weight:700;letter-spacing:.02em}
+
+  @media (min-width:560px){
+    body{background:radial-gradient(120% 90% at 50% 0%, #241811 0%, #100A07 66%)}
+    .phone{
+      width:390px;height:min(844px,94vh);
+      border-radius:44px;border:1px solid rgba(var(--light-rgb),.10);
+      box-shadow:0 46px 110px -34px rgba(0,0,0,.75),0 0 0 10px #100A07;
+    }
+    .actions{border-radius:0 0 44px 44px}
+  }
+</style>
+</head>
+<body>
+<div class="phone">
+
+  <div class="status">
+    <span class="mono" data-clock>12:44</span>
+    <span class="st-icons" aria-hidden="true">
+      <svg width="17" height="11" viewBox="0 0 17 11" fill="currentColor"><rect x="0" y="7" width="3" height="4" rx="1"/><rect x="4.5" y="5" width="3" height="6" rx="1"/><rect x="9" y="2.5" width="3" height="8.5" rx="1"/><rect x="13.5" y="0" width="3" height="11" rx="1"/></svg>
+      <svg width="15" height="11" viewBox="0 0 15 11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M1 4.2a9.5 9.5 0 0 1 13 0M3.4 6.6a6 6 0 0 1 8.2 0M5.9 9a2.4 2.4 0 0 1 3.2 0"/></svg>
+      <svg width="24" height="11" viewBox="0 0 24 11" fill="none"><rect x="0.6" y="0.6" width="19" height="9.8" rx="2.6" stroke="currentColor" stroke-opacity=".45" stroke-width="1.1"/><rect x="2.4" y="2.4" width="13" height="6.2" rx="1.4" fill="currentColor"/><path d="M21.6 4v3a2 2 0 0 0 0-3z" fill="currentColor" fill-opacity=".5"/></svg>
+    </span>
+  </div>
+
+  <div class="nav">
+    <button class="icon-btn" aria-label="返回">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19l-7-7l7-7m7 7H5"/></svg>
+    </button>
+    <div class="nav-t">
+      <h1>配送中</h1>
+      <span class="chip">一段</span>
+    </div>
+    <button class="icon-btn" aria-label="更多">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/><circle cx="5" cy="12" r="1.2"/></svg>
+    </button>
+  </div>
+
+  <main id="app">
+
+    <p class="k">下一步 · 入站</p>
+    <h2 class="dest">3 号楼架空层驿站</h2>
+    <p class="dest-m">
+      <span>距离 <span class="mono">240 m</span></span>
+      <span class="dot"></span>
+      <span>骑行 <span class="mono">2 分钟</span></span>
+      <span class="dot"></span>
+      <span>4 件已核对</span>
+    </p>
+
+    <div class="timebox">
+      <div>
+        <div class="lb">承诺送达</div>
+        <div class="big" data-t="8">12:52</div>
+      </div>
+      <div class="due">
+        剩余<b>8 分钟</b>
+        一段已用 22 分
+      </div>
+      <div class="meter"><i></i></div>
+    </div>
+
+    <ol class="steps">
+      <li class="done"><i></i><b>取餐</b><time data-t="-13">12:31</time></li>
+      <li class="now"><i></i><b>入站</b><time>现在</time></li>
+      <li><i></i><b>二段</b><time>待接</time></li>
+      <li><i></i><b>送达</b><time>--:--</time></li>
+    </ol>
+
+    <section class="pn">
+      <div class="pn-h">
+        <span>放到哪个中转站</span>
+        <span class="ln"></span>
+        <span class="tag">#0186 · 4 件</span>
+      </div>
+
+      <button class="opt on" aria-pressed="true">
+        <span class="rd"></span>
+        <span class="oi">
+          <b>3 号楼架空层驿站</b>
+          <i>顺路 240 m · 已有 2 单在此</i>
+        </span>
+        <span class="pick">顺路</span>
+      </button>
+
+      <button class="opt" aria-pressed="false">
+        <span class="rd"></span>
+        <span class="oi">
+          <b>南门驿站</b>
+          <i>绕行 610 m · 已有 5 单在此</i>
+        </span>
+      </button>
+    </section>
+
+    <div class="split">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3m12 6l6-6"/></svg>
+      <p>入站后一段结束，系统只开<b>一条二段任务</b>。<br>二段由同站骑手接走，你不用等餐。</p>
+    </div>
+
+  </main>
+
+  <div class="actions">
+    <div class="act-row">
+      <button>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4m0 4h.01"/></svg>
+        上报异常
+      </button>
+      <button>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.832 16.568a1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233a14 14 0 0 0 6.392 6.384"/></svg>
+        联系调度
+      </button>
+    </div>
+    <div class="next-hint">即将入站 · <b>3 号楼架空层驿站</b></div>
+    <button class="btn btn--signal btn--lg">确认入站</button>
+  </div>
+
+</div>
+<script src="../assets/clock.js"></script>
+</body>
+</html>

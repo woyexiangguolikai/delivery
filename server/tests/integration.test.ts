@@ -1,0 +1,1132 @@
+/* 集成测试：从一个空数据库开始，跑迁移 → 导入演示数据 → 起 HTTP 服务 → 逐个校验接口。
+ *
+ * 不依赖本机已有的 data/pg：每次都在系统临时目录里新建一份 PGlite，
+ * 跑完删掉。所以「结果可重复」不靠手工清库，靠测试自己隔离。
+ *
+ *   npm test
+ *
+ * 任何一条不过，进程退出码为 1。
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
+
+import { openDb } from '../src/db.ts';
+import { migrate } from '../src/migrate.ts';
+import { seed } from '../src/seed.ts';
+import { createApp } from '../src/app.ts';
+import { resolveMode } from '../src/mode.ts';
+import type { Db } from '../src/db.ts';
+import type { ShopCard } from '../src/repo.ts';
+
+const CHECKS: { name: string; ok: boolean; detail?: string }[] = [];
+
+function check(name: string, cond: boolean, detail = ''): boolean {
+  CHECKS.push({ name, ok: !!cond, detail: cond ? '' : detail });
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${cond ? '' : '  ← ' + detail}`);
+  return !!cond;
+}
+
+function eq(name: string, want: unknown, got: unknown): boolean {
+  const ok = JSON.stringify(want) === JSON.stringify(got);
+  check(name, ok, `预期 ${JSON.stringify(want)} / 实际 ${JSON.stringify(got)}`);
+  return ok;
+}
+
+/* ---------------- 起环境 ---------------- */
+
+const SERVER_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-issue6-'));
+const db = await openDb({ dataDir: tmpDir });
+
+const mig1 = await migrate(db);
+const s1 = await seed(db);
+const mig2 = await migrate(db);   // 再跑一次，验证幂等
+
+/* 三个模式各起一个实例，共用同一份数据库。
+   这样「默认模式没写进去」这类结论才是真的对同一份数据说的。 */
+const MODE_DEFAULT = resolveMode({ nodeEnv: 'development', demoOps: '' });
+const MODE_DEMO = resolveMode({ nodeEnv: 'development', demoOps: '1' });
+const MODE_PROD = resolveMode({ nodeEnv: 'production', demoOps: '1' });
+
+function listen(app: ReturnType<typeof createApp>) {
+  const s = app.listen(0, '127.0.0.1');
+  return s;
+}
+async function baseOf(s: ReturnType<typeof listen>) {
+  await new Promise<void>(r => s.once('listening', () => r()));
+  return `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+}
+
+/* 一～八节沿用 #6 的验收口径，跑在本机演示模式下（原来的 59 项原样保留） */
+const server = listen(createApp(db, {
+  demoEnabled: MODE_DEMO.demoEnabled, isProd: MODE_DEMO.isProd, serveStatic: true
+}));
+const BASE = await baseOf(server);
+
+const serverDefault = listen(createApp(db, {
+  demoEnabled: MODE_DEFAULT.demoEnabled, isProd: MODE_DEFAULT.isProd, serveStatic: true
+}));
+const BASE_DEFAULT = await baseOf(serverDefault);
+
+/* 生产模式 + 误把演示开关打开：isProd 为真，demoEnabled 也照传 true，
+   要验证的就是「服务端仍然关掉」 */
+const serverProd = listen(createApp(db, {
+  demoEnabled: true, isProd: true, serveStatic: true, allowLoopbackOrigin: false
+}));
+const BASE_PROD = await baseOf(serverProd);
+
+type Res<T> = { status: number; body: T };
+
+async function get<T = any>(p: string): Promise<Res<T>> {
+  const r = await fetch(BASE + p);
+  return { status: r.status, body: (await r.json()) as T };
+}
+async function post<T = any>(p: string, payload: unknown): Promise<Res<T>> {
+  const r = await fetch(BASE + p, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+  });
+  return { status: r.status, body: (await r.json()) as T };
+}
+
+/* 指定 base 的同名辅助，用于另外两个模式 */
+async function getAt<T = any>(base: string, p: string, headers: Record<string, string> = {}): Promise<Res<T>> {
+  const r = await fetch(base + p, { headers });
+  const text = await r.text();
+  let body: any = text;
+  try { body = JSON.parse(text); } catch { /* 非 JSON 就保留原文 */ }
+  return { status: r.status, body };
+}
+async function postAt<T = any>(base: string, p: string, payload: unknown, headers: Record<string, string> = {}): Promise<Res<T>> {
+  const r = await fetch(base + p, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(payload)
+  });
+  const text = await r.text();
+  let body: any = text;
+  try { body = JSON.parse(text); } catch { /* 非 JSON 就保留原文 */ }
+  return { status: r.status, body };
+}
+async function headersAt(base: string, p: string, headers: Record<string, string>) {
+  const r = await fetch(base + p, { headers });
+  return r.headers;
+}
+
+try {
+  /* ---------------- 一、迁移与演示数据 ---------------- */
+
+  console.log('\n一、从空数据库迁移 + 导入演示数据');
+  /* 迁移总数现算：加一个迁移文件不该让断言静默过期 */
+  const MIGRATION_COUNT = fs.readdirSync(path.join(SERVER_DIR, 'migrations'))
+    .filter((f: string) => f.endsWith('.sql')).length;
+  eq('1.1 首次迁移执行全部迁移文件', MIGRATION_COUNT, mig1.applied.length);
+  eq('1.2 再次迁移全部跳过（幂等）', { applied: 0, skipped: MIGRATION_COUNT },
+    { applied: mig2.applied.length, skipped: mig2.skipped.length });
+  eq('1.3 演示数据 3 份', 3, s1.length);
+
+  const health = await get('/api/health');
+  check('1.4 健康检查可用', health.status === 200 && health.body.ok === true);
+  check('1.5 驱动为 PGlite（本地）', health.body.driver === 'pglite', String(health.body.driver));
+
+  const counts = (await db.query(`
+    select (select count(*) from sites)::int s, (select count(*) from buildings)::int b,
+           (select count(*) from shops)::int sh, (select count(*) from shop_buildings)::int sb,
+           (select count(*) from dishes)::int d`))[0];
+  eq('1.6 校区 2 / 楼栋 6 / 门店 8 / 配送关系 13 / 菜品 18',
+    { s: 2, b: 6, sh: 8, sb: 13, d: 18 },
+    { s: counts.s, b: counts.b, sh: counts.sh, sb: counts.sb, d: counts.d });
+
+  const sevens = await db.query(`select id, site_id from buildings where name = '7 号楼' order by site_id`);
+  eq('1.7 两个校区各有一栋「7 号楼」', 2, sevens.length);
+  eq('1.8 两栋 7 号楼是不同 id', ['xh-b7', 'yg-b7'], sevens.map(r => r.id));
+  const sevensPerSite = await db.query(`select site_id, count(*)::int c from buildings where name='7 号楼' group by site_id`);
+  check('1.9 同一校区内「7 号楼」唯一', sevensPerSite.every(r => r.c === 1));
+
+  /* #10 起 002 迁移把包装费与优惠落成数据 */
+  const pack = await db.query(`select count(*)::int c from shops where packing_fee_cents is null`);
+  eq('1.10 每家门店都有包装费', 0, pack[0].c);
+  const promo = await db.query(`select count(*)::int c from promotions`);
+  const promoActive = await db.query(`select count(*)::int c from promotions where active`);
+  eq('1.11 优惠规则 5 条（其中 1 条停用）', { all: 5, active: 4 }, { all: promo[0].c, active: promoActive[0].c });
+
+  /* ---------------- 二、按楼栋查询门店 ---------------- */
+
+  console.log('\n二、按楼栋查询门店');
+  const xh = await get(`/api/shops?siteId=xh&buildingId=xh-b7`);
+  eq('2.1 星湖 7 号楼 HTTP 200', 200, xh.status);
+  eq('2.2 星湖 7 号楼可送 3 家', 3, xh.body.deliverableCount);
+  eq('2.3 星湖 7 号楼暂停 1 家', ['xh-zhou'], xh.body.closedShops.map((s: ShopCard) => s.id));
+  const xhIds: string[] = xh.body.openShops.map((s: ShopCard) => s.id);
+  eq('2.4 星湖 7 号楼可送门店', ['xh-nai', 'xh-mai', 'xh-xiang'], xhIds);
+
+  const yg = await get(`/api/shops?siteId=yg&buildingId=yg-b7`);
+  const ygIds: string[] = yg.body.openShops.map((s: ShopCard) => s.id);
+  eq('2.5 云谷 7 号楼可送 3 家', 3, yg.body.deliverableCount);
+  eq('2.6 云谷 7 号楼可送门店', ['yg-jian', 'yg-kafei', 'yg-mixian'], ygIds);
+  check('2.7 两校 7 号楼门店集合无交集', xhIds.every(id => !ygIds.includes(id)));
+  check('2.8 星湖结果里的门店都属星湖', xh.body.openShops.every((s: ShopCard) => s.id.startsWith('xh-')));
+
+  /* ---------------- 三、归属校验 ---------------- */
+
+  console.log('\n三、跨校混用必须被服务端拦住');
+  const mix1 = await get(`/api/shops?siteId=xh&buildingId=yg-b7`);
+  eq('3.1 星湖校区 + 云谷楼栋 → 409', 409, mix1.status);
+  eq('3.2 错误码 BUILDING_SITE_MISMATCH', 'BUILDING_SITE_MISMATCH', mix1.body.error.code);
+  check('3.3 没有返回任何门店数据', !mix1.body.openShops);
+
+  const mix2 = await get(`/api/shops/yg-mixian?siteId=xh&buildingId=xh-b7`);
+  eq('3.4 星湖楼栋 + 云谷门店 → 409', 409, mix2.status);
+  eq('3.5 错误码 SHOP_SITE_MISMATCH', 'SHOP_SITE_MISMATCH', mix2.body.error.code);
+
+  const mix3 = await get(`/api/shops/xh-xiang?siteId=xh&buildingId=yg-b7`);
+  eq('3.6 云谷楼栋 + 星湖门店 → 409（先拦楼栋）', 'BUILDING_SITE_MISMATCH', mix3.body.error.code);
+
+  const noParam = await get(`/api/shops?siteId=xh`);
+  eq('3.7 缺 buildingId → 400', 400, noParam.status);
+  eq('3.8 错误码 MISSING_PARAM', 'MISSING_PARAM', noParam.body.error.code);
+
+  const missShop = await get(`/api/shops/nope?siteId=xh&buildingId=xh-b7`);
+  eq('3.9 未知门店 → 404 SHOP_NOT_FOUND', 'SHOP_NOT_FOUND', missShop.body.error.code);
+
+  /* ---------------- 四、免配送费 vs 不可送 ---------------- */
+
+  console.log('\n四、同一家店：一处免配送费，另一处不可送');
+  const free = await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7`);
+  eq('4.1 湘里小炒 @ 7 号楼 HTTP 200', 200, free.status);
+  eq('4.2 配送费 0 分', 0, free.body.delivery.deliveryFeeCents);
+  eq('4.3 标记为免配送费', true, free.body.delivery.freeDelivery);
+  eq('4.4 预计 15 分钟', 15, free.body.delivery.etaMinutes);
+
+  const paid = await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b3`);
+  eq('4.5 同一店 @ 3 号楼配送 2 元', 200, paid.body.delivery.deliveryFeeCents);
+  eq('4.6 同一店 @ 3 号楼不是免配送费', false, paid.body.delivery.freeDelivery);
+
+  const nowhere = await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b11`);
+  eq('4.7 同一店 @ 11 号楼 → 409', 409, nowhere.status);
+  eq('4.8 错误码 NOT_DELIVERABLE', 'NOT_DELIVERABLE', nowhere.body.error.code);
+  eq('4.9 明确区分：0 元是可送，409 是不可送',
+    ['xh-b3', 'xh-b7'], nowhere.body.error.details.deliverableBuildings.map((b: any) => b.id).sort());
+
+  /* ---------------- 五、首页与店内数字一致 ---------------- */
+
+  console.log('\n五、首页卡片与门店页的三个数字必须一致');
+  for (const card of xh.body.openShops as ShopCard[]) {
+    const detail = await get(`/api/shops/${card.id}?siteId=xh&buildingId=xh-b7`);
+    const same = card.minOrderCents === detail.body.shop.minOrderCents
+      && card.deliveryFeeCents === detail.body.shop.deliveryFeeCents
+      && card.etaMinutes === detail.body.shop.etaMinutes;
+    eq(`5.x ${card.name} 起送/配送/时效一致`,
+      [card.minOrderCents, card.deliveryFeeCents, card.etaMinutes],
+      [detail.body.shop.minOrderCents, detail.body.shop.deliveryFeeCents, detail.body.shop.etaMinutes]);
+    check(`5.x ${card.name} 三项全等`, same);
+  }
+
+  const menu = await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7`);
+  eq('5.1 湘里小炒 3 道菜', 3, menu.body.dishes.length);
+  eq('5.2 小炒黄牛肉 26.00', 2600, menu.body.dishes[0].priceCents);
+  eq('5.3 辣椒炒肉标记售罄', true, menu.body.dishes.find((d: any) => d.id === 'xh-xiang-jut').soldOut);
+
+  /* ---------------- 六、暂停营业 ---------------- */
+
+  console.log('\n六、商家暂停营业：可送店数与店内状态同步');
+  const before = (await get(`/api/shops?siteId=xh&buildingId=xh-b7`)).body.deliverableCount;
+  const paused = await post(`/api/demo/shops/xh-mai/status`, { status: 'paused' });
+  eq('6.1 暂停接口返回 paused', 'paused', paused.body.status);
+
+  const after = await get(`/api/shops?siteId=xh&buildingId=xh-b7`);
+  eq('6.2 可送店数 3 → 2', before - 1, after.body.deliverableCount);
+  check('6.3 麦香面馆从可送列表移除', !after.body.openShops.some((s: ShopCard) => s.id === 'xh-mai'));
+  eq('6.4 麦香面馆出现在「暂不可接单」', ['xh-mai'], after.body.closedShops.filter((s: ShopCard) => s.id === 'xh-mai').map((s: ShopCard) => s.id));
+
+  const pausedDetail = await get(`/api/shops/xh-mai?siteId=xh&buildingId=xh-b7`);
+  eq('6.5 店内状态同步为 paused', 'paused', pausedDetail.body.shop.status);
+  check('6.6 暂停后菜单仍可读（只是不能下单）', pausedDetail.body.dishes.length > 0);
+
+  await post(`/api/demo/shops/xh-mai/status`, { status: 'open' });
+  const restored = await get(`/api/shops?siteId=xh&buildingId=xh-b7`);
+  eq('6.7 恢复营业后回到 3 家', 3, restored.body.deliverableCount);
+
+  const badStatus = await post(`/api/demo/shops/xh-mai/status`, { status: 'sleeping' });
+  eq('6.8 非法营业状态 → 400', 400, badStatus.status);
+
+  /* ---------------- 七、改价 ---------------- */
+
+  console.log('\n七、改数据库里的菜价，查询结果跟着变');
+  const p0 = (await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7`)).body.dishes[0];
+  eq('7.1 改价前 26.00', 2600, p0.priceCents);
+
+  const changed = await post(`/api/demo/dishes/xh-xiang-beef/price`, { priceCents: 2800 });
+  eq('7.2 改价接口返回 28.00', 2800, changed.body.priceCents);
+
+  const p1 = (await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7`)).body.dishes[0];
+  eq('7.3 重新查询拿到 28.00', 2800, p1.priceCents);
+
+  const badPrice = await post(`/api/demo/dishes/xh-xiang-beef/price`, { priceCents: -100 });
+  eq('7.4 负价格被拒 → 400', 400, badPrice.status);
+
+  await post(`/api/demo/dishes/xh-xiang-beef/price`, { priceCents: 2600 });
+  eq('7.5 已复原为 26.00', 2600, (await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7`)).body.dishes[0].priceCents);
+
+  /* ---------------- 八、库级保险 ---------------- */
+
+  console.log('\n八、数据库自身也拦住跨校配送关系');
+  let triggerBlocked = false;
+  let sqlState = '';
+  try {
+    await db.query(
+      `insert into shop_buildings (shop_id, building_id, delivery_fee_cents, eta_minutes)
+       values ('xh-xiang', 'yg-b9', 100, 20)`);
+  } catch (e: any) {
+    triggerBlocked = true;
+    sqlState = String(e.code || '');
+  }
+  check('8.1 跨校 shop_buildings 插入被拒', triggerBlocked);
+  eq('8.2 SQLSTATE 23514（CHECK 约束）', '23514', sqlState);
+
+  /* ================= Issue #8：模式隔离 ================= */
+
+  const priceOf = async () =>
+    Number((await db.query(`select price_cents from dishes where id = 'xh-xiang-beef'`))[0].price_cents);
+  const statusOf = async (id: string) =>
+    String((await db.query(`select status from shops where id = $1`, [id]))[0].status);
+
+  /* ---------------- 九、模式判定 ---------------- */
+
+  console.log('\n九、模式判定的唯一规则');
+  eq('9.1 什么都不设 → 演示能力关闭',
+    { demoEnabled: false, reason: 'not-requested' },
+    { demoEnabled: MODE_DEFAULT.demoEnabled, reason: MODE_DEFAULT.reason });
+  eq('9.2 DEMO_OPS=1 → 显式开启',
+    { demoEnabled: true, reason: 'explicit' },
+    { demoEnabled: MODE_DEMO.demoEnabled, reason: MODE_DEMO.reason });
+  eq('9.3 生产模式 + DEMO_OPS=1 → 仍然关闭',
+    { demoEnabled: false, reason: 'production' },
+    { demoEnabled: MODE_PROD.demoEnabled, reason: MODE_PROD.reason });
+  eq('9.4 生产模式未开开关 → 关闭',
+    { demoEnabled: false, isProd: true },
+    { demoEnabled: resolveMode({ nodeEnv: 'production', demoOps: '' }).demoEnabled, isProd: MODE_PROD.isProd });
+
+  /* ---------------- 十、默认模式 ---------------- */
+
+  console.log('\n十、默认模式：公开查询可用，演示入口关闭且写不进去');
+  const dShops = await getAt(BASE_DEFAULT, '/api/shops?siteId=xh&buildingId=xh-b7');
+  eq('10.1 默认模式仍能查门店', 200, dShops.status);
+  eq('10.2 门店数与演示模式一致', 3, dShops.body.deliverableCount);
+
+  const dMenu = await getAt(BASE_DEFAULT, '/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7');
+  eq('10.3 默认模式仍能查菜单', 200, dMenu.status);
+  eq('10.4 菜单价格正常返回', 2600, dMenu.body.dishes[0].priceCents);
+
+  const dHealth = await getAt(BASE_DEFAULT, '/api/health');
+  eq('10.5 健康检查自报演示能力关闭', false, dHealth.body.mode.demoEnabled);
+
+  const dOverview = await getAt(BASE_DEFAULT, '/api/demo/overview');
+  eq('10.6 演示总览 → 403', 403, dOverview.status);
+  eq('10.7 错误码 DEMO_DISABLED', 'DEMO_DISABLED', dOverview.body.error.code);
+
+  const dStatus = await postAt(BASE_DEFAULT, '/api/demo/shops/xh-mai/status', { status: 'paused' });
+  eq('10.8 暂停营业接口 → 403', 403, dStatus.status);
+  eq('10.9 错误码 DEMO_DISABLED', 'DEMO_DISABLED', dStatus.body.error.code);
+
+  const dPrice = await postAt(BASE_DEFAULT, '/api/demo/dishes/xh-xiang-beef/price', { priceCents: 9900 });
+  eq('10.10 改价接口 → 403', 403, dPrice.status);
+  eq('10.11 错误码 DEMO_DISABLED', 'DEMO_DISABLED', dPrice.body.error.code);
+
+  eq('10.12 库里的价格没被改动', 2600, await priceOf());
+  eq('10.13 库里的营业状态没被改动', 'open', await statusOf('xh-mai'));
+
+  const dConsole = await getAt(BASE_DEFAULT, '/console.html');
+  eq('10.14 演示控制台不对外提供 → 404', 404, dConsole.status);
+  check('10.15 返回的是说明文字而不是页面',
+    typeof dConsole.body === 'string' && !dConsole.body.includes('<!DOCTYPE'), typeof dConsole.body);
+
+  const dHome = await getAt(BASE_DEFAULT, '/');
+  eq('10.16 学生首页照常可访问', 200, dHome.status);
+
+  const dQuote = await postAt(BASE_DEFAULT, '/api/quote', {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+  eq('10.17 默认模式下报价接口可用（只读，不属于演示能力）', 200, dQuote.status);
+
+  /* ---------------- 十一、生产模式误开演示开关 ---------------- */
+
+  console.log('\n十一、生产模式即使误设 DEMO_OPS=1 也必须关闭');
+  const pHealth = await getAt(BASE_PROD, '/api/health');
+  eq('11.1 自报生产模式', true, pHealth.body.mode.prod);
+  eq('11.2 演示能力仍为关闭', false, pHealth.body.mode.demoEnabled);
+  eq('11.3 原因是生产模式', 'production', pHealth.body.mode.reason);
+
+  eq('11.4 演示总览 → 403', 403, (await getAt(BASE_PROD, '/api/demo/overview')).status);
+  eq('11.5 暂停营业 → 403',
+    403, (await postAt(BASE_PROD, '/api/demo/shops/xh-mai/status', { status: 'paused' })).status);
+  eq('11.6 改价 → 403',
+    403, (await postAt(BASE_PROD, '/api/demo/dishes/xh-xiang-beef/price', { priceCents: 9900 })).status);
+
+  eq('11.7 库里的价格仍是 2600', 2600, await priceOf());
+  eq('11.8 库里的营业状态仍是 open', 'open', await statusOf('xh-mai'));
+  eq('11.9 演示控制台不对外提供 → 404', 404, (await getAt(BASE_PROD, '/console.html')).status);
+  eq('11.10 公开查询仍然正常', 200, (await getAt(BASE_PROD, '/api/shops?siteId=xh&buildingId=xh-b7')).status);
+
+  /* ---------------- 十二、本机演示模式 ---------------- */
+
+  console.log('\n十二、显式开启本机演示模式后，写接口可用');
+  const demoHealth = await get('/api/health');
+  eq('12.1 自报演示能力开启', true, demoHealth.body.mode.demoEnabled);
+
+  eq('12.2 演示总览可用', 200, (await get('/api/demo/overview')).status);
+  eq('12.3 演示控制台可访问', 200, (await getAt(BASE, '/console.html')).status);
+
+  const priceBefore = await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7`);
+  const priceRes = await post(`/api/demo/dishes/xh-xiang-beef/price`, { priceCents: 2900 });
+  eq('12.4 改价接口返回 29.00', 2900, priceRes.body.priceCents);
+
+  const afterChange = await get(`/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7`);
+  eq('12.5 公开查询读到新价', 2900, afterChange.body.dishes[0].priceCents);
+  check('12.6 改价前是 26.00', priceBefore.body.dishes[0].priceCents === 2600);
+
+  await post(`/api/demo/shops/xh-mai/status`, { status: 'paused' });
+  eq('12.7 暂停营业生效', 2, (await get(`/api/shops?siteId=xh&buildingId=xh-b7`)).body.deliverableCount);
+  await post(`/api/demo/shops/xh-mai/status`, { status: 'open' });
+  eq('12.8 恢复营业生效', 3, (await get(`/api/shops?siteId=xh&buildingId=xh-b7`)).body.deliverableCount);
+
+  await post(`/api/demo/dishes/xh-xiang-beef/price`, { priceCents: 2600 });
+  eq('12.9 已复原 26.00', 2600, await priceOf());
+
+  /* ---------------- 十三、跨域来源 ---------------- */
+
+  console.log('\n十三、跨域来源只放行本机与白名单');
+  const loop = await headersAt(BASE_DEFAULT, '/api/sites', { Origin: 'http://127.0.0.1:4321' });
+  eq('13.1 127.0.0.1 任意端口被回写', 'http://127.0.0.1:4321', loop.get('access-control-allow-origin'));
+
+  const local = await headersAt(BASE_DEFAULT, '/api/sites', { Origin: 'http://localhost:4321' });
+  eq('13.2 localhost 任意端口被回写', 'http://localhost:4321', local.get('access-control-allow-origin'));
+
+  const evil = await headersAt(BASE_DEFAULT, '/api/sites', { Origin: 'https://evil.example' });
+  eq('13.3 外站来源不回写', null, evil.get('access-control-allow-origin'));
+  eq('13.4 但仍然 Vary: Origin', 'Origin', evil.get('vary'));
+
+  const prodLoop = await headersAt(BASE_PROD, '/api/sites', { Origin: 'http://127.0.0.1:4321' });
+  eq('13.5 生产模式不放行回环来源', null, prodLoop.get('access-control-allow-origin'));
+
+  const preOk = await fetch(BASE_DEFAULT + '/api/sites', {
+    method: 'OPTIONS', headers: { Origin: 'http://127.0.0.1:4321', 'Access-Control-Request-Method': 'GET' }
+  });
+  eq('13.6 允许来源的预检 → 204', 204, preOk.status);
+  check('13.6a 预检允许携带凭据（会话 cookie 要跨源带过去）',
+    preOk.headers.get('access-control-allow-credentials') === 'true'
+      && preOk.headers.get('access-control-allow-origin') === 'http://127.0.0.1:4321',
+    String(preOk.headers.get('access-control-allow-credentials')) + ' / '
+      + String(preOk.headers.get('access-control-allow-origin')));
+
+  const preBad = await fetch(BASE_DEFAULT + '/api/sites', {
+    method: 'OPTIONS', headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'GET' }
+  });
+  eq('13.7 外站预检 → 403', 403, preBad.status);
+  eq('13.8 预检错误码 ORIGIN_NOT_ALLOWED', 'ORIGIN_NOT_ALLOWED',
+    ((await preBad.json()) as any).error.code);
+
+  /* 生产模式可以显式写白名单，写进去的才放行 */
+  const whitelistServer = listen(createApp(db, {
+    demoEnabled: false, isProd: true, serveStatic: false, corsOrigins: ['https://ops.example']
+  }));
+  const BASE_WHITE = await baseOf(whitelistServer);
+  eq('13.9 生产模式显式白名单被放行', 'https://ops.example',
+    (await headersAt(BASE_WHITE, '/api/sites', { Origin: 'https://ops.example' })).get('access-control-allow-origin'));
+  eq('13.10 白名单之外的仍然不放行', null,
+    (await headersAt(BASE_WHITE, '/api/sites', { Origin: 'https://other.example' })).get('access-control-allow-origin'));
+
+  /* ---------------- 十四、错误响应 ---------------- */
+
+  console.log('\n十四、对外错误只说人话，数据库细节留在日志');
+  const unknownApi = await getAt(BASE_DEFAULT, '/api/nope');
+  eq('14.1 未知接口 → 404 NOT_FOUND', { s: 404, c: 'NOT_FOUND' },
+    { s: unknownApi.status, c: unknownApi.body.error.code });
+
+  const badJson = await fetch(BASE_DEFAULT + '/api/demo/dishes/x1/price', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{oops'
+  });
+  eq('14.2 非法 JSON → 400 BAD_JSON', 400, badJson.status);
+  eq('14.3 错误码 BAD_JSON', 'BAD_JSON', ((await badJson.json()) as any).error.code);
+
+  /* 造一个「数据库炸了」的实例：只换 db，别的都一样 */
+  const boom = new Error('relation "sites" does not exist');
+  (boom as any).code = '42P01';
+  const brokenDb = {
+    driver: 'pglite' as const,
+    query: async () => { throw boom; },
+    exec: async () => { throw boom; },
+    withTransaction: async () => { throw boom; },
+    serverVersion: async () => { throw boom; },
+    close: async () => {}
+  } as unknown as Db;
+  const brokenServer = listen(createApp(brokenDb, { demoEnabled: false, isProd: false, serveStatic: false }));
+  const BASE_BROKEN = await baseOf(brokenServer);
+
+  const logged: string[] = [];
+  const origError = console.error;
+  console.error = (...args: any[]) => { logged.push(args.map(String).join(' ')); };
+  let boomRes: { status: number; body: any } = { status: 0, body: null };
+  try {
+    boomRes = await getAt(BASE_BROKEN, '/api/sites');
+  } finally {
+    console.error = origError;
+  }
+
+  eq('14.4 数据库异常 → 500', 500, boomRes!.status);
+  eq('14.5 稳定错误码 INTERNAL', 'INTERNAL', boomRes!.body.error.code);
+  check('14.6 带 requestId 便于对日志', typeof boomRes!.body.error.requestId === 'string'
+    && boomRes!.body.error.requestId.length === 8, String(boomRes!.body.error.requestId));
+  const bodyText = JSON.stringify(boomRes!.body);
+  check('14.7 响应体不含表名与 SQL 原文',
+    !/relation|sites|does not exist|42P01/i.test(bodyText), bodyText);
+  check('14.8 响应体给的是用户能看懂的一句话',
+    boomRes!.body.error.message === '服务暂时不可用，请稍后重试', boomRes!.body.error.message);
+  check('14.9 数据库细节写进了服务端日志',
+    logged.some(l => l.includes('42P01') || l.includes('relation "sites"')),
+    logged.join(' | ').slice(0, 200));
+
+  /* ================= Issue #10：购物车报价 ================= */
+
+  const quoteOf = (body: unknown) => postAt(BASE_DEFAULT, '/api/quote', body);
+  const q1 = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+
+  console.log('\n十五、报价金额与规则可追溯');
+  eq('15.1 报价成功', 200, q1.status);
+  const Q1 = q1.body.quote;
+  eq('15.2 商品小计 26.00', 2600, Q1.amounts.subtotalCents);
+  eq('15.3 包装费 2.00（门店配置）', 200, Q1.amounts.packingCents);
+  eq('15.4 7 号楼免配送费', 0, Q1.amounts.deliveryCents);
+  eq('15.5 优惠 3.00（校区券满 25 减 3）', 300, Q1.amounts.discountCents);
+  eq('15.6 合计 = 26 + 2 + 0 − 3', 2500, Q1.amounts.totalCents);
+  eq('15.7 合计等于四项相加', Q1.amounts.subtotalCents + Q1.amounts.packingCents
+    + Q1.amounts.deliveryCents - Q1.amounts.discountCents, Q1.amounts.totalCents);
+  eq('15.8 免配送费被单独标出来', true, Q1.delivery.freeDelivery);
+  eq('15.9 明细单价取数据库当前值', 2600, Q1.items[0].unitPriceCents);
+  eq('15.10 明细行小计 = 单价 × 数量', 2600, Q1.items[0].lineTotalCents);
+  check('15.11 rules 写清了算法', Array.isArray(Q1.rules) && Q1.rules.length === 6, String(Q1.rules && Q1.rules.length));
+  check('15.12 rules 里能读到包装费与起送价的口径',
+    Q1.rules.some((r: string) => r.includes('包装费')) &&
+    Q1.rules.some((r: string) => r.includes('起送')),
+    Q1.rules.join(' | '));
+
+  const q2 = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 2 }]
+  });
+  eq('15.13 两份时门店券胜出（减 5）', 500, q2.body.quote.amounts.discountCents);
+  eq('15.14 两份合计 52 + 2 + 0 − 5', 4900, q2.body.quote.amounts.totalCents);
+  const cands = q2.body.quote.discount.candidates as any[];
+  eq('15.15 未被选中的规则写明原因',
+    { applied: 'p-xiang-30-5', superseded: 'p-xh-2500-3' },
+    {
+      applied: cands.find(c => c.applied)?.id,
+      superseded: cands.find(c => c.reason === 'superseded')?.id
+    });
+  check('15.16 未达门槛的规则也给出原因',
+    cands.every(c => c.reason === 'applied' || c.reason === 'threshold-not-met' || c.reason === 'superseded'));
+  eq('15.17 停用的活动不参与报价', 0, cands.filter(c => c.id === 'p-old-9999').length);
+
+  /* 客户端自己写的单价与合计一律不看 */
+  const forged = await postAt(BASE_DEFAULT, '/api/quote', {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1, priceCents: 1, lineTotalCents: 1 }],
+    subtotalCents: 1, totalCents: 1, discountCents: 9900
+  });
+  eq('15.18 伪造单价不影响结果', 2600, forged.body.quote.items[0].unitPriceCents);
+  eq('15.19 伪造合计不影响结果', 2500, forged.body.quote.amounts.totalCents);
+
+  console.log('\n十六、换楼与不可送');
+  const q3 = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b3', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+  eq('16.1 3 号楼配送费 2.00', 200, q3.body.quote.amounts.deliveryCents);
+  eq('16.2 3 号楼合计 26 + 2 + 2 − 3', 2700, q3.body.quote.amounts.totalCents);
+  eq('16.3 3 号楼不是免配送费', false, q3.body.quote.delivery.freeDelivery);
+
+  const q4 = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b11', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+  eq('16.4 11 号楼不可送 → 409', 409, q4.status);
+  eq('16.5 错误码 NOT_DELIVERABLE', 'NOT_DELIVERABLE', q4.body.error.code);
+  eq('16.6 报错里列出它实际送的楼',
+    ['xh-b3', 'xh-b7'], q4.body.error.details.deliverableBuildings.map((b: any) => b.id).sort());
+
+  const q5 = await quoteOf({
+    siteId: 'xh', buildingId: 'yg-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+  eq('16.7 混用两校楼栋 → BUILDING_SITE_MISMATCH', 'BUILDING_SITE_MISMATCH', q5.body.error.code);
+
+  const q6 = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'yg-mixian',
+    items: [{ dishId: 'yg-mixian-suan', qty: 1 }]
+  });
+  eq('16.8 混用两校门店 → SHOP_SITE_MISMATCH', 'SHOP_SITE_MISMATCH', q6.body.error.code);
+
+  console.log('\n十七、售罄、暂停、起送、跨店与库存');
+  const qSold = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-jut', qty: 1 }]
+  });
+  eq('17.1 售罄菜 → 409 DISH_SOLD_OUT', 'DISH_SOLD_OUT', qSold.body.error.code);
+  eq('17.2 指出是哪道菜', ['xh-xiang-jut'],
+    qSold.body.error.details.dishes.map((d: any) => d.dishId));
+
+  await post('/api/demo/shops/xh-mai/status', { status: 'paused' });
+  const qPaused = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-mai',
+    items: [{ dishId: 'xh-mai-niu', qty: 1 }]
+  });
+  eq('17.3 暂停营业 → 409 SHOP_PAUSED', 'SHOP_PAUSED', qPaused.body.error.code);
+  eq('17.4 带上营业状态', 'paused', qPaused.body.error.details.status);
+  await post('/api/demo/shops/xh-mai/status', { status: 'open' });
+
+  const qLow = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-rice', qty: 1 }]
+  });
+  eq('17.5 不足起送 → 409 BELOW_MIN_ORDER', 'BELOW_MIN_ORDER', qLow.body.error.code);
+  eq('17.6 算出还差 18.00', 1800, qLow.body.error.details.gapCents);
+  eq('17.7 起送判断用的是商品小计', 200, qLow.body.error.details.subtotalCents);
+
+  const qCross = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }, { dishId: 'yg-mixian-suan', qty: 1 }]
+  });
+  eq('17.8 跨店菜品 → 409 DISH_NOT_IN_SHOP', 'DISH_NOT_IN_SHOP', qCross.body.error.code);
+  eq('17.9 指出这道菜属于哪家店', 'yg-mixian', qCross.body.error.details.dishShopId);
+
+  const qGhost = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'nope-dish', qty: 1 }]
+  });
+  eq('17.10 不存在的菜 → 404 DISH_NOT_FOUND', 'DISH_NOT_FOUND', qGhost.body.error.code);
+
+  const qStock = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-nai',
+    items: [{ dishId: 'xh-nai-zhen', qty: 5 }]
+  });
+  eq('17.11 超过库存 → 409 DISH_STOCK_SHORT', 'DISH_STOCK_SHORT', qStock.body.error.code);
+  eq('17.12 指出剩余份数', 3, qStock.body.error.details.dishes[0].stock);
+
+  console.log('\n十八、数量与参数');
+  const badQtys: [string, unknown][] = [
+    ['18.1 零数', 0],
+    ['18.2 负数', -1],
+    ['18.3 小数', 1.5],
+    ['18.4 非数字字符串', 'abc']
+  ];
+  for (const [name, qty] of badQtys) {
+    const r = await quoteOf({
+      siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty }]
+    });
+    eq(`${name} → 400 BAD_QTY`, 'BAD_QTY', r.body.error.code);
+    eq(`${name} 的状态码`, 400, r.status);
+  }
+
+  const empty = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang', items: []
+  });
+  eq('18.5 空购物车 → 400 EMPTY_CART', 'EMPTY_CART', empty.body.error.code);
+
+  const noShop = await quoteOf({ siteId: 'xh', buildingId: 'xh-b7', items: [{ dishId: 'x', qty: 1 }] });
+  eq('18.6 缺 shopId → 400 MISSING_PARAM', 'MISSING_PARAM', noShop.body.error.code);
+
+  const noQty = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang', items: [{ dishId: 'xh-xiang-beef' }]
+  });
+  eq('18.7 缺 qty → 400 BAD_QTY', 'BAD_QTY', noQty.body.error.code);
+
+  const strQty = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: '2' }]
+  });
+  eq('18.8 整数写法 "2" 也接受', 2, strQty.body.quote.items[0].qty);
+
+  const tooMany = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 100 }]
+  });
+  eq('18.9 超过 99 份 → 400 BAD_QTY', 'BAD_QTY', tooMany.body.error.code);
+
+  const dup = await quoteOf({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }, { dishId: 'xh-xiang-beef', qty: 2 }]
+  });
+  eq('18.10 同一道菜两行会合并数量', 3, dup.body.quote.items[0].qty);
+  eq('18.11 合并后仍按单价 × 数量算', 7800, dup.body.quote.amounts.subtotalCents);
+
+  /* ================= Issue #12：会话 + 待支付订单 ================= */
+
+  /* 会话工具：POST /api/session 换一条 HttpOnly cookie，之后所有订单请求带它 */
+  async function openSession(base: string, studentId: string): Promise<{
+    status: number; body: any; cookie: string; setCookie: string
+  }> {
+    const r = await fetch(base + '/api/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId })
+    });
+    const body = await r.json().catch(() => null);
+    const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+    const m = /dsh_sid=([^;]+)/.exec(raw);
+    return { status: r.status, body, cookie: m ? `dsh_sid=${m[1]}` : '', setCookie: raw };
+  }
+  const cookieOf = (s: { cookie: string }) => ({ Cookie: s.cookie });
+
+  const orderBody = (token: string, qty = 1) => ({
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty }],
+    clientToken: token,
+    expected: qty === 1
+      ? {
+          totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+          deliveryCents: 0, discountCents: 300,
+          items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+        }
+      : {
+          totalCents: 4900, subtotalCents: 5200, packingCents: 200,
+          deliveryCents: 0, discountCents: 500,
+          items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+        }
+  });
+
+  console.log('\n十九、身份只来自服务端会话，默认与生产模式没有入口');
+  const totalOrders = async () =>
+    Number((await db.query(`select count(*)::int c from orders`))[0].c);
+
+  /* 默认模式：没有任何创建入口，订单接口一律拒绝 */
+  const dSess = await openSession(BASE_DEFAULT, 'stu-a');
+  eq('19.1 默认模式不能创建测试会话 → 403', 403, dSess.status);
+  eq('19.2 错误码 DEMO_DISABLED', 'DEMO_DISABLED', dSess.body.error.code);
+
+  const dSessGet = await getAt(BASE_DEFAULT, '/api/session');
+  eq('19.3 默认模式没有会话 → 401', 401, dSessGet.status);
+
+  const nBefore = await totalOrders();
+  const dOrder = await postAt(BASE_DEFAULT, '/api/orders', orderBody('tok-19-default'));
+  eq('19.4 默认模式建单 → 401', 401, dOrder.status);
+  eq('19.5 错误码 SESSION_REQUIRED', 'SESSION_REQUIRED', dOrder.body.error.code);
+  eq('19.6 默认模式建单没有落库', nBefore, await totalOrders());
+
+  eq('19.7 默认模式列订单 → 401', 401, (await getAt(BASE_DEFAULT, '/api/orders')).status);
+  eq('19.8 默认模式读订单 → 401',
+    401, (await getAt(BASE_DEFAULT, '/api/orders/SO20261204-1001')).status);
+
+  /* 公开查询照常 */
+  eq('19.9 默认模式仍能查门店', 200,
+    (await getAt(BASE_DEFAULT, '/api/shops?siteId=xh&buildingId=xh-b7')).status);
+  eq('19.10 默认模式仍能查菜单', 200,
+    (await getAt(BASE_DEFAULT, '/api/shops/xh-xiang?siteId=xh&buildingId=xh-b7')).status);
+  eq('19.11 默认模式仍能报价', 200,
+    (await postAt(BASE_DEFAULT, '/api/quote', {
+      siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+    })).status);
+
+  /* 生产模式误开 DEMO_OPS：入口仍然关着 */
+  const pSess = await openSession(BASE_PROD, 'stu-a');
+  eq('19.12 生产模式即使误开开关也不能建会话 → 403', 403, pSess.status);
+  eq('19.13 错误码 DEMO_DISABLED', 'DEMO_DISABLED', pSess.body.error.code);
+  eq('19.14 生产模式建单 → 401',
+    401, (await postAt(BASE_PROD, '/api/orders', orderBody('tok-19-prod'))).status);
+  eq('19.15 生产模式读订单 → 401',
+    401, (await getAt(BASE_PROD, '/api/orders/SO20261204-1001')).status);
+
+  /* 本机演示模式：可以建立会话 */
+  const sessA = await openSession(BASE, 'stu-a');
+  eq('19.16 本机测试模式可以建立会话 → 201', 201, sessA.status);
+  check('19.17 会话 cookie 是 HttpOnly（JS 读不到）',
+    /dsh_sid=/.test(sessA.setCookie) && /HttpOnly/i.test(sessA.setCookie), sessA.setCookie);
+  check('19.18 会话 cookie 是 SameSite=Lax',
+    /SameSite=Lax/i.test(sessA.setCookie), sessA.setCookie);
+
+  const whoA = await getAt(BASE, '/api/session', cookieOf(sessA));
+  eq('19.19 会话识别出 stu-a', 'stu-a', whoA.body.session.studentId);
+
+  const bogus = await getAt(BASE, '/api/session', { Cookie: 'dsh_sid=deadbeef' });
+  eq('19.20 伪造 cookie 无效 → 401', 401, bogus.status);
+  eq('19.21 伪造 cookie 建单也无效 → 401',
+    401, (await postAt(BASE, '/api/orders', orderBody('tok-19-bogus'), { Cookie: 'dsh_sid=deadbeef' })).status);
+
+  /* 生产模式下，早先建立的测试会话也不算数 */
+  eq('19.22 生产模式不认测试会话 cookie → 401',
+    401, (await getAt(BASE_PROD, '/api/orders', cookieOf(sessA))).status);
+
+  console.log('\n二十、创建待支付订单并留存快照');
+  const n0 = await totalOrders();
+  const o1 = await postAt(BASE, '/api/orders', orderBody('tok-20-0001'), cookieOf(sessA));
+  eq('20.1 创建订单 → 201', 201, o1.status);
+  const O1 = o1.body.order;
+  check('20.2 订单号形如 SO20261204-1001', /^SO\d{8}-\d{4}$/.test(O1.no), String(O1.no));
+  eq('20.3 状态是待支付', 'pending_payment', O1.status);
+  eq('20.4 学生归属来自会话', 'stu-a', O1.studentId);
+  eq('20.5 门店与楼栋快照', { shopId: 'xh-xiang', buildingId: 'xh-b7', buildingName: '7 号楼' },
+    { shopId: O1.shopId, buildingId: O1.buildingId, buildingName: O1.buildingName });
+  eq('20.6 金额快照（小计/包装/配送/优惠/合计）',
+    { s: 2600, p: 200, d: 0, c: 300, t: 2500 },
+    { s: O1.amounts.subtotalCents, p: O1.amounts.packingCents, d: O1.amounts.deliveryCents, c: O1.amounts.discountCents, t: O1.amounts.totalCents });
+  eq('20.7 生效的优惠规则被记下来', { id: 'p-xh-2500-3', c: 300 },
+    { id: O1.discount.ruleId, c: O1.discount.totalCents });
+  eq('20.8 明细保存规格/数量/成交单价/行小计',
+    { spec: '标准份', qty: 1, unit: 2600, line: 2600 },
+    { spec: O1.items[0].spec, qty: O1.items[0].qty, unit: O1.items[0].unitPriceCents, line: O1.items[0].lineTotalCents });
+  eq('20.9 库里多了一笔', n0 + 1, await totalOrders());
+
+  const readBack = await getAt(BASE, '/api/orders/' + O1.no, cookieOf(sessA));
+  eq('20.10 按订单号能查回', 200, readBack.status);
+  eq('20.11 查回的内容与创建时一致',
+    JSON.stringify([O1.amounts, O1.items.map((i: any) => [i.dishId, i.qty, i.unitPriceCents])]),
+    JSON.stringify([readBack.body.order.amounts, readBack.body.order.items.map((i: any) => [i.dishId, i.qty, i.unitPriceCents])]));
+
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 4000 });
+  const afterPrice = await getAt(BASE, '/api/orders/' + O1.no, cookieOf(sessA));
+  eq('20.12 改菜价后订单单价不变', 2600, afterPrice.body.order.items[0].unitPriceCents);
+  eq('20.13 改菜价后订单合计不变', 2500, afterPrice.body.order.amounts.totalCents);
+  const freshQuote = await postAt(BASE, '/api/quote', {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang', items: [{ dishId: 'xh-xiang-beef', qty: 1 }]
+  });
+  eq('20.14 但新报价已经是新价', 4000, freshQuote.body.quote.items[0].unitPriceCents);
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 2600 });
+
+  const o3 = await postAt(BASE, '/api/orders', {
+    siteId: 'xh', buildingId: 'xh-b3', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+    clientToken: 'tok-20-bldg-3',
+    expected: {
+      totalCents: 2700, subtotalCents: 2600, packingCents: 200,
+      deliveryCents: 200, discountCents: 300,
+      items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+    }
+  }, cookieOf(sessA));
+  eq('20.15 换楼下的单记录新楼栋', 'xh-b3', o3.body.order.buildingId);
+  eq('20.16 老订单仍是 7 号楼', 'xh-b7',
+    (await getAt(BASE, '/api/orders/' + O1.no, cookieOf(sessA))).body.order.buildingId);
+  eq('20.17 换楼后的单配送费 2 元', 200, o3.body.order.amounts.deliveryCents);
+
+  /* 服务重启：另起一份库，建单 → 关库 → 重开 → 还能查回 */
+  {
+    const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i12-'));
+    let db2 = await openDb({ dataDir: tmp2 });
+    await migrate(db2);
+    await seed(db2);
+
+    let srv = createApp(db2, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base2 = await baseOf(srv);
+    const s2 = await openSession(base2, 'stu-a');
+    const created = await postAt(base2, '/api/orders', orderBody('tok-restart-1'), cookieOf(s2));
+    const noBefore = created.body.order.no;
+    await new Promise<void>(r => srv.close(() => r()));
+    await db2.close();
+
+    db2 = await openDb({ dataDir: tmp2 });   // 模拟服务重启：同一份数据重新打开
+    srv = createApp(db2, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base2 = await baseOf(srv);
+    const again = await getAt(base2, '/api/orders/' + noBefore, cookieOf(s2));
+    eq('20.18 重启后仍能按订单号查回', 200, again.status);
+    eq('20.19 重启后金额与创建时一致', created.body.order.amounts, again.body.order.amounts);
+    await new Promise<void>(r => srv.close(() => r()));
+    await db2.close();
+    fs.rmSync(tmp2, { recursive: true, force: true });
+  }
+
+  console.log('\n二十一、重复提交与独立下单');
+  const beforeDup = await totalOrders();
+  const dupBody = orderBody('tok-21-dup');
+  const first = await postAt(BASE, '/api/orders', dupBody, cookieOf(sessA));
+  const second = await postAt(BASE, '/api/orders', dupBody, cookieOf(sessA));
+  eq('21.1 第一次 201', 201, first.status);
+  eq('21.2 第二次 200（幂等返回）', 200, second.status);
+  eq('21.3 两次返回同一订单号', first.body.order.no, second.body.order.no);
+  eq('21.4 第二次标记为幂等', true, second.body.idempotent);
+  eq('21.5 数据库只多了一笔', beforeDup + 1, await totalOrders());
+
+  const concurrentBody = orderBody('tok-21-race');
+  const [c1, c2] = await Promise.all([
+    postAt(BASE, '/api/orders', concurrentBody, cookieOf(sessA)),
+    postAt(BASE, '/api/orders', concurrentBody, cookieOf(sessA))
+  ]);
+  eq('21.6 并发两次也只有一笔', c1.body.order.no, c2.body.order.no);
+  const raceRows = await db.query(
+    `select count(*)::int c from orders where student_id = 'stu-a' and client_token = 'tok-21-race'`);
+  eq('21.7 库里该 token 只有 1 行', 1, raceRows[0].c);
+
+  const next = await postAt(BASE, '/api/orders', orderBody('tok-21-next', 2), cookieOf(sessA));
+  eq('21.8 新 token 创建新订单', 201, next.status);
+  check('21.9 订单号与上一单不同', next.body.order.no !== first.body.order.no,
+    next.body.order.no + ' vs ' + first.body.order.no);
+  eq('21.10 新订单金额按 2 份算', 4900, next.body.order.amounts.totalCents);
+
+  console.log('\n二十二、跨学生隔离（会话决定身份）');
+  const sessB = await openSession(BASE, 'stu-b');
+  eq('22.1 B 也有自己的会话', 201, sessB.status);
+  check('22.2 两条会话互不相同', sessA.cookie !== sessB.cookie);
+
+  const bList = await getAt(BASE, '/api/orders', cookieOf(sessB));
+  eq('22.3 B 的列表里只有自己的单', true,
+    (bList.body.orders as any[]).every(o => o.studentId === 'stu-b'));
+
+  const bReadA = await getAt(BASE, '/api/orders/' + first.body.order.no, cookieOf(sessB));
+  eq('22.4 B 读 A 的单 → 404', 404, bReadA.status);
+  eq('22.5 错误码 ORDER_NOT_FOUND（不泄露存在性）', 'ORDER_NOT_FOUND', bReadA.body.error.code);
+
+  /* 改 URL / 请求体 / 请求头都换不了会话身份 */
+  const byQuery = await getAt(BASE,
+    '/api/orders/' + first.body.order.no + '?studentId=stu-a', cookieOf(sessB));
+  eq('22.6 查询串塞 studentId 无效', 404, byQuery.status);
+
+  const byHeader = await getAt(BASE, '/api/orders/' + first.body.order.no,
+    { ...cookieOf(sessB), 'X-Student-Id': 'stu-a' });
+  eq('22.7 请求头塞 X-Student-Id 无效', 404, byHeader.status);
+
+  const tamperBody = await postAt(BASE, '/api/orders',
+    { ...orderBody('tok-22-tamper'), studentId: 'stu-b' }, cookieOf(sessA));
+  eq('22.8 请求体塞 studentId 仍按会话归属', 'stu-a', tamperBody.body.order.studentId);
+
+  eq('22.9 用 B 的 cookie 建单归 B',
+    'stu-b', (await postAt(BASE, '/api/orders', orderBody('tok-22-b'), cookieOf(sessB))).body.order.studentId);
+
+  const unknownStudent = await openSession(BASE, 'stu-x');
+  eq('22.10 未知学生不能开会话 → 401', 401, unknownStudent.status);
+  eq('22.11 错误码 STUDENT_UNKNOWN', 'STUDENT_UNKNOWN', unknownStudent.body.error.code);
+
+  console.log('\n二十三、确认时报价变了');
+  const staleBody = orderBody('tok-23-stale');
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 3200 });
+  const beforeStale = await totalOrders();
+  const stale = await postAt(BASE, '/api/orders', staleBody, cookieOf(sessA));
+  eq('23.1 价格变了 → 409', 409, stale.status);
+  eq('23.2 错误码 QUOTE_CHANGED', 'QUOTE_CHANGED', stale.body.error.code);
+  eq('23.3 返回新旧合计', { from: 2500, to: 2900 },
+    { from: stale.body.error.details.expectedTotalCents, to: stale.body.error.details.actualTotalCents });
+  const dishChange = (stale.body.error.details.changes || []).find((c: any) => c.field === 'dish-price');
+  eq('23.4 变化原因指到具体菜与新价', { name: '小炒黄牛肉', from: 2600, to: 3200 },
+    { name: dishChange && dishChange.name, from: dishChange && dishChange.from, to: dishChange && dishChange.to });
+  eq('23.5 报价变了就不建单', beforeStale, await totalOrders());
+
+  const reConfirmed = await postAt(BASE, '/api/orders', {
+    ...staleBody,
+    expected: {
+      totalCents: 2900, subtotalCents: 3200, packingCents: 200,
+      deliveryCents: 0, discountCents: 500,
+      items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 3200 }]
+    }
+  }, cookieOf(sessA));
+  eq('23.6 按新价重新确认 → 201', 201, reConfirmed.status);
+  eq('23.7 新单按新价记账', 3200, reConfirmed.body.order.items[0].unitPriceCents);
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 2600 });
+
+  await post('/api/demo/shops/xh-xiang/status', { status: 'paused' });
+  const pausedOrder = await postAt(BASE, '/api/orders', orderBody('tok-23-paused'), cookieOf(sessA));
+  eq('23.8 暂停营业时不能建单', 'SHOP_PAUSED', pausedOrder.body.error.code);
+  await post('/api/demo/shops/xh-xiang/status', { status: 'open' });
+
+  const noExpected = await postAt(BASE, '/api/orders', {
+    siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+    items: [{ dishId: 'xh-xiang-beef', qty: 1 }], clientToken: 'tok-23-noexpect'
+  }, cookieOf(sessA));
+  eq('23.9 缺 expected → 400', 'MISSING_PARAM', noExpected.body.error.code);
+
+  const badToken = await postAt(BASE, '/api/orders', orderBody('short'), cookieOf(sessA));
+  eq('23.10 token 太短 → 400', 'BAD_PARAM', badToken.body.error.code);
+
+  /* ================= Issue #18：本地模拟支付 ================= */
+
+  const txnCount = async (orderNo: string) =>
+    Number((await db.query(
+      `select count(*)::int c from payment_transactions where order_no = $1`, [orderNo]))[0].c);
+  const attemptCount = async (orderNo: string) =>
+    Number((await db.query(
+      `select count(*)::int c from payment_attempts where order_no = $1`, [orderNo]))[0].c);
+  const pay = (no: string, body: any, cookie: any) =>
+    postAt(BASE, `/api/orders/${no}/pay`, body, cookie);
+
+  console.log('\n二十四、模拟支付：金额取订单快照，成功后进入待商家接单');
+  const orderP1 = await postAt(BASE, '/api/orders', orderBody('tok-24-p1'), cookieOf(sessA));
+  const PO1 = orderP1.body.order;
+  eq('24.1 建一张 25 元的单', 2500, PO1.amounts.totalCents);
+
+  /* 先改菜单价，再支付：金额必须还是快照里的 25 元 */
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 4000 });
+  const pay1 = await pay(PO1.no, { clientToken: 'pay-24-0001', amountCents: 1 }, cookieOf(sessA));
+  eq('24.2 支付成功', 'succeeded', pay1.body.outcome);
+  eq('24.3 实付仍是快照金额 25 元（改价不影响）', 2500, pay1.body.payment.amountCents);
+  eq('24.4 流水金额也是 25 元', 2500, pay1.body.payment.transaction.amountCents);
+  eq('24.5 请求里的 amountCents 被忽略', 2500, pay1.body.order.amounts.totalCents);
+  eq('24.6 订单推进到待商家接单', 'pending_acceptance', pay1.body.order.status);
+  eq('24.7 只有一笔有效流水', 1, await txnCount(PO1.no));
+  await post('/api/demo/dishes/xh-xiang-beef/price', { priceCents: 2600 });
+
+  const payAgain = await pay(PO1.no, { clientToken: 'pay-24-0001' }, cookieOf(sessA));
+  eq('24.8 已支付后再次请求 → already-paid', 'already-paid', payAgain.body.outcome);
+  eq('24.9 返回同一笔流水', pay1.body.payment.transaction.txnNo,
+    payAgain.body.payment.transaction.txnNo);
+  eq('24.10 流水仍然只有一笔', 1, await txnCount(PO1.no));
+
+  const pRead = await getAt(BASE, `/api/orders/${PO1.no}/payments`, cookieOf(sessA));
+  eq('24.11 按订单号查回支付记录', 'pending_acceptance', pRead.body.payment.orderStatus);
+  check('24.12 记录里有流水与尝试', !!pRead.body.payment.transaction
+    && pRead.body.payment.attempts.length === 1);
+
+  console.log('\n二十五、重复与并发只成功一次');
+  const p2 = await postAt(BASE, '/api/orders', orderBody('tok-25-p2'), cookieOf(sessA));
+  const PO2 = p2.body.order.no;
+  const [d1, d2] = await Promise.all([
+    pay(PO2, { clientToken: 'pay-25-same' }, cookieOf(sessA)),
+    pay(PO2, { clientToken: 'pay-25-same' }, cookieOf(sessA))
+  ]);
+  eq('25.1 并发同一 token 都返回 200', [200, 200], [d1.status, d2.status]);
+  check('25.2 两笔返回同一流水号',
+    d1.body.payment.transaction.txnNo === d2.body.payment.transaction.txnNo);
+  eq('25.3 库里只有一笔有效流水', 1, await txnCount(PO2));
+  eq('25.4 同一 token 只有一条尝试', 1, await attemptCount(PO2));
+  eq('25.5 订单只推进一次', 'pending_acceptance',
+    (await getAt(BASE, `/api/orders/${PO2}`, cookieOf(sessA))).body.order.status);
+
+  /* 两个不同 token 并发：也是只有一笔 */
+  const p3 = await postAt(BASE, '/api/orders', orderBody('tok-25-p3'), cookieOf(sessA));
+  const PO3 = p3.body.order.no;
+  const [e1, e2] = await Promise.all([
+    pay(PO3, { clientToken: 'pay-25-a111' }, cookieOf(sessA)),
+    pay(PO3, { clientToken: 'pay-25-b222' }, cookieOf(sessA))
+  ]);
+  eq('25.6 不同 token 并发 → 成功流水仍只有一笔', 1, await txnCount(PO3));
+  eq('25.7 两次请求都正常返回（无 500）', [200, 200], [e1.status, e2.status]);
+  const succ = await db.query(
+    `select count(*)::int c from payment_attempts where order_no = $1 and status = 'succeeded'`,
+    [PO3]);
+  eq('25.8 只有一条尝试被记为成功', 1, succ[0].c);
+  eq('25.9 订单只推进一次', 'pending_acceptance',
+    (await getAt(BASE, `/api/orders/${PO3}`, cookieOf(sessA))).body.order.status);
+
+  /* 重复处理同一成功结果（例如渠道回调重放） */
+  for (let i = 0; i < 3; i++) await pay(PO3, { clientToken: 'pay-25-a111' }, cookieOf(sessA));
+  eq('25.10 重复通知三次，流水仍只有一笔', 1, await txnCount(PO3));
+
+  console.log('\n二十六、失败可重试，失败记录保留');
+  const p4 = await postAt(BASE, '/api/orders', orderBody('tok-26-p4'), cookieOf(sessA));
+  const PO4 = p4.body.order.no;
+  const f1 = await pay(PO4, { clientToken: 'pay-26-fail', simulate: 'failure' }, cookieOf(sessA));
+  eq('26.1 明确失败 → failed', 'failed', f1.body.outcome);
+  eq('26.2 失败后订单仍是待支付', 'pending_payment', f1.body.order.status);
+  eq('26.3 失败尝试已落库', 'failed', f1.body.payment.attempts[0].status);
+  check('26.4 失败带有原因码', !!f1.body.payment.attempts[0].failureCode,
+    JSON.stringify(f1.body.payment.attempts[0]));
+  eq('26.5 失败不产生流水', 0, await txnCount(PO4));
+
+  const fReplay = await pay(PO4, { clientToken: 'pay-26-fail', simulate: 'failure' }, cookieOf(sessA));
+  eq('26.6 同一失败尝试重放不再新增尝试', 1, fReplay.body.payment.attempts.length);
+
+  const f2 = await pay(PO4, { clientToken: 'pay-26-ok' }, cookieOf(sessA));
+  eq('26.7 换一次尝试后成功', 'succeeded', f2.body.outcome);
+  eq('26.8 失败与成功两条尝试都保留', ['failed', 'succeeded'],
+    f2.body.payment.attempts.map((a: any) => a.status));
+  eq('26.9 成功流水只有一笔', 1, await txnCount(PO4));
+  eq('26.10 订单已推进', 'pending_acceptance', f2.body.order.status);
+
+  console.log('\n二十七、结果未知：先查原尝试，不另开一笔');
+  const p5 = await postAt(BASE, '/api/orders', orderBody('tok-27-p5'), cookieOf(sessA));
+  const PO5 = p5.body.order.no;
+  const unknown = await pay(PO5, { clientToken: 'pay-27-pend', simulate: 'pending' }, cookieOf(sessA));
+  eq('27.1 渠道没给结果 → pending', 'pending', unknown.body.outcome);
+  eq('27.2 订单仍是待支付', 'pending_payment', unknown.body.order.status);
+  eq('27.3 尝试停在确认中', 'processing', unknown.body.payment.attempts[0].status);
+  eq('27.4 此时没有任何流水', 0, await txnCount(PO5));
+
+  const lookUp = await getAt(BASE, `/api/orders/${PO5}/payments`, cookieOf(sessA));
+  eq('27.5 查询能找回这次尝试', 'processing', lookUp.body.payment.attempts[0].status);
+  eq('27.6 查询不会新开一笔', 1, await attemptCount(PO5));
+  eq('27.7 查询结果里没有流水', null, lookUp.body.payment.transaction);
+
+  const resolved = await pay(PO5, { clientToken: 'pay-27-pend' }, cookieOf(sessA));
+  eq('27.8 同一次尝试重新提交后成功', 'succeeded', resolved.body.outcome);
+  eq('27.9 仍然只有一条尝试', 1, await attemptCount(PO5));
+  eq('27.10 只有一笔流水', 1, await txnCount(PO5));
+
+  console.log('\n二十八、跨学生隔离与演示模式限制');
+  const otherPay = await pay(PO1.no, { clientToken: 'pay-28-bbbb' }, cookieOf(sessB));
+  eq('28.1 B 替 A 支付 → 404', 404, otherPay.status);
+  eq('28.2 错误码 ORDER_NOT_FOUND', 'ORDER_NOT_FOUND', otherPay.body.error.code);
+  eq('28.3 B 读 A 的支付记录 → 404',
+    404, (await getAt(BASE, `/api/orders/${PO1.no}/payments`, cookieOf(sessB))).status);
+
+  const anonPay = await postAt(BASE, `/api/orders/${PO1.no}/pay`, { clientToken: 'pay-28-nosess' });
+  eq('28.4 无会话支付 → 401', 401, anonPay.status);
+  eq('28.5 错误码 SESSION_REQUIRED', 'SESSION_REQUIRED', anonPay.body.error.code);
+
+  const demoOffPay = await postAt(BASE_DEFAULT, `/api/orders/${PO1.no}/pay`,
+    { clientToken: 'pay-28-default' }, cookieOf(sessA));
+  eq('28.6 默认模式 → 403（模拟资金操作只在演示模式）', 403, demoOffPay.status);
+  eq('28.7 错误码 DEMO_DISABLED', 'DEMO_DISABLED', demoOffPay.body.error.code);
+
+  const prodPay = await postAt(BASE_PROD, `/api/orders/${PO1.no}/pay`,
+    { clientToken: 'pay-28-prod' }, cookieOf(sessA));
+  eq('28.8 生产模式即使误开开关 → 403', 403, prodPay.status);
+  eq('28.9 错误码 DEMO_DISABLED', 'DEMO_DISABLED', prodPay.body.error.code);
+  eq('28.10 生产模式也读不到支付记录',
+    401, (await getAt(BASE_PROD, `/api/orders/${PO1.no}/payments`, cookieOf(sessA))).status);
+
+  console.log('\n二十九、服务重启后按订单号仍能查到支付结果');
+  {
+    const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i18-'));
+    let db3 = await openDb({ dataDir: tmp3 });
+    await migrate(db3);
+    await seed(db3);
+
+    let srv3 = createApp(db3, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base3 = await baseOf(srv3);
+    const sess = await openSession(base3, 'stu-a');
+    const made = await postAt(base3, '/api/orders', orderBody('tok-29-1'), cookieOf(sess));
+    const no = made.body.order.no;
+    await postAt(base3, `/api/orders/${no}/pay`, { clientToken: 'pay-29-1' }, cookieOf(sess));
+    await new Promise<void>(r => srv3.close(() => r()));
+    await db3.close();
+
+    db3 = await openDb({ dataDir: tmp3 });     // 模拟服务重启
+    srv3 = createApp(db3, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base3 = await baseOf(srv3);
+    const after = await getAt(base3, `/api/orders/${no}/payments`, cookieOf(sess));
+    eq('29.1 重启后仍能按订单号查到支付记录', 200, after.status);
+    eq('29.2 订单状态仍是待商家接单', 'pending_acceptance', after.body.payment.orderStatus);
+    eq('29.3 流水金额与订单快照一致', 2500, after.body.payment.transaction.amountCents);
+    eq('29.4 重启后流水仍只有一笔',
+      1, Number((await db3.query(
+        `select count(*)::int c from payment_transactions where order_no = $1`, [no]))[0].c));
+    await new Promise<void>(r => srv3.close(() => r()));
+    await db3.close();
+    fs.rmSync(tmp3, { recursive: true, force: true });
+  }
+
+  /* ---------------- 汇总 ---------------- */
+  const failed = CHECKS.filter(c => !c.ok);
+  console.log(`\n${CHECKS.length - failed.length}/${CHECKS.length} 通过`);
+  if (failed.length) {
+    console.log('失败：\n' + failed.map(f => ' - ' + f.name + (f.detail ? ' :: ' + f.detail : '')).join('\n'));
+  }
+
+  for (const s of [server, serverDefault, serverProd, whitelistServer, brokenServer]) {
+    await new Promise<void>(r => s.close(() => r()));
+  }
+  await db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+
+  process.exit(failed.length ? 1 : 0);
+} catch (e) {
+  console.error('\n[致命] 测试中断：', e);
+  try { server.close(); } catch {}
+  try { serverDefault.close(); } catch {}
+  try { serverProd.close(); } catch {}
+  try { await db.close(); } catch {}
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  process.exit(1);
+}

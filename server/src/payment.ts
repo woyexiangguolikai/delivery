@@ -1,0 +1,49 @@
+/* 支付渠道边界（薄薄一层）。
+ *
+ * 这一轮只实现本地模拟渠道：不联网、不用任何商户凭据、不做分账与退款。
+ * 真正的渠道适配器要实现同一个接口 —— 只负责「问渠道要一个结果」，
+ * 不碰订单表、不碰流水表；持久化与状态推进都在 repo 里。
+ */
+
+export type MockOutcome = 'success' | 'failure' | 'pending';
+
+export interface ChargeIntent {
+  orderNo: string;
+  /** 来自订单快照的分值，不是菜单现价 */
+  amountCents: number;
+  /** 本次尝试的幂等键，渠道流水号可以据此派生 */
+  attemptToken: string;
+  /** 仅本地模拟渠道使用：让演示能稳定复现「失败」与「结果未知」 */
+  simulate?: MockOutcome;
+}
+
+export type ChargeResult =
+  | { kind: 'succeeded'; gatewayRef: string }
+  | { kind: 'failed'; code: string; message: string }
+  | { kind: 'pending'; gatewayRef: string };
+
+export interface PaymentGateway {
+  readonly name: string;
+  charge(intent: ChargeIntent): Promise<ChargeResult>;
+}
+
+export const localMockGateway: PaymentGateway = {
+  name: 'local-mock',
+  async charge(intent) {
+    const mode: MockOutcome = intent.simulate || 'success';
+    const ref = 'mock-' + intent.attemptToken.replace(/[^a-z0-9]/gi, '').slice(0, 12);
+
+    if (mode === 'failure') {
+      return {
+        kind: 'failed',
+        code: 'MOCK_DECLINED',
+        message: '模拟支付失败（演示用，未产生真实扣款）'
+      };
+    }
+    if (mode === 'pending') {
+      /* 渠道没给结果：尝试留在「确认中」，等学生查询或重试时再定 */
+      return { kind: 'pending', gatewayRef: ref };
+    }
+    return { kind: 'succeeded', gatewayRef: ref };
+  }
+};

@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>校园外卖四端原型 · 交付入口</title>
+<link rel="stylesheet" href="assets/tokens.css">
+<style>
+  body{margin:0;background:var(--page);color:var(--ink-1);line-height:1.65}
+  .wrap{max-width:1180px;margin:0 auto;padding:40px 28px 80px}
+  .meta{display:flex;align-items:center;gap:9px;flex-wrap:wrap;font-family:var(--mono);font-size:11px;color:var(--ink-3);letter-spacing:.05em}
+  .meta .sep{width:3px;height:3px;border-radius:50%;background:var(--border-2)}
+  h1{margin:12px 0 0;font-size:34px;line-height:1.2;font-weight:800;letter-spacing:-.035em}
+  .lead{margin-top:12px;max-width:780px;font-size:14px;color:var(--ink-2);line-height:1.8}
+  .lead b{color:var(--ink-1);font-weight:650}
+
+  .roles{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:28px}
+  .role{display:block;background:var(--bg);border:1px solid var(--border);border-radius:14px;padding:16px;box-shadow:var(--shadow);transition:transform .16s}
+  .role:hover{transform:translateY(-2px)}
+  .role .n{font-family:var(--mono);font-size:11px;color:var(--ink-3)}
+  .role b{display:block;font-size:16px;font-weight:750;margin-top:6px}
+  .role p{font-size:11.5px;color:var(--ink-3);margin:4px 0 0;line-height:1.6}
+  .role .go{display:inline-flex;align-items:center;gap:4px;margin-top:10px;font-size:11.5px;font-weight:650;color:var(--accent-deep)}
+  .role--demo{background:var(--ink-1);color:var(--on-ink);border-color:var(--ink-1)}
+  .role--demo .n,.role--demo p{color:rgba(var(--light-rgb),.55)}
+  .role--demo .go{color:#F0AE93}
+
+  h2{font-size:17px;font-weight:750;letter-spacing:-.02em;margin:0}
+  .sec{margin-top:42px}
+  .sec-h{display:flex;align-items:baseline;gap:12px;padding-bottom:10px;border-bottom:1px solid var(--border-2);margin-bottom:16px}
+  .sec-h span{margin-left:auto;font-size:11.5px;color:var(--ink-3)}
+
+  table{width:100%;border-collapse:collapse;font-size:12px;background:var(--bg);border:1px solid var(--border);border-radius:12px;overflow:hidden}
+  th{background:var(--inset);text-align:left;font-size:11px;font-weight:600;color:var(--ink-3);letter-spacing:.03em;padding:8px 11px;border-bottom:1px solid var(--border)}
+  td{padding:9px 11px;border-bottom:1px solid var(--border);vertical-align:top}
+  tr:last-child td{border-bottom:0}
+  td.mono,th.mono{font-family:var(--mono)}
+  .rolecell{font-weight:650;white-space:nowrap}
+  .dim{color:var(--ink-3)}
+
+  .steps{counter-reset:s;display:flex;flex-direction:column;gap:0;background:var(--bg);border:1px solid var(--border);border-radius:12px;overflow:hidden}
+  .steps > div{display:flex;gap:12px;padding:13px 15px;border-bottom:1px solid var(--border)}
+  .steps > div:last-child{border-bottom:0}
+  .steps .i{font-family:var(--mono);font-size:11px;color:var(--accent);font-weight:600;flex:none;padding-top:2px}
+  .steps b{display:block;font-size:13px;font-weight:650}
+  .steps p{margin:3px 0 0;font-size:12px;color:var(--ink-2);line-height:1.65}
+  .steps code{font-family:var(--mono);font-size:11.5px;background:var(--inset);border-radius:4px;padding:1px 5px}
+
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  .panel{background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:15px 17px}
+  .panel h3{font-size:12px;font-weight:700;margin:0 0 8px}
+  .panel ul{margin:0;padding-left:16px}
+  .panel li{font-size:12px;color:var(--ink-2);line-height:1.75;margin-bottom:4px}
+  .panel li b{color:var(--ink-1);font-weight:650}
+
+  .note{margin-top:16px;padding:12px 15px;background:var(--accent-soft);border:1px solid rgba(184,55,24,.18);border-radius:10px;font-size:12px;color:var(--accent-deep);line-height:1.7}
+  .note b{color:var(--accent-deep)}
+
+  .foot{margin-top:44px;padding-top:16px;border-top:1px solid var(--border-2);display:flex;gap:24px;flex-wrap:wrap;font-size:11.5px;color:var(--ink-3);line-height:1.75}
+  .foot b{color:var(--ink-2)}
+  .foot > div{flex:1;min-width:260px}
+
+  @media (max-width:900px){
+    .roles{grid-template-columns:1fr 1fr}
+    .cols{grid-template-columns:1fr}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="meta">
+    <span>设计交付 2 / 3</span><span class="sep"></span>
+    <span>Issue #1 #2</span><span class="sep"></span>
+    <span id="rev">分支 design/round1-visual-direction</span>
+  </div>
+  <h1>校园外卖四端原型</h1>
+  <p class="lead">
+    同一笔虚构订单 <b>A7-1202-0186</b> 串起学生、商家、骑手、站长四个端。所有金额用「分」计算，状态由一份共享状态机派生，
+    所以四端看到的金额与状态不会打架。支付、打印、退款都是模拟，不产生真实交易。
+  </p>
+
+  <div class="roles">
+    <a class="role" href="app/student.html">
+      <div class="n">01 / 学生</div><b>点餐到售后</b>
+      <p>选楼、选店、规格、购物车、结算、支付、订单、部分退款、消息</p>
+      <span class="go">打开学生端 →</span>
+    </a>
+    <a class="role" href="app/merchant.html">
+      <div class="n">02 / 商家</div><b>接单与账单</b>
+      <p>工作台、拒单、出餐、打印失败重试、菜单库存、售后、账单</p>
+      <span class="go">打开商家端 →</span>
+    </a>
+    <a class="role" href="app/rider.html">
+      <div class="n">03 / 骑手</div><b>一段与二段</b>
+      <p>任务大厅、抢单、取餐、入站、二段取送、异常上报、计件与月薪</p>
+      <span class="go">打开骑手端 →</span>
+    </a>
+    <a class="role" href="app/admin.html">
+      <div class="n">04 / 管理</div><b>站长与总部</b>
+      <p>总览、订单、调度、售后、财务对账、薪酬、营销、配置、开站授权</p>
+      <span class="go">打开后台 →</span>
+    </a>
+  </div>
+
+  <a class="role role--demo" href="demo.html" style="display:flex;align-items:center;gap:16px;margin-top:12px;padding:16px 18px">
+    <div style="flex:1">
+      <div class="n">跨端走查台</div>
+      <b style="margin-top:4px">四端同屏，按脚本走完一单</b>
+      <p>10 步脚本 + 5 个异常场景。任一端操作，其他三端一秒内跟着变。</p>
+    </div>
+    <span class="go" style="margin:0">打开走查台 →</span>
+  </a>
+
+  <div class="sec">
+    <div class="sec-h"><h2>两个入口：点一单 / 看已付的那一单</h2><span>Issue #4 之后分开</span></div>
+    <div class="cols">
+      <div class="panel">
+        <h3>从空购物车点餐（默认入口）</h3>
+        <ul>
+          <li>打开学生端就是空的：<b>没有已付订单，也没有预填的菜</b>。</li>
+          <li>加菜 → 结算 → 模拟支付，订单在支付成功那一刻生成快照。</li>
+          <li>付完之后再加菜、换楼、换店、改菜单价格，<b>原单一个字段都不变</b>。</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <h3>载入 36 元演示订单（单独入口）</h3>
+        <ul>
+          <li>等价于 <span class="mono">app/student.html?demo=1</span>，直接进已支付那一单。</li>
+          <li>用来对四端金额、拒单全退与少餐部分退款。</li>
+          <li>它不混进你的草稿购物车；走查台用的就是这一单。</li>
+        </ul>
+        <p style="margin:12px 0 0">
+          <a href="app/student.html?demo=1#/order" style="display:inline-flex;align-items:center;height:34px;padding:0 13px;border-radius:9px;background:var(--ink-1);color:var(--on-ink);font-size:12px;font-weight:650">载入 36 元演示订单 →</a>
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="sec-h"><h2>页面清单与 PRD 对照</h2><span id="cnt"></span></div>
+    <table>
+      <thead><tr><th style="width:64px">端</th><th style="width:132px">页面</th><th class="mono" style="width:150px">入口</th><th>对应 PRD 首期功能</th></tr></thead>
+      <tbody id="map"></tbody>
+    </table>
+  </div>
+
+  <div class="sec">
+    <div class="sec-h"><h2>怎么预览</h2><span>两种宽度都要看</span></div>
+    <div class="steps">
+      <div><span class="i">01</span><div><b>用预览链接打开这一页</b><p>从左侧「应用预览」进入，所有页面都在同一个本地服务下，跨端联动才生效。直接双击 HTML 文件用 file:// 打开时，浏览器可能隔离存储，四端会各看各的。</p></div></div>
+      <div><span class="i">02</span><div><b>手机端压到 360px</b><p>浏览器开发者工具切到 iPhone SE（375）或自定义 360×780。下单、抢单、确认送达这三个主操作必须在 360px 内可完成，不能出现横向滚动。</p></div></div>
+      <div><span class="i">03</span><div><b>桌面端看后台</b><p>后台按 1280 与 1440 两档看：订单表的金额列要能对齐，右侧详情不能截断，异常工单常驻底部。缩放窗口到 1024 时表格会先挤交付点列。</p></div></div>
+      <div><span class="i">04</span><div><b>重置演示</b><p>走乱了就点下面的按钮，或走进查台点「重置」。重置只清演示状态，不动任何文件。</p>
+        <p style="margin-top:8px"><button onclick="resetDemo()" style="height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--border-2);background:var(--bg);font:inherit;font-size:12px;font-weight:650;cursor:pointer">清空并回到首次点餐</button>
+        <span id="rs" class="dim" style="margin-left:8px;font-size:11.5px"></span></p></div></div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="sec-h"><h2>演示脚本</h2><span>与走查台一致</span></div>
+    <div class="steps">
+      <div><span class="i">00</span><div><b>学生已支付</b><p>学生端显示「等待商家接单」；商家工作台待接 1，倒计时开始；后台订单进入待接单。</p></div></div>
+      <div><span class="i">01</span><div><b>商家接单</b><p>学生变「商家制作中」；商家进入制作中，可打印小票（第一次会失败，重试成功）。</p></div></div>
+      <div><span class="i">02</span><div><b>商家出餐</b><p>学生「已出餐，等待取餐」；骑手大厅出现一段任务，计件 ¥2.00。</p></div></div>
+      <div><span class="i">03</span><div><b>兼职 A 抢一段并取餐</b><p>学生第一次出现「配送中」。从此到送达前，学生端不再新增任何进度节点。</p></div></div>
+      <div><span class="i">04</span><div><b>A 入站</b><p>骑手端一段完成、二段开放；学生仍是「配送中」；后台仍是汇总状态，看不到段次。</p></div></div>
+      <div><span class="i">05</span><div><b>全职 B 抢二段、出站、送达</b><p>三段骑手动作，学生始终只有「配送中」，直到送达变「已送达」。</p></div></div>
+      <div><span class="i">06</span><div><b>学生确认取餐</b><p>学生变「已取餐」。只有学生实际取餐才会出现这个状态，商家或中转站取餐都不触发。</p></div></div>
+      <div><span class="i">07</span><div><b>站长核对</b><p>财务：实付 36.00 = 商户 31.16 + 平台 1.84 + 配送 3.00。薪酬：A 一段 ¥2.00，B 只增加 1 次工作量，月薪不变。</p></div></div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="sec-h"><h2>这一版怎么处理了几条硬约束</h2><span>验收对照</span></div>
+    <div class="cols">
+      <div class="panel">
+        <h3>学生端不泄露段次</h3>
+        <ul>
+          <li>时间线只有：已接单、已出餐、骑手已取餐，然后直接到已送达。</li>
+          <li>详情、列表、消息三处都只出现<b>配送中</b>，没有「已取餐 9 分钟」这类计时。</li>
+          <li>地图只画商家到交付点，不画中转站。</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <h3>段次只在骑手端</h3>
+        <ul>
+          <li>骑手端有段次轨，入站与二段之间断开表示交接。</li>
+          <li>后台订单详情只给汇总履约：出餐、取餐、当前负责人。</li>
+          <li>段次出现在薪酬核算里，不出现在状态里。</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <h3>金额只有一个真相</h3>
+        <ul>
+          <li>四端都从同一份 <b>totals()</b> 取数，按分计算再格式化。</li>
+          <li>已付订单只读快照：商品单价、规格、交付点、包装费、配送费、优惠都是付款那一刻的值。</li>
+          <li>商户应结 = 商品 + 包装 − 抽成 − 已退冲回；平台 = 抽成 − 首单券 − 已退冲回；配送费单列。</li>
+          <li>恒等式：<b>实付 − 已退 = 商家应结 + 平台净收入 + 配送收入</b>，全退后三项都归零。</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <h3>未确认的经营参数</h3>
+        <ul>
+          <li>18% 抽成、T+1 结算、¥2 / ¥3 段价都是<b>演示值</b>，界面上标注了演示。</li>
+          <li>售后时效不再写「24 小时内」，改成「配送费是否退由站长确认」这类中性表述。</li>
+          <li>入站凭据写明「待站长确认」，原型用取餐标识演示。</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <div class="sec-h"><h2>未决规则</h2><span>需要项目方或站长拍板</span></div>
+    <div class="panel">
+      <ul>
+        <li><b>商家端形态。</b>小程序接蓝牙小票机要走微信蓝牙接口，后台常驻与到点强提醒受限；App 能直连。取决于店里打印机型号。</li>
+        <li><b>地图 Key。</b>生产环境按腾讯地图排，需要项目方账号申请 Key 并配到部署环境；原型用同尺寸示意图占位。</li>
+        <li><b>兼职结算周期与全职发薪日。</b>原型按「月」演示，实际周期未定。</li>
+        <li><b>售后政策（本轮标为待定）。</b>部分退款是否退配送费、首单券是否回收、部分退款的审批人顺序都未获确认；原型按「配送费与包装费不退、优惠按金额分摊、商家 → 站长兜底」演示，页面上写明是演示规则。</li>
+        <li><b>入站与取走凭据。</b>取餐码、扫码还是人工登记，未定。</li>
+        <li><b>骑手端是否内嵌导航。</b>当前保持单屏只放确认动作，导航交给外部地图。</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="note">
+    <b>关于数据。</b>所有姓名、电话、单号、金额、流水均为虚构演示数据。状态存在浏览器 localStorage 里，重置即回到第 0 步；不会上传，也不会产生真实支付、退款或打印。
+  </div>
+
+  <div class="foot">
+    <div><b>源码。</b>纯静态 HTML + 原生 JS，无构建步骤。共用样式在 <span class="mono">assets/tokens.css</span> 与 <span class="mono">app.css</span>，状态机在 <span class="mono">assets/store.js</span>。</div>
+    <div><b>分支与提交。</b><span id="rev2" class="mono">design/round1-visual-direction</span> · 提交号见 PR 描述。</div>
+  </div>
+</div>
+
+<script src="assets/store.js"></script>
+<script>
+var MAP = [
+  ['学生','选楼与首页','#/home','首页与地址：选楼栋、搜店名/菜名、比代表菜价与配送费'],
+  ['学生','店铺点单','#/shop','店铺与购物车：分类、规格、售罄、起送差额'],
+  ['学生','结算','#/cart','结算与支付：地址、备注、包装费、配送费、优惠、实付'],
+  ['学生','支付结果','#/pay','结算与支付：模拟支付、查询中、重复点击一笔收款'],
+  ['学生','订单列表','#/orders','我的订单：运输期间只显示配送中'],
+  ['学生','订单详情','#/order','我的订单：进度、金额、地图、售后入口'],
+  ['学生','部分退款','#/refund','我的订单与售后：选商品与数量、可退余额、处理中'],
+  ['学生','消息','#/msg','我的订单与售后：通知只出现配送中'],
+  ['商家','接单工作台','#/desk','接单工作台：接单、拒单原因、出餐、打印重试'],
+  ['商家','菜单与库存','#/menu','店铺与菜单：营业状态、售罄、库存'],
+  ['商家','售后','#/after','售后与账单：处理意见、原单可回'],
+  ['商家','账单','#/bill','售后与账单：成交、优惠、抽成、退款、应结'],
+  ['骑手','任务大厅','#/hall','任务大厅：按段次查看、抢单、并发只有一人成功'],
+  ['骑手','进行中','#/task','进行中：取餐、入站、二段取送、异常上报'],
+  ['骑手','收入','#/earn','收入与工作记录：兼职计件、全职月薪与工作量'],
+  ['管理','总览','#/overview','调度与客服：待接、配送中、异常单'],
+  ['管理','订单','#/orders','开站与权限：授权范围内的订单与汇总状态'],
+  ['管理','调度','#/dispatch','调度与客服：改派、放回任务池、交接记录'],
+  ['管理','售后','#/after','调度与客服：处理售后、回原单'],
+  ['管理','财务','#/finance','财务：汇付实收、分账、退款、结算差异'],
+  ['管理','薪酬','#/payroll','财务：兼职计件、全职月薪、线下发放登记'],
+  ['管理','营销','#/marketing','营销与报表：首单券、门店满减、出资方'],
+  ['管理','站点配置','#/config','开站与权限：楼栋、中转站、时段、商户、薪酬生效'],
+  ['管理','开站与授权','#/hq','开站与权限：总部开站、授权站长、模块与有效期']
+];
+document.getElementById('map').innerHTML = MAP.map(function(r){
+  return '<tr><td class="rolecell">' + r[0] + '</td><td>' + r[1] + '</td><td class="mono dim">' + r[2] + '</td><td>' + r[3] + '</td></tr>';
+}).join('');
+document.getElementById('cnt').textContent = MAP.length + ' 个页面';
+
+function resetDemo(){
+  /* 清空 = 回到「第一次点餐」：空购物车、无订单。演示订单请用上面的单独入口载入 */
+  try{ localStorage.removeItem(Store.KEY); }catch(e){}
+  Store.reset();
+  document.getElementById('rs').textContent = '已清空：空购物车、无订单';
+  setTimeout(function(){ location.reload(); }, 600);
+}
+</script>
+</body>
+</html>

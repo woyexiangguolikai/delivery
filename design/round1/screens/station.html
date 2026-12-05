@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>站长 · 订单列表</title>
+<link rel="stylesheet" href="../assets/tokens.css">
+<style>
+  html,body{height:100%}
+  body{
+    overflow:hidden;
+    background:var(--page);
+    display:flex;
+    font-size:var(--t-13);
+  }
+
+  /* ================= 侧栏 ================= */
+  .rail{
+    flex:none;width:236px;height:100%;
+    background:var(--night);color:var(--n-ink-3);
+    display:flex;flex-direction:column;
+    padding:20px 14px 16px;
+  }
+  .brand{display:flex;align-items:center;gap:10px;padding:0 6px 20px}
+  .brand .mk{
+    width:32px;height:32px;border-radius:9px;flex:none;
+    border:1px solid rgba(var(--light-rgb),.16);
+    display:grid;place-items:center;
+    font-size:var(--t-13);font-weight:700;color:var(--n-ink-1);
+  }
+  .brand b{display:block;font-size:var(--t-13);color:var(--n-ink-1);font-weight:650;line-height:1.3}
+  .brand span{display:block;font-size:11.5px;color:var(--n-ink-3);margin-top:2px;letter-spacing:.02em}
+
+  .rail nav{flex:1;display:flex;flex-direction:column;gap:2px}
+  .grp{
+    font-size:11.5px;letter-spacing:.14em;color:var(--n-ink-3);
+    padding:16px 8px 7px;font-weight:600;
+  }
+  .grp:first-child{padding-top:0}
+  .rail nav a{
+    display:flex;align-items:center;gap:9px;
+    height:34px;padding:0 9px;border-radius:8px;
+    font-size:var(--t-13);color:var(--n-ink-2);
+    transition:background-color .14s ease,color .14s ease;
+  }
+  .rail nav a svg{width:16px;height:16px;flex:none;opacity:.8}
+  .rail nav a:hover{background:rgba(var(--light-rgb),.05);color:var(--n-ink-1)}
+  .rail nav a.on{background:rgba(var(--light-rgb),.08);color:var(--n-ink-1);font-weight:600}
+  .rail nav a.on svg{color:var(--accent);opacity:1}
+  .rail nav a em{
+    margin-left:auto;font-style:normal;
+    font-family:var(--mono);font-size:11.5px;
+    color:var(--on-ink);background:var(--ox);
+    border-radius:99px;padding:1px 6px;
+  }
+
+  .me{
+    display:flex;align-items:center;gap:9px;
+    padding:12px 8px 0;margin-top:8px;
+    border-top:1px solid var(--night-line);
+  }
+  .me .av{
+    width:28px;height:28px;border-radius:50%;flex:none;
+    background:rgba(var(--light-rgb),.10);color:var(--n-ink-1);
+    display:grid;place-items:center;font-size:var(--t-11);font-weight:650;
+  }
+  .me b{display:block;font-size:var(--t-12);color:var(--n-ink-1);font-weight:600}
+  .me span{display:block;font-size:11.5px;color:var(--n-ink-3);margin-top:1px}
+
+  /* ================= 主区 ================= */
+  .main{flex:1;min-width:0;height:100%;display:flex;flex-direction:column}
+
+  .top{
+    flex:none;height:58px;padding:0 22px;
+    display:flex;align-items:center;gap:16px;
+    border-bottom:1px solid var(--border);
+  }
+  .bc{display:flex;align-items:center;gap:7px;font-size:var(--t-13);color:var(--ink-3)}
+  .bc b{color:var(--ink-1);font-weight:650}
+  .bc span{color:var(--border-2)}
+  .top-r{margin-left:auto;display:flex;align-items:center;gap:10px}
+  .date{font-size:var(--t-12);color:var(--ink-2);font-family:var(--mono);letter-spacing:.01em}
+  .date span{color:var(--ink-3);font-family:var(--font);margin-left:3px}
+  .search{
+    display:flex;align-items:center;gap:7px;
+    width:250px;height:34px;padding:0 11px;
+    background:var(--bg);border:1px solid var(--border);border-radius:9px;
+  }
+  .search svg{width:15px;height:15px;color:var(--ink-3);flex:none}
+  .search input{
+    flex:1;min-width:0;border:0;outline:0;background:none;
+    font:inherit;font-size:var(--t-12);color:var(--ink-1);
+  }
+  .search input::placeholder{color:var(--ink-3)}
+  .search:focus-within{border-color:var(--border-2);box-shadow:0 0 0 3px var(--accent-soft)}
+
+  .body{flex:1;min-height:0;display:flex;flex-direction:column;padding:16px 22px 0}
+
+  /* 异常提示 */
+  .alert{
+    flex:none;
+    display:flex;align-items:center;gap:10px;
+    height:42px;padding:0 14px;margin-bottom:12px;
+    background:var(--ox-soft);
+    border:1px solid rgba(122,30,22,.20);
+    border-radius:11px;
+    color:var(--ox);
+  }
+  .alert svg{width:16px;height:16px;flex:none}
+  .alert b{font-size:var(--t-12);font-weight:700;letter-spacing:.01em}
+  .alert span{font-size:var(--t-12);color:#6E2A22}
+  .alert .sp{color:rgba(122,30,22,.35)}
+  .alert button{
+    margin-left:auto;font-size:var(--t-12);font-weight:650;color:var(--ox);
+    border-bottom:1px solid rgba(122,30,22,.35);padding-bottom:1px;
+  }
+
+  /* 筛选 */
+  .filters{
+    flex:none;display:flex;align-items:center;gap:6px;
+    padding-bottom:12px;
+  }
+  .filters .chip-f{
+    height:30px;padding:0 11px;border-radius:8px;
+    display:inline-flex;align-items:center;gap:6px;
+    font-size:var(--t-12);font-weight:600;color:var(--ink-2);
+    border:1px solid transparent;
+    transition:background-color .14s ease,color .14s ease,border-color .14s ease;
+  }
+  .filters .chip-f b{font-family:var(--mono);font-size:11px;color:var(--ink-3);font-weight:500}
+  .filters .chip-f:hover{background:var(--inset)}
+  .filters .chip-f.on{background:var(--ink-1);color:var(--on-ink)}
+  .filters .chip-f.on b{color:#D3BFB0}
+  .filters .sum{
+    margin-left:auto;font-size:var(--t-11);color:var(--ink-3);
+    display:flex;align-items:center;gap:9px;
+  }
+  .filters .sum b{font-family:var(--mono);color:var(--ink-1);font-size:var(--t-12);font-weight:600}
+  .filters .sum .dot{width:2px;height:2px;border-radius:50%;background:var(--border-2)}
+
+  /* 表格 + 详情 */
+  .split{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 348px;gap:14px;padding-bottom:16px}
+
+  .tcard{
+    min-width:0;display:flex;flex-direction:column;min-height:0;
+    background:var(--bg);border:1px solid var(--border);border-radius:var(--r);
+    box-shadow:var(--shadow);overflow:hidden;
+  }
+  .tscroll{flex:1;min-height:0;overflow:auto}
+  .tscroll::-webkit-scrollbar{width:9px;height:9px}
+  .tscroll::-webkit-scrollbar-thumb{background:rgba(var(--ink-rgb),.14);border-radius:99px;border:3px solid var(--bg)}
+
+  table{width:100%;border-collapse:collapse;table-layout:fixed}
+  thead th{
+    position:sticky;top:0;z-index:2;
+    background:var(--inset);
+    height:34px;padding:0 12px;
+    font-size:var(--t-11);font-weight:600;color:var(--ink-3);
+    text-align:left;letter-spacing:.03em;white-space:nowrap;
+    border-bottom:1px solid var(--border);
+  }
+  thead th.r{text-align:right}
+  tbody td{
+    height:56px;padding:0 12px;
+    border-bottom:1px solid rgba(var(--ink-rgb),.055);
+    vertical-align:middle;
+    font-size:var(--t-13);color:var(--ink-2);
+  }
+  tbody tr{cursor:pointer;transition:background-color .12s ease}
+  tbody tr:hover{background:rgba(234,238,224,.6)}
+  tbody tr.sel{background:var(--inset)}
+  tbody tr.bad{background:rgba(122,30,22,.045)}
+  tbody tr.bad:hover{background:rgba(122,30,22,.075)}
+  tbody tr.bad.sel{background:rgba(122,30,22,.09)}
+
+  .c-no{display:flex;flex-direction:column;gap:2px}
+  .c-no b{font-family:var(--mono);font-size:var(--t-13);font-weight:600;color:var(--ink-1);letter-spacing:.01em}
+  .c-no span{font-family:var(--mono);font-size:11.5px;color:var(--ink-3)}
+
+  .c-addr b{display:block;font-size:var(--t-13);color:var(--ink-1);font-weight:550;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .c-addr span{display:block;font-size:var(--t-11);color:var(--ink-3);margin-top:2px}
+
+  .c-st{display:flex;flex-direction:column;gap:3px}
+  .c-st .st{font-size:var(--t-12)}
+  .c-st .tm{font-family:var(--mono);font-size:11.5px;color:var(--ink-3);padding-left:14px}
+  .c-st .tm.hot{color:var(--ox);font-weight:600}
+  .c-st .tm.warm{color:var(--amber)}
+  .mono-r{font-family:var(--mono);text-align:right;color:var(--ink-1);font-size:var(--t-13)}
+  .more{width:30px;height:30px;border-radius:7px;display:grid;place-items:center;color:var(--ink-3)}
+  .more:hover{background:var(--inset)}
+  .more svg{width:15px;height:15px}
+
+  .tfoot{
+    flex:none;height:46px;padding:0 14px;
+    display:flex;align-items:center;gap:10px;
+    border-top:1px solid var(--border);
+    font-size:var(--t-11);color:var(--ink-3);
+  }
+  .tfoot .pgs{margin-left:auto;display:flex;gap:4px}
+  .tfoot .pgs button{
+    min-width:26px;height:26px;padding:0 6px;border-radius:6px;
+    font-family:var(--mono);font-size:11px;color:var(--ink-2);
+  }
+  .tfoot .pgs button.on{background:var(--ink-1);color:var(--on-ink)}
+  .tfoot .pgs button:hover:not(.on){background:var(--inset)}
+
+  /* 详情：头部固定 / 中段滚动 / 异常常驻底部 */
+  .d{
+    min-height:0;display:flex;flex-direction:column;overflow:hidden;
+    background:var(--bg);border:1px solid var(--border);border-radius:var(--r);
+    box-shadow:var(--shadow);
+  }
+  .d-top{flex:none;padding:15px 16px 0}
+  .d-scroll{flex:1;min-height:0;overflow:auto;padding:0 16px}
+  .d-scroll::-webkit-scrollbar{width:9px}
+  .d-scroll::-webkit-scrollbar-thumb{background:rgba(var(--ink-rgb),.14);border-radius:99px;border:3px solid var(--bg)}
+  .d-foot{flex:none;padding:11px 16px 13px;border-top:1px solid var(--border);background:var(--inset)}
+  .d-foot h4{
+    display:flex;align-items:center;gap:6px;
+    margin:0 0 7px;font-size:var(--t-11);font-weight:650;
+    color:var(--ink-3);letter-spacing:.08em;
+  }
+  .d-foot h4 .tag{
+    font-family:var(--mono);font-size:10px;color:var(--ox);
+    background:var(--ox-soft);border-radius:99px;padding:1px 6px;letter-spacing:0;
+  }
+
+  .d-h{display:flex;align-items:center;gap:10px}
+  .d-h b{font-family:var(--mono);font-size:var(--t-15);font-weight:600;letter-spacing:.01em}
+  .d-h .st{font-size:var(--t-11)}
+  .d-h .btn{margin-left:auto;--h:34px;font-size:var(--t-11);padding:0 12px}
+  .d-sub{
+    font-family:var(--mono);font-size:11.5px;color:var(--ink-3);
+    margin-top:5px;letter-spacing:.02em;
+  }
+
+  .d-sec{margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+  .d-sec h4{
+    font-size:var(--t-11);font-weight:650;color:var(--ink-3);
+    letter-spacing:.08em;margin-bottom:9px;
+    display:flex;align-items:center;gap:6px;
+  }
+  .d-sec h4 .tag{
+    font-family:var(--mono);font-size:10px;color:var(--ox);
+    background:var(--ox-soft);border-radius:99px;padding:1px 6px;letter-spacing:0;
+  }
+  .rw{
+    display:flex;align-items:baseline;justify-content:space-between;gap:12px;
+    padding:5px 0;font-size:var(--t-12);color:var(--ink-2);
+  }
+  .rw b{font-weight:600;color:var(--ink-1)}
+  .rw b.mono{font-family:var(--mono);font-size:var(--t-12)}
+  .rw em{font-style:normal;font-size:var(--t-11);color:var(--ink-3)}
+  .rw.big b{font-family:var(--mono);font-size:var(--t-15);letter-spacing:-.01em}
+
+  .tl{display:flex;flex-direction:column;gap:0;margin:2px 0 8px}
+  .tl div{display:flex;align-items:center;gap:9px;padding:5px 0;position:relative}
+  .tl i{
+    width:7px;height:7px;border-radius:50%;flex:none;
+    background:var(--jade);
+  }
+  .tl i.now{background:var(--accent)}
+  .tl span{font-size:var(--t-12);color:var(--ink-2)}
+  .tl b{margin-left:auto;font-family:var(--mono);font-size:var(--t-11);color:var(--ink-3);font-weight:500}
+
+  .d-note{
+    margin-top:8px;font-size:11.5px;line-height:1.55;color:var(--ink-3);
+    background:var(--inset);border-radius:7px;padding:7px 9px;
+  }
+
+  .issue{
+    display:flex;align-items:center;gap:10px;
+    background:var(--ox-soft);border-radius:9px;padding:9px 10px;
+  }
+  .issue b{display:block;font-size:var(--t-12);font-weight:650;color:var(--ink-1)}
+  .issue span{display:block;font-size:11.5px;color:#6E2A22;margin-top:2px}
+  .issue .btn{margin-left:auto;flex:none}
+</style>
+</head>
+<body>
+
+<aside class="rail">
+  <div class="brand">
+    <div class="mk">云</div>
+    <div>
+      <b>云栖校区站</b>
+      <span>试点站 · 站长视图</span>
+    </div>
+  </div>
+
+  <nav>
+    <div class="grp">运营</div>
+    <a href="#">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
+      总览
+    </a>
+    <a href="#" class="on">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 16H8m6-8H8m8 4H8M4 3a1 1 0 0 1 1-1a1.3 1.3 0 0 1 .7.2l.933.6a1.3 1.3 0 0 0 1.4 0l.934-.6a1.3 1.3 0 0 1 1.4 0l.933.6a1.3 1.3 0 0 0 1.4 0l.933-.6a1.3 1.3 0 0 1 1.4 0l.934.6a1.3 1.3 0 0 0 1.4 0l.933-.6A1.3 1.3 0 0 1 19 2a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1a1.3 1.3 0 0 1-.7-.2l-.933-.6a1.3 1.3 0 0 0-1.4 0l-.934.6a1.3 1.3 0 0 1-1.4 0l-.933-.6a1.3 1.3 0 0 0-1.4 0l-.933.6a1.3 1.3 0 0 1-1.4 0l-.934-.6a1.3 1.3 0 0 0-1.4 0l-.933.6a1.3 1.3 0 0 1-.7.2a1 1 0 0 1-1-1z"/></svg>
+      订单
+      <em>2</em>
+    </a>
+    <a href="#">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m3 11l19-9l-9 19l-2-8z"/></svg>
+      调度
+    </a>
+    <a href="#">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm0 0a9 9 0 1 1 18 0m0 0v5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2z"/><path d="M21 16v2a4 4 0 0 1-4 4h-5"/></svg>
+      售后
+    </a>
+
+    <div class="grp">资金</div>
+    <a href="#">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/></svg>
+      财务
+    </a>
+    <a href="#">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v16a2 2 0 0 0 2 2h16m-3-4V9m-5 8V5M8 17v-3"/></svg>
+      报表
+    </a>
+
+    <div class="grp">设置</div>
+    <a href="#">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 17H5M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>
+      站点配置
+    </a>
+  </nav>
+
+  <div class="me">
+    <span class="av">陈</span>
+    <div>
+      <b>陈立</b>
+      <span>站长 · 云栖校区站</span>
+    </div>
+  </div>
+</aside>
+
+<div class="main">
+
+  <header class="top">
+    <div class="bc">运营 <span>/</span> <b>订单</b></div>
+    <div class="top-r">
+      <div class="date"><span data-date>2026-12-02</span><span data-weekday>周三</span></div>
+      <label class="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21l-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+        <input type="text" placeholder="单号 / 手机号 / 楼栋">
+      </label>
+      <button class="btn btn--sm btn--ghost">导出</button>
+    </div>
+  </header>
+
+  <div class="body">
+
+    <div class="alert">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18l-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4m0 4h.01"/></svg>
+      <b>2 单待接已超时</b>
+      <span class="sp">·</span>
+      <span>最长 8 分 12 秒 · 1 单退款待处理</span>
+      <button>只看异常</button>
+    </div>
+
+    <div class="filters">
+      <button class="chip-f on">全部 <b>47</b></button>
+      <button class="chip-f">待接 <b>3</b></button>
+      <button class="chip-f">制作中 <b>5</b></button>
+      <button class="chip-f">配送中 <b>12</b></button>
+      <button class="chip-f">已送达 <b>27</b></button>
+      <div class="sum">
+        <span>平均送达 <b>31</b> 分</span>
+        <span class="dot"></span>
+        <span>实收 <b>¥8,412.00</b></span>
+        <span class="dot"></span>
+        <span>退款率 <b>2.1%</b></span>
+      </div>
+    </div>
+
+    <div class="split">
+
+      <div class="tcard">
+        <div class="tscroll">
+          <table>
+            <colgroup>
+              <col style="width:118px">
+              <col>
+              <col style="width:118px">
+              <col style="width:124px">
+              <col style="width:76px">
+              <col style="width:86px">
+              <col style="width:40px">
+            </colgroup>
+            <thead>
+              <tr>
+                <th>单号 / 下单</th>
+                <th>交付点</th>
+                <th>商家</th>
+                <th>状态</th>
+                <th>骑手</th>
+                <th class="r">实付</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="sel">
+                <td><div class="c-no"><b>#0186</b><span>12:12</span></div></td>
+                <td><div class="c-addr"><b>7 号楼 2 单元 201</b><span>门口交接</span></div></td>
+                <td>湘味小炒</td>
+                <td><div class="c-st"><span class="st st--ink"><i></i>配送中</span><span class="tm">取餐 12:31</span></div></td>
+                <td>王明远</td>
+                <td class="mono-r">36.00</td>
+                <td><button class="more" aria-label="更多"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.3"/><circle cx="5" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button></td>
+              </tr>
+
+              <tr>
+                <td><div class="c-no"><b>#0185</b><span>12:09</span></div></td>
+                <td><div class="c-addr"><b>3 号楼 1 单元</b><span>自提柜 A-03</span></div></td>
+                <td>麦香早餐</td>
+                <td><div class="c-st"><span class="st st--jade"><i></i>制作中</span><span class="tm">已出餐通知</span></div></td>
+                <td><span style="color:var(--ink-3)">待分配</span></td>
+                <td class="mono-r">21.50</td>
+                <td><button class="more" aria-label="更多"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.3"/><circle cx="5" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button></td>
+              </tr>
+
+              <tr class="bad">
+                <td><div class="c-no"><b>#0184</b><span>12:04</span></div></td>
+                <td><div class="c-addr"><b>11 号楼 3 单元 502</b><span>送货上门</span></div></td>
+                <td>湘味小炒</td>
+                <td><div class="c-st"><span class="st st--ox"><i></i>待接单</span><span class="tm hot">超时 8:12</span></div></td>
+                <td><span style="color:var(--ink-3)">待分配</span></td>
+                <td class="mono-r">48.00</td>
+                <td><button class="more" aria-label="更多"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.3"/><circle cx="5" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button></td>
+              </tr>
+
+              <tr class="bad">
+                <td><div class="c-no"><b>#0183</b><span>12:02</span></div></td>
+                <td><div class="c-addr"><b>5 号楼 2 单元 108</b><span>门口交接</span></div></td>
+                <td>川味小面</td>
+                <td><div class="c-st"><span class="st st--ox"><i></i>待接单</span><span class="tm hot">超时 6:40</span></div></td>
+                <td><span style="color:var(--ink-3)">待分配</span></td>
+                <td class="mono-r">27.00</td>
+                <td><button class="more" aria-label="更多"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.3"/><circle cx="5" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button></td>
+              </tr>
+
+              <tr>
+                <td><div class="c-no"><b>#0182</b><span>11:58</span></div></td>
+                <td><div class="c-addr"><b>7 号楼 1 单元 306</b><span>门口交接</span></div></td>
+                <td>湘味小炒</td>
+                <td><div class="c-st"><span class="st st--amber"><i></i>待接单</span><span class="tm warm">剩余 0:41</span></div></td>
+                <td><span style="color:var(--ink-3)">待分配</span></td>
+                <td class="mono-r">32.00</td>
+                <td><button class="more" aria-label="更多"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.3"/><circle cx="5" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button></td>
+              </tr>
+
+              <tr>
+                <td><div class="c-no"><b>#0181</b><span>11:52</span></div></td>
+                <td><div class="c-addr"><b>9 号楼 2 单元 401</b><span>自提柜 B-11</span></div></td>
+                <td>麦香早餐</td>
+                <td><div class="c-st"><span class="st st--amber"><i></i>退款处理中</span><span class="tm">退 ¥4.00</span></div></td>
+                <td>李佳</td>
+                <td class="mono-r">18.00</td>
+                <td><button class="more" aria-label="更多"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.3"/><circle cx="5" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button></td>
+              </tr>
+
+              <tr>
+                <td><div class="c-no"><b>#0180</b><span>11:47</span></div></td>
+                <td><div class="c-addr"><b>3 号楼 2 单元 212</b><span>门口交接</span></div></td>
+                <td>川味小面</td>
+                <td><div class="c-st"><span class="st st--jade"><i></i>已送达</span><span class="tm">11:58 签收</span></div></td>
+                <td>王明远</td>
+                <td class="mono-r">41.50</td>
+                <td><button class="more" aria-label="更多"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.3"/><circle cx="5" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button></td>
+              </tr>
+
+              <tr>
+                <td><div class="c-no"><b>#0179</b><span>11:41</span></div></td>
+                <td><div class="c-addr"><b>11 号楼 1 单元 203</b><span>门口交接</span></div></td>
+                <td>湘味小炒</td>
+                <td><div class="c-st"><span class="st st--jade"><i></i>已送达</span><span class="tm">12:04 签收</span></div></td>
+                <td>王明远</td>
+                <td class="mono-r">29.00</td>
+                <td><button class="more" aria-label="更多"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.3"/><circle cx="5" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button></td>
+              </tr>
+
+              <tr>
+                <td><div class="c-no"><b>#0178</b><span>11:36</span></div></td>
+                <td><div class="c-addr"><b>5 号楼 1 单元 320</b><span>门口交接</span></div></td>
+                <td>麦香早餐</td>
+                <td><div class="c-st"><span class="st st--jade"><i></i>已送达</span><span class="tm">11:49 签收</span></div></td>
+                <td>李佳</td>
+                <td class="mono-r">15.00</td>
+                <td><button class="more" aria-label="更多"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.3"/><circle cx="5" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button></td>
+              </tr>
+
+              <tr>
+                <td><div class="c-no"><b>#0177</b><span>11:30</span></div></td>
+                <td><div class="c-addr"><b>9 号楼 1 单元 115</b><span>自提柜 A-08</span></div></td>
+                <td>川味小面</td>
+                <td><div class="c-st"><span class="st st--jade"><i></i>已送达</span><span class="tm">11:46 签收</span></div></td>
+                <td>王明远</td>
+                <td class="mono-r">33.00</td>
+                <td><button class="more" aria-label="更多"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="1.3"/><circle cx="5" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="tfoot">
+          <span>第 1–10 条，共 47 条</span>
+          <div class="pgs">
+            <button class="on">1</button>
+            <button>2</button>
+            <button>3</button>
+            <button>4</button>
+            <button>5</button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="d">
+        <div class="d-top">
+          <div class="d-h">
+            <b>#0186</b>
+            <span class="st st--ink"><i></i>配送中</span>
+            <button class="btn btn--sm btn--ghost">改派</button>
+          </div>
+          <div class="d-sub">A7-1202-0186 · 12:12 下单 · 已支付</div>
+        </div>
+
+        <div class="d-scroll">
+          <section class="d-sec">
+            <h4>学生与交付</h4>
+            <div class="rw"><span>周予安</span><b class="mono">138****6621</b></div>
+            <div class="rw"><span>7 号楼 2 单元 201</span><em>门口交接</em></div>
+          </section>
+
+          <section class="d-sec">
+            <h4>履约</h4>
+            <div class="tl">
+              <div><i></i><span>商户出餐</span><b>12:23</b></div>
+              <div><i></i><span>骑手取餐</span><b>12:31</b></div>
+              <div><i class="now"></i><span>承诺送达</span><b>12:52</b></div>
+            </div>
+            <div class="rw"><span>当前负责人</span><b>王明远 · 全职</b></div>
+            <div class="rw"><span>剩余</span><b class="mono" style="color:var(--accent-deep)">8 分 12 秒</b></div>
+            <p class="d-note">汇总状态视图。取餐后改派需登记交接人。</p>
+          </section>
+
+          <section class="d-sec">
+            <h4>金额</h4>
+            <div class="rw"><span>学生实付</span><b class="mono">¥36.00</b></div>
+            <div class="rw"><span>商户应结</span><b class="mono">¥31.16</b></div>
+            <div class="rw"><span>平台服务费</span><b class="mono">¥1.84</b></div>
+            <div class="rw"><span>配送费</span><b class="mono">¥3.00</b></div>
+            <p class="d-note">首单券 ¥5.00 由平台出资，已在服务费中扣除。</p>
+          </section>
+        </div>
+
+        <div class="d-foot">
+          <h4>异常工单 <span class="tag">1</span></h4>
+          <div class="issue">
+            <div>
+              <b>学生反馈少一份米饭</b>
+              <span>12:38 提交 · 待处理</span>
+            </div>
+            <button class="btn btn--sm btn--ghost">处理</button>
+          </div>
+        </div>
+      </aside>
+
+    </div>
+  </div>
+</div>
+
+<script src="../assets/clock.js"></script>
+</body>
+</html>
