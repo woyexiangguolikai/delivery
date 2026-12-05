@@ -319,7 +319,9 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     }
 
     const r = await repo.payOrder(db, sess.studentId, no, { clientToken, simulate });
-    res.status(200).json({ payment: r.payment, order: r.order, outcome: r.outcome });
+    res.status(200).json({
+      payment: r.payment, order: r.order, outcome: r.outcome, reused: r.reused
+    });
   }));
 
   /* 支付记录：只读，只给本人。用于「结果未知时先查原尝试」。 */

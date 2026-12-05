@@ -1120,7 +1120,45 @@ try {
   eq('13.22 无会话读支付记录被拒（401）',
     401, (await fetchIn(sidC, `/api/orders/${noFail}/payments`)).status);
 
-  check('13.23 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+  /* 确认中：服务端已处理但没给结论，页面不能另开一笔 */
+  const madePending = await fetchIn(sidA, '/api/orders', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payPayload, clientToken: 'tok-13-pending-order' })
+  });
+  eq('13.24 为确认中场景新建一笔订单', 201, madePending.status);
+  const noPending = madePending.body.order.no;
+  await fetchIn(sidA, `/api/orders/${noPending}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-13-pending-1', simulate: 'pending' })
+  });
+
+  await gotoIn(sidA, orderUrl(noPending));
+  check('13.25 确认中的订单显示「支付结果确认中」',
+    await waitIn(sidA, payStateIs('confirming')), await evalIn(sidA, payBoxState));
+  check('13.26 确认中时没有付款按钮',
+    await evalIn(sidA, "!document.querySelector('#pay-btn')"));
+  check('13.27 给出查询与重新提交两个入口',
+    await evalIn(sidA, "!!document.querySelector('#pay-query') && !!document.querySelector('#pay-resubmit')"));
+
+  /* 查询只是读，不该改变状态 */
+  await evalIn(sidA, "(()=>{var b=document.querySelector('#pay-query');if(b)b.click();return 'ok'})()");
+  await sleep(600);
+  check('13.28 查询后仍是确认中（没有当成功也没有新开）',
+    (await evalIn(sidA, payBoxState)) === 'confirming', await evalIn(sidA, payBoxState));
+
+  const beforeResubmit = await fetchIn(sidA, `/api/orders/${noPending}/payments`);
+  eq('13.29 查询没有新增尝试', 1, (beforeResubmit.body.payment.attempts || []).length);
+  eq('13.30 查询也没有新增扣款', 1, beforeResubmit.body.payment.attempts[0].gatewayCalls);
+
+  await evalIn(sidA, "(()=>{var b=document.querySelector('#pay-resubmit');if(b)b.click();return 'ok'})()");
+  check('13.31 重新提交本次尝试后确认成功',
+    await waitIn(sidA, payStateIs('paid')), await evalIn(sidA, payBoxState));
+  const afterResubmit = await fetchIn(sidA, `/api/orders/${noPending}/payments`);
+  eq('13.32 仍然只有一条尝试', 1, (afterResubmit.body.payment.attempts || []).length);
+  eq('13.33 扣款仍然只有一次', 1, afterResubmit.body.payment.attempts[0].gatewayCalls);
+  check('13.34 确认成功后才有一笔流水', !!afterResubmit.body.payment.transaction);
+
+  check('13.35 全程无未捕获的页面异常', pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */
 

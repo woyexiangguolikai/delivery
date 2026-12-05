@@ -113,8 +113,9 @@ function legacyMigrationDir(): string {
 const work: string[] = [];
 try {
   /* 迁移总数现算：新增迁移不该让断言静默过期 */
-  const MIGRATIONS_COUNT = fs.readdirSync(path.join(SERVER_ROOT, 'migrations'))
-    .filter(f => f.endsWith('.sql')).length;
+  const MIGRATION_FILES = fs.readdirSync(path.join(SERVER_ROOT, 'migrations'))
+    .filter(f => f.endsWith('.sql')).sort();
+  const MIGRATIONS_COUNT = MIGRATION_FILES.length;
   /* ================= 1. 只迁移到 003 ================= */
   console.log('\n一、库只迁移到 003：启动失败，服务不接请求');
 
@@ -159,7 +160,7 @@ try {
     const db = await openDb({ dataDir: dir1 });
     const m = await migrate(db);          // 用真实迁移目录补齐
     eq('2.1 补齐后只差的那几个迁移被应用',
-      ['004_sessions.sql', '005_payments.sql'], m.applied);
+      MIGRATION_FILES.slice(3), m.applied);
     await db.close();
   }
 
