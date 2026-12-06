@@ -544,6 +544,8 @@ export interface CreateOrderInput {
   items: OrderItemInput[];
   clientToken: string;
   expected: ExpectedQuote;
+  /** 学生备注，只会被保存、不会参与报价 */
+  note?: string;
 }
 
 export interface QuoteChange {
@@ -559,6 +561,17 @@ export interface OrderItemView {
   qty: number; unitPriceCents: number; lineTotalCents: number;
 }
 
+/** 一次有效状态变更：订单号在行上，操作人与时间在这里 */
+export interface OrderEventView {
+  event: 'accepted' | 'served';
+  fromStatus: string;
+  toStatus: string;
+  actorType: 'merchant';
+  actorId: string;
+  actorName: string;
+  at: string;
+}
+
 export interface OrderView {
   no: string;
   status: string;
@@ -570,12 +583,16 @@ export interface OrderView {
   buildingName: string;
   shopId: string;
   shopName: string;
+  /** 学生下单时写的备注，快照语义：之后不改 */
+  note: string;
   items: OrderItemView[];
   amounts: {
     subtotalCents: number; packingCents: number;
     deliveryCents: number; discountCents: number; totalCents: number;
   };
   discount: { ruleId: string | null; ruleName: string | null; totalCents: number };
+  /** 商家接单 / 出餐的流水账，按时间正序 */
+  events: OrderEventView[];
   quoteSnapshot: unknown;
 }
 
@@ -621,7 +638,7 @@ function diffQuote(expected: ExpectedQuote, q: QuoteResult): QuoteChange[] {
   return changes;
 }
 
-function toOrderView(row: any, items: any[]): OrderView {
+function toOrderView(row: any, items: any[], events: any[] = []): OrderView {
   return {
     no: row.no,
     status: row.status,
@@ -633,6 +650,7 @@ function toOrderView(row: any, items: any[]): OrderView {
     buildingName: row.building_name,
     shopId: row.shop_id,
     shopName: row.shop_name,
+    note: row.note || '',
     items: items.map(i => ({
       dishId: i.dish_id, name: i.name, spec: i.spec, qty: Number(i.qty),
       unitPriceCents: Number(i.unit_price_cents), lineTotalCents: Number(i.line_total_cents)
@@ -649,7 +667,20 @@ function toOrderView(row: any, items: any[]): OrderView {
       ruleName: row.discount_rule_name,
       totalCents: Number(row.discount_cents)
     },
+    events: events.map(toEventView),
     quoteSnapshot: row.quote_snapshot
+  };
+}
+
+function toEventView(r: any): OrderEventView {
+  return {
+    event: r.event,
+    fromStatus: r.from_status,
+    toStatus: r.to_status,
+    actorType: r.actor_type,
+    actorId: r.actor_id,
+    actorName: r.actor_name,
+    at: new Date(r.created_at).toISOString()
   };
 }
 
@@ -657,6 +688,12 @@ async function itemsOf(db: Db | Tx, orderId: number | string) {
   return db.query(
     `select dish_id, name, spec, qty, unit_price_cents, line_total_cents
        from order_items where order_id = $1 order by sort, id`, [orderId]);
+}
+
+async function eventsOf(db: Db | Tx, orderNo: string) {
+  return db.query(
+    `select event, from_status, to_status, actor_type, actor_id, actor_name, created_at
+       from order_events where order_no = $1 order by created_at, id`, [orderNo]);
 }
 
 /* 北京时间，订单号里的日期按校区所在时区走 */
@@ -698,8 +735,8 @@ export async function createOrder(
          no, student_id, client_token, status,
          site_id, site_name, building_id, building_name, shop_id, shop_name,
          subtotal_cents, packing_cents, delivery_cents, discount_cents, total_cents,
-         discount_rule_id, discount_rule_name, quote_snapshot
-       ) values ($1,$2,$3,'pending_payment',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         discount_rule_id, discount_rule_name, quote_snapshot, note
+       ) values ($1,$2,$3,'pending_payment',$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
        on conflict (student_id, client_token) do nothing
        returning id, no`,
       [
@@ -710,7 +747,8 @@ export async function createOrder(
         q.amounts.discountCents, q.amounts.totalCents,
         q.discount.applied ? q.discount.applied.id : null,
         q.discount.applied ? q.discount.applied.name : null,
-        JSON.stringify(q)
+        JSON.stringify(q),
+        (input.note || '').trim()
       ]);
 
     /* 撞上幂等键：把已有那一笔原样返回，不新建 */
@@ -742,7 +780,7 @@ export async function getOrder(db: Db, studentId: string, no: string): Promise<O
   const rows = await db.query(
     `select * from orders where no = $1 and student_id = $2`, [no, studentId]);
   if (!rows[0]) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于当前学生');
-  return toOrderView(rows[0], await itemsOf(db, rows[0].id));
+  return toOrderView(rows[0], await itemsOf(db, rows[0].id), await eventsOf(db, no));
 }
 
 export async function listOrders(db: Db, studentId: string): Promise<OrderView[]> {
@@ -750,7 +788,7 @@ export async function listOrders(db: Db, studentId: string): Promise<OrderView[]
     `select * from orders where student_id = $1 order by created_at desc, id desc limit 20`,
     [studentId]);
   const out: OrderView[] = [];
-  for (const r of rows) out.push(toOrderView(r, await itemsOf(db, r.id)));
+  for (const r of rows) out.push(toOrderView(r, await itemsOf(db, r.id), await eventsOf(db, r.no)));
   return out;
 }
 
@@ -793,6 +831,9 @@ export interface PaymentsView {
   attempts: PaymentAttemptView[];
   transaction: PaymentTxnView | null;
 }
+
+/** 钱已经收下的全部状态：从这里再发起支付，一律回「已支付」，不会产生新流水 */
+export const SETTLED_STATUSES = ['pending_acceptance', 'preparing', 'ready', 'paid'];
 
 export type PayOutcome = 'succeeded' | 'failed' | 'pending' | 'already-paid';
 
@@ -952,7 +993,9 @@ export async function payOrder(
       [orderNo, studentId]))[0];
     if (!row) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于当前学生');
 
-    if (row.status === 'pending_acceptance' || row.status === 'paid') {
+    /* 已支付：待接单、制作中、已出餐都算「这一单的钱已经收过了」。
+       商家推进履约不会改变金额，更不会把订单退回可支付状态。 */
+    if (SETTLED_STATUSES.includes(row.status)) {
       return { kind: 'settled' as const, row };
     }
     if (row.status !== 'pending_payment') {
@@ -1025,6 +1068,215 @@ async function settleExisting(
     [attempt.id]);
   const res = await gateway.query(intent);
   return applyChargeResult(db, studentId, order, attempt, res);
+}
+
+/* ---------------- 商家工作台：身份、队列、接单与出餐 ----------------
+ *
+ * 门店的唯一来源是「会话 → 员工 → 门店」这条链：
+ *   merchant_sessions.staff_id → merchant_staff.shop_id
+ * 任何接口都不读客户端传来的 shopId。换一个人的会话就是换一家店，
+ * 换 URL、换请求体都改不了这件事。
+ *
+ * 状态推进只有两条，方向单一、可重复请求：
+ *   pending_acceptance --接单--> preparing --出餐--> ready
+ * 重复请求返回「已经在这里了」（changed=false），不写第二条事件；
+ * 跳过接单直接出餐则拒绝，不是静默补一步。
+ */
+
+export interface MerchantStaffInfo {
+  id: string; name: string; role: string; shopId: string; shopName: string;
+}
+
+export interface MerchantSessionInfo extends MerchantStaffInfo {
+  /** 会话 id 本身不对外暴露，只在服务端用来查身份 */
+  sessionId: string;
+}
+
+export async function listMerchantStaff(db: Db): Promise<MerchantStaffInfo[]> {
+  const rows = await db.query(
+    `select ms.id, ms.name, ms.role, ms.shop_id, sh.name as shop_name
+       from merchant_staff ms join shops sh on sh.id = ms.shop_id
+      order by sh.name, ms.id`);
+  return rows.map(r => ({
+    id: r.id, name: r.name, role: r.role, shopId: r.shop_id, shopName: r.shop_name
+  }));
+}
+
+async function requireMerchantStaff(db: Db, staffId: string): Promise<MerchantStaffInfo> {
+  const rows = await db.query(
+    `select ms.id, ms.name, ms.role, ms.shop_id, sh.name as shop_name
+       from merchant_staff ms join shops sh on sh.id = ms.shop_id
+      where ms.id = $1`, [staffId]);
+  const r = rows[0];
+  if (!r) {
+    throw new ApiError(401, 'MERCHANT_UNKNOWN', `没有这个本地测试商家员工：${staffId}`);
+  }
+  return { id: r.id, name: r.name, role: r.role, shopId: r.shop_id, shopName: r.shop_name };
+}
+
+export async function createMerchantSession(db: Db, staffId: string): Promise<MerchantSessionInfo> {
+  const staff = await requireMerchantStaff(db, staffId);
+  const id = randomBytes(24).toString('hex');
+  await db.query(
+    `insert into merchant_sessions (id, staff_id) values ($1, $2)`, [id, staffId]);
+  return { ...staff, sessionId: id };
+}
+
+/** 会话有效就返回「这个员工属于哪家店」；无效返回 null，由路由决定报什么 */
+export async function merchantSession(db: Db, sessionId: string): Promise<MerchantSessionInfo | null> {
+  if (!sessionId) return null;
+  const rows = await db.query(
+    `select s.id as session_id, ms.id, ms.name, ms.role, ms.shop_id, sh.name as shop_name
+       from merchant_sessions s
+       join merchant_staff ms on ms.id = s.staff_id
+       join shops sh on sh.id = ms.shop_id
+      where s.id = $1`, [sessionId]);
+  const r = rows[0];
+  if (!r) return null;
+  await db.query(`update merchant_sessions set last_seen_at = now() where id = $1`, [sessionId]);
+  return {
+    sessionId: r.session_id,
+    id: r.id, name: r.name, role: r.role, shopId: r.shop_id, shopName: r.shop_name
+  };
+}
+
+export async function dropMerchantSession(db: Db, sessionId: string): Promise<void> {
+  await db.query(`delete from merchant_sessions where id = $1`, [sessionId]);
+}
+
+/** 接单台上的三个阶段。顺序即页面上分段的顺序。 */
+export const QUEUE_STATUSES = ['pending_acceptance', 'preparing', 'ready'] as const;
+export type QueueStatus = typeof QUEUE_STATUSES[number];
+
+export interface MerchantQueue {
+  shop: { id: string; name: string };
+  staff: { id: string; name: string; role: string };
+  buckets: Record<QueueStatus, OrderView[]>;
+  counts: Record<QueueStatus, number>;
+}
+
+/** 本店队列：只按会话推出的 shop_id 过滤，未支付 / 已取消的单不会出现 */
+export async function merchantQueue(db: Db, sess: MerchantSessionInfo): Promise<MerchantQueue> {
+  const rows = await db.query(
+    `select * from orders
+      where shop_id = $1 and status in ('pending_acceptance', 'preparing', 'ready')
+      order by created_at, id`, [sess.shopId]);
+
+  const buckets = {
+    pending_acceptance: [] as OrderView[],
+    preparing: [] as OrderView[],
+    ready: [] as OrderView[]
+  };
+
+  for (const row of rows) {
+    const view = toOrderView(
+      row, await itemsOf(db, row.id), await eventsOf(db, row.no));
+    (buckets as any)[row.status].push(view);
+  }
+
+  return {
+    shop: { id: sess.shopId, name: sess.shopName },
+    staff: { id: sess.id, name: sess.name, role: sess.role },
+    buckets,
+    counts: {
+      pending_acceptance: buckets.pending_acceptance.length,
+      preparing: buckets.preparing.length,
+      ready: buckets.ready.length
+    }
+  };
+}
+
+export type MerchantAction = 'accept' | 'serve';
+
+const ACTIONS: Record<MerchantAction, {
+  event: 'accepted' | 'served';
+  from: QueueStatus; to: QueueStatus;
+  /** 用一句话说明「上一次推进是谁做的」，重复操作时页面直接显示 */
+  verb: string;
+}> = {
+  accept: { event: 'accepted', from: 'pending_acceptance', to: 'preparing', verb: '接单' },
+  serve: { event: 'served', from: 'preparing', to: 'ready', verb: '出餐' }
+};
+
+export interface MerchantTransitionResult {
+  order: OrderView;
+  action: MerchantAction;
+  /** true 只在「这一次真的推进了」时为真：事件表里恰好对应一行 */
+  changed: boolean;
+  /** 这一单在本次操作前的状态，便于页面说清「已经推进过了」 */
+  previousStatus: string;
+}
+
+/**
+ * 接单 / 出餐。
+ *
+ * 三步都在同一个事务里，并先锁住订单行：
+ *   1. 按「订单号 + 会话推出的门店」取单，别家店看到的是 404（不泄露存在性）；
+ *   2. 条件更新（where status = 期望旧值），抢不到的人影响 0 行 → 不写事件；
+ *   3. 写入 order_events，(order_no, event) 唯一索引兜底。
+ * 因此两名员工同时点接单、同一人重复点出餐、操作后刷新或重启，
+ * 都只会留下一条状态变更和一条事件。
+ */
+export async function merchantTransition(
+  db: Db, sess: MerchantSessionInfo, orderNo: string, action: MerchantAction
+): Promise<MerchantTransitionResult> {
+  const spec = ACTIONS[action];
+  if (!spec) throw bad('BAD_PARAM', `不认识的操作：${action}`);
+
+  return db.withTransaction(async (tx) => {
+    const row = (await tx.query(
+      `select * from orders where no = $1 and shop_id = $2 for update`,
+      [orderNo, sess.shopId]))[0];
+
+    /* 别家店的单：当作不存在。不能区分「没这单」与「不是你的单」 */
+    if (!row) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于本店');
+
+    const previousStatus = row.status;
+
+    /* 已经在目标状态、或已经走到更后面：这次请求什么都不做。
+       页面据此说「这一单已经推进过了」，而不是报错让人以为失败。 */
+    const done = previousStatus === spec.to ||
+      (action === 'accept' && previousStatus === 'ready');
+
+    if (!done) {
+      if (previousStatus === 'pending_payment') {
+        throw conflict('ORDER_NOT_PAID', '这一单还没有支付成功，不能接单或出餐',
+          { orderNo: row.no, status: previousStatus });
+      }
+      if (action === 'serve' && previousStatus === 'pending_acceptance') {
+        throw conflict('ORDER_NOT_ACCEPTED', '这一单还没有接单，不能直接出餐',
+          { orderNo: row.no, status: previousStatus });
+      }
+      if (previousStatus !== spec.from) {
+        throw conflict('ORDER_STATE_CONFLICT',
+          `订单当前状态是 ${previousStatus}，不能${spec.verb}`,
+          { orderNo: row.no, status: previousStatus, action });
+      }
+
+      /* 条件更新：并发下只有一个请求能把行从旧状态推到新状态 */
+      const moved = await tx.query(
+        `update orders set status = $2
+          where no = $1 and status = $3
+          returning id`, [row.no, spec.to, spec.from]);
+
+      if (moved[0]) {
+        await tx.query(
+          `insert into order_events
+             (order_no, event, from_status, to_status, actor_type, actor_id, actor_name, shop_id)
+           values ($1,$2,$3,$4,'merchant',$5,$6,$7)
+           on conflict (order_no, event) do nothing`,
+          [row.no, spec.event, spec.from, spec.to, sess.id, sess.name, sess.shopId]);
+      }
+    }
+
+    const fresh = (await tx.query(`select * from orders where no = $1`, [row.no]))[0];
+    return {
+      order: toOrderView(fresh, await itemsOf(tx, fresh.id), await eventsOf(tx, fresh.no)),
+      action,
+      changed: !done && fresh.status === spec.to && previousStatus === spec.from,
+      previousStatus
+    };
+  });
 }
 
 /* ---------------- 演示数据操作（仅供验收，不含权限体系） ---------------- */

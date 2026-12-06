@@ -49,10 +49,13 @@ function parseQty(raw: unknown, index: number): number {
   return n;
 }
 
-/** 本地测试会话：身份只从这条 HttpOnly cookie 对应的服务端会话取。
+/* 本地测试会话：身份只从这条 HttpOnly cookie 对应的服务端会话取。
  *  客户端改 URL、改请求体、改 X-Student-Id 都换不了身份 ——
  *  它手上只有自己那条 cookie。 */
 const SESSION_COOKIE = 'dsh_sid';
+/* 商家会话单独一条 cookie：学生身份与商家身份互不覆盖。
+ *  商家接口只认这条，学生接口只认上面那条。 */
+const MERCHANT_COOKIE = 'dsh_mid';
 
 function readCookie(req: Request, name: string): string {
   const raw = req.headers.cookie;
@@ -282,8 +285,18 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
       throw bad('MISSING_PARAM', '缺少 expected.totalCents（学生确认过的合计）');
     }
 
+    /* 备注只存不参与计价：长度上限挡住「把整段文本塞进订单」这类用法 */
+    const rawNote = req.body?.note;
+    if (rawNote !== undefined && typeof rawNote !== 'string') {
+      throw bad('BAD_PARAM', 'note 必须是字符串');
+    }
+    const note = typeof rawNote === 'string' ? rawNote.trim() : '';
+    if (note.length > 100) {
+      throw bad('BAD_PARAM', 'note 最长 100 个字');
+    }
+
     const r = await repo.createOrder(db, sess.studentId, {
-      siteId, buildingId, shopId, items, clientToken, expected
+      siteId, buildingId, shopId, items, clientToken, expected, note
     });
     res.status(r.idempotent ? 200 : 201).json({ order: r.order, idempotent: r.idempotent });
   }));
@@ -330,10 +343,100 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     res.json({ payment: await repo.paymentsOf(db, sess.studentId, need(req.params.no, 'no')) });
   }));
 
+  /* ---------------- 商家工作台 ----------------
+   * 身份来自另一条 HttpOnly cookie（dsh_mid）对应的商家会话。
+   * 门店由「会话 → 员工 → 门店」推出：请求里带 shopId 也一律不读，
+   * 因此另一家商户拿不到、也动不了这家的单。
+   *
+   * 会话只在「显式开启的本机测试模式」里算数 ——
+   * 默认模式与生产模式既没有创建入口，也不认早先建好的 cookie。
+   */
+
+  const findMerchant = async (req: Request) => {
+    if (!demoEnabled) return null;
+    const mid = readCookie(req, MERCHANT_COOKIE);
+    return mid ? repo.merchantSession(db, mid) : null;
+  };
+
+  const requireMerchant = async (req: Request) => {
+    const m = await findMerchant(req);
+    if (!m) {
+      throw new ApiError(401, 'MERCHANT_SESSION_REQUIRED',
+        '没有可信商家身份：请先在已开启的本机测试模式下建立商家会话');
+    }
+    return m;
+  };
+
+  app.get('/api/merchant/session', wrap(async (req, res) => {
+    const m = await findMerchant(req);
+    if (!m) {
+      res.status(401).json({
+        error: { code: 'MERCHANT_SESSION_REQUIRED', message: '还没有建立商家会话' }
+      });
+      return;
+    }
+    res.json({
+      session: {
+        staffId: m.id, staffName: m.name, role: m.role,
+        shopId: m.shopId, shopName: m.shopName
+      }
+    });
+  }));
+
+  app.post('/api/merchant/session', demoGate, wrap(async (req, res) => {
+    const staffId = need(req.body?.staffId, 'staffId');
+    const m = await repo.createMerchantSession(db, staffId);
+    res.cookie(MERCHANT_COOKIE, m.sessionId, {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 24 * 3600 * 1000
+    });
+    res.status(201).json({
+      session: {
+        staffId: m.id, staffName: m.name, role: m.role,
+        shopId: m.shopId, shopName: m.shopName
+      }
+    });
+  }));
+
+  app.delete('/api/merchant/session', wrap(async (req, res) => {
+    const mid = readCookie(req, MERCHANT_COOKIE);
+    if (mid && demoEnabled) await repo.dropMerchantSession(db, mid);
+    res.clearCookie(MERCHANT_COOKIE, { path: '/' });
+    res.status(204).end();
+  }));
+
+  /* 本店队列：只按会话推出的门店取，未支付的单不会出现在这里 */
+  app.get('/api/merchant/queue', wrap(async (req, res) => {
+    const m = await requireMerchant(req);
+    res.json(await repo.merchantQueue(db, m));
+  }));
+
+  /* 接单与出餐。重复请求返回 changed=false，不重复推进、不重复记事件。 */
+  const merchantMove = (action: repo.MerchantAction) => wrap(async (req, res) => {
+    const m = await requireMerchant(req);
+    const r = await repo.merchantTransition(db, m, need(req.params.no, 'no'), action);
+    res.json({
+      order: r.order, action: r.action, changed: r.changed,
+      previousStatus: r.previousStatus,
+      by: { staffId: m.id, staffName: m.name, shopId: m.shopId }
+    });
+  });
+
+  app.post('/api/merchant/orders/:no/accept', merchantMove('accept'));
+  app.post('/api/merchant/orders/:no/serve', merchantMove('serve'));
+
   /* ---------------- 演示接口（默认关闭） ---------------- */
 
   app.get('/api/demo/overview', demoGate, wrap(async (_req, res) => {
     res.json(await repo.demoOverview(db));
+  }));
+
+  /* 本机测试用的商家员工清单：只在本机测试模式下提供，用来建商家会话。
+     真实环境里员工身份由登录流程给出，不从这里读。 */
+  app.get('/api/demo/merchant-staff', demoGate, wrap(async (_req, res) => {
+    res.json({ staff: await repo.listMerchantStaff(db) });
   }));
 
   app.post('/api/demo/shops/:shopId/status', demoGate, wrap(async (req, res) => {
