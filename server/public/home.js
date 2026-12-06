@@ -303,7 +303,8 @@
   async function syncDemoEntries() {
     var consoleBtn = $('#console-btn');
     var merchantBtn = $('#merchant-btn');
-    if (!consoleBtn && !merchantBtn) return;
+    var riderBtn = $('#rider-btn');
+    if (!consoleBtn && !merchantBtn && !riderBtn) return;
     var on = false;
     try {
       var h = await Api.call('/api/health');
@@ -311,6 +312,7 @@
     } catch (e) { on = false; }
     if (consoleBtn) consoleBtn.style.display = on ? 'inline-grid' : 'none';
     if (merchantBtn) merchantBtn.style.display = on ? 'inline-grid' : 'none';
+    if (riderBtn) riderBtn.style.display = on ? 'inline-grid' : 'none';
   }
 
   /* ---------------- 启动 ---------------- */

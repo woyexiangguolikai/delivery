@@ -53,49 +53,43 @@
   }
   function retry() { load(); }
 
-  function statusText(s) {
-    return ({
-      pending_payment: '待支付',
-      pending_acceptance: '已支付 · 待商家接单',
-      preparing: '商家制作中',
-      ready: '已出餐 · 待取',
-      paid: '已支付',
-      cancelled: '已取消'
-    })[s] || s;
-  }
+  /* 状态文案只认服务端：列表、详情、时间线、提示同一口径，
+     页面不再自己维护一份映射表（两份必然分叉）。 */
+  function statusText(o) { return o.statusLabel || o.status; }
 
   /* 已支付（含之后的履约状态）：钱已经收下，页面不再提供付款入口 */
-  var PAID = { pending_acceptance: 1, preparing: 1, ready: 1, paid: 1 };
+  var PAID = {
+    pending_acceptance: 1, preparing: 1, ready: 1,
+    rider_assigned: 1, picked_up: 1, at_station: 1,
+    seg2_assigned: 1, seg2_picked_up: 1, delivered: 1,
+    paid: 1
+  };
 
-  /* 履约进度：下单 → 支付 → 商家接单 → 已出餐待取。
-     每一步的时间只来自服务端（订单创建时间、支付流水时间、事件时间），
-     页面不自己编时间。 */
+  /* 履约进度：下单 → 支付 → 商家接单 → 已出餐待取 → 配送中 → 已送达。
+     步骤、文案与时间全部由服务端下发（order.timeline），页面不拼、
+     也不推断 —— 学生端看到的每一步都必须与列表、接口是同一套口径。
+     商家接单 / 出餐两步额外补一句操作人，那一份来自 order.events，
+     配送段不显示骑手与中转站（服务端本来就不下发）。 */
   function stepsHTML(o) {
-    var paidAt = S.payments && S.payments.transaction ? S.payments.transaction.createdAt : null;
+    var tl = o.timeline || [];
     var ev = o.events || [];
-    var acc = ev.filter(function (e) { return e.event === 'accepted'; })[0];
-    var srv = ev.filter(function (e) { return e.event === 'served'; })[0];
-
-    var steps = [
-      { k: 'created', t: '下单', at: o.createdAt, done: true },
-      { k: 'paid', t: '支付成功', at: paidAt, done: !!paidAt || !!PAID[o.status] || !!acc },
-      { k: 'accepted', t: '商家接单', at: acc && acc.at, done: !!acc,
-        by: acc && acc.actorName },
-      { k: 'served', t: '已出餐待取', at: srv && srv.at, done: !!srv,
-        by: srv && srv.actorName }
-    ];
+    var byKey = {
+      accepted: (ev.filter(function (e) { return e.event === 'accepted'; })[0] || {}).actorName,
+      served: (ev.filter(function (e) { return e.event === 'served'; })[0] || {}).actorName
+    };
     var lastDone = -1;
-    steps.forEach(function (s, i) { if (s.done) lastDone = i; });
+    tl.forEach(function (s, i) { if (s.done) lastDone = i; });
 
     return '<div class="steps" id="order-steps" data-current="' +
-        (steps[lastDone] ? steps[lastDone].k : 'created') + '">' +
-      steps.map(function (s, i) {
+        (tl[lastDone] ? tl[lastDone].key : 'created') + '"' +
+        ' data-public="' + esc(o.publicStatus || '') + '">' +
+      tl.map(function (s, i) {
         var cur = i === lastDone;
-        var extra = s.by ? esc(s.by) + ' · ' : '';
+        var by = s.done && byKey[s.key] ? esc(byKey[s.key]) + ' · ' : '';
         return '<div class="step' + (s.done ? ' done' : '') + (cur ? ' cur' : '') +
-            '" data-step="' + s.k + '">' +
-          '<i></i><b>' + s.t + '</b>' +
-          '<span>' + (s.done ? extra + esc(clock(s.at)) : '等待中') + '</span></div>';
+            '" data-step="' + esc(s.key) + '">' +
+          '<i></i><b>' + esc(s.label) + '</b>' +
+          '<span>' + (s.done ? by + esc(clockShort(s.at)) : '等待中') + '</span></div>';
       }).join('') +
       '</div>';
   }
@@ -169,6 +163,19 @@
       ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
   }
 
+  /* 进度行只需要「几点几分」：同一天不重复写日期，跨天才带上月日。
+     六步都写完整日期会把进度条变成一串日期，反而看不清先后。 */
+  function clockShort(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    var p = function (n) { return String(n).padStart(2, '0'); };
+    var today = new Date();
+    var sameDay = d.getFullYear() === today.getFullYear() &&
+      d.getMonth() === today.getMonth() && d.getDate() === today.getDate();
+    return (sameDay ? '' : p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ') +
+      p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
   function render() {
     $('#bar').innerHTML = '<div class="appbar appbar--left">' +
       '<button class="icon-btn" onclick="goHome()" aria-label="返回">' + UI.ic('back', 21) + '</button>' +
@@ -234,11 +241,14 @@
       pending_payment: '订单已创建，金额按下单快照锁定。',
       pending_acceptance: '支付已完成，等待商家接单。',
       preparing: '商家已接单，正在制作。',
-      ready: '已出餐，等待取餐。'
-    }[o.status] || ('订单状态：' + statusText(o.status));
+      ready: '已出餐，等待骑手取餐。',
+      delivering: '骑手已从商家取餐，正在送往你的楼栋。',
+      delivered: '餐已送到，请及时取用。'
+    }[o.publicStatus] || ('订单状态：' + statusText(o));
 
-    return '<div class="order-hero" id="order-hero" data-status="' + esc(o.status) + '">' +
-        '<div class="st">' + esc(statusText(o.status)) + '</div>' +
+    return '<div class="order-hero" id="order-hero" data-status="' + esc(o.status) + '"' +
+        ' data-public="' + esc(o.publicStatus || '') + '">' +
+        '<div class="st" id="order-status-label">' + esc(statusText(o)) + '</div>' +
         '<p>' + esc(heroCopy) + '</p>' +
         '<div class="no mono" id="order-no">' + esc(o.no) + '</div>' +
         '<div class="at">' + esc(clock(o.createdAt)) + ' 下单</div>' +
@@ -293,14 +303,8 @@
     var last = p.attempts.length ? p.attempts[p.attempts.length - 1] : null;
 
     if (paid) {
-      var stage = {
-        pending_acceptance: '待商家接单',
-        preparing: '商家制作中',
-        ready: '已出餐待取',
-        paid: '已支付'
-      }[o.status] || '已支付';
       return '<div class="paybox paid" id="pay-box" data-state="paid" data-stage="' + esc(o.status) + '">' +
-        '<b>已支付 · ' + esc(stage) + '</b>' +
+        '<b>已支付 · ' + esc(statusText(o)) + '</b>' +
         '<p>实付 ' + money(o.amounts.totalCents) + '（下单快照金额）' +
           (p.transaction ? '，流水 ' + esc(p.transaction.txnNo) : '') + '</p>' +
         '<p class="small muted">商家推进履约不改金额、不重开付款；拒单退款、分账与骑手工资不在本轮范围。</p>' +

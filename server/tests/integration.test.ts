@@ -1395,8 +1395,12 @@ try {
     eq('31.29 学生刷新看到已出餐待取', 'ready', studentSees2.body.order.status);
     eq('31.30 两条事件按顺序都在', ['accepted', 'served'],
       (studentSees2.body.order.events || []).map((e: any) => e.event));
-    eq('31.31 还没有骑手取餐时，状态里没有「配送中」', false,
-      /配送中/.test(JSON.stringify(studentSees2.body.order)));
+    /* #24 起学生公开状态只有一套映射：骑手取餐前一直是「已出餐 · 待取」。
+       判据看的是公开状态字段，不是「整个 JSON 里有没有这三个字」——
+       时间线里「配送中」这一步还没到，文案本身是允许出现的。 */
+    eq('31.31 骑手取餐前学生只看到「已出餐 · 待取」',
+      { public: 'ready', label: '已出餐 · 待取' },
+      { public: studentSees2.body.order.publicStatus, label: studentSees2.body.order.statusLabel });
 
     /* ---- C. 履约推进不动钱 ---- */
     const txn5 = async (no: string) => Number((await db5.query(
@@ -1564,6 +1568,393 @@ try {
     await new Promise<void>(r => srv5.close(() => r()));
     await db5.close();
     fs.rmSync(tmp5, { recursive: true, force: true });
+  }
+
+  /* ============ Issue #24：骑手取餐、中转接力与送达 ============
+   *
+   * 同样用独立临时库：一单从下单走到送达，中间每一站的状态都要能单独断言。
+   */
+
+  console.log('\n三十二、骑手履约：直送、接力、权限与并发');
+
+  async function openRider(base: string, riderId: string): Promise<{
+    status: number; body: any; cookie: string; setCookie: string
+  }> {
+    const r = await fetch(base + '/api/rider/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ riderId })
+    });
+    const body = await r.json().catch(() => null);
+    const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+    const m = /dsh_rid=([^;]+)/.exec(raw);
+    return { status: r.status, body, cookie: m ? `dsh_rid=${m[1]}` : '', setCookie: raw };
+  }
+
+  {
+    const tmp6 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i24-'));
+    let db6 = await openDb({ dataDir: tmp6 });
+    await migrate(db6);
+    await seed(db6);
+
+    let srv6 = createApp(db6, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base6 = await baseOf(srv6);
+
+    const pay6 = (no: string, token: string, cookie: any) =>
+      postAt(base6, `/api/orders/${no}/pay`, { clientToken: token }, cookie);
+    const board6 = (cookie: any) => getAt(base6, '/api/rider/board', cookie);
+    const move6 = (id: number, action: string, cookie: any, body: any = {}) =>
+      postAt(base6, `/api/rider/tasks/${id}/${action}`, body, cookie);
+    const student6 = (no: string, cookie: any) => getAt(base6, '/api/orders/' + no, cookie);
+
+    const stu = await openSession(base6, 'stu-a');
+    const stuC = cookieOf(stu);
+    const mS = await openMerchant(base6, 'staff-xiang-1');
+    const mC = cookieOf(mS);
+
+    const ra = await openRider(base6, 'rider-a');
+    const rb = await openRider(base6, 'rider-b');
+    const rc = await openRider(base6, 'rider-c');
+    const rd = await openRider(base6, 'rider-d');
+    const RA = cookieOf(ra), RB = cookieOf(rb), RC = cookieOf(rc), RD = cookieOf(rd);
+
+    /* 把一单推到「已出餐」，后续由骑手接手 */
+    async function readyOrder(tag: string): Promise<string> {
+      const made = await postAt(base6, '/api/orders', {
+        ...orderBody('tok-32-' + tag), note: '放门口'
+      }, stuC);
+      const no = made.body.order.no;
+      await pay6(no, 'pay-32-' + tag, stuC);
+      await postAt(base6, `/api/merchant/orders/${no}/accept`, {}, mC);
+      await postAt(base6, `/api/merchant/orders/${no}/serve`, {}, mC);
+      return no;
+    }
+    const taskOf = async (no: string, cookie: any, where: 'open' | 'mine' | 'done' = 'open') => {
+      const b = await board6(cookie);
+      return (b.body[where] || []).find((t: any) => t.order.no === no);
+    };
+    const txn6 = async (no: string) => (await db6.query(
+      `select txn_no, amount_cents, gateway, created_at from payment_transactions where order_no = $1`,
+      [no]))[0];
+
+    /* ---- A. 身份与站点 ---- */
+    const riders = await getAt(base6, '/api/demo/riders');
+    eq('32.1 本机测试骑手 4 人、站点 3 个',
+      { riders: 4, stations: 3 },
+      { riders: (riders.body.riders || []).length, stations: (riders.body.stations || []).length });
+    eq('32.2 骑手带兼职/全职与所属站点',
+      { emp: 'part_time', station: 'xh-z1' },
+      { emp: ra.body.session.employment, station: ra.body.session.stationId });
+    check('32.3 骑手会话 cookie 是 HttpOnly',
+      /dsh_rid=/.test(ra.setCookie) && /HttpOnly/i.test(ra.setCookie), ra.setCookie);
+    eq('32.4 会话推出的校区是星湖', 'xh', ra.body.session.siteId);
+
+    const whoR = await getAt(base6, '/api/rider/session', RA);
+    eq('32.5 会话识别出骑手与站点',
+      { id: 'rider-a', station: 'xh-z1' },
+      { id: whoR.body.session.riderId, station: whoR.body.session.stationId });
+
+    /* ---- B. 订单 1：一段 A（兼职）→ 中转站 → 二段 B（全职） ---- */
+    const NO1 = await readyOrder('relay-1');
+    eq('32.6 出餐后学生看到「已出餐 · 待取」', 'ready', (await student6(NO1, stuC)).body.order.publicStatus);
+
+    const open1 = await taskOf(NO1, RA);
+    eq('32.7 出餐同一步开放了一段任务', { seg: 1, mode: 'direct', status: 'open' },
+      { seg: open1?.segment, mode: open1?.mode, status: open1?.status });
+    eq('32.8 一段的取送点是商家 → 楼栋',
+      { from: '湘里小炒', to: '7 号楼' },
+      { from: open1?.origin.name, to: open1?.dest.name });
+
+    const c1 = await move6(open1.id, 'claim', RA);
+    eq('32.9 A 接一段 → 200', 200, c1.status);
+    eq('32.10 订单进入 rider_assigned', 'rider_assigned', c1.body.order.status);
+    eq('32.11 骑手接了但还没取餐，学生仍是「已出餐 · 待取」',
+      { public: 'ready', label: '已出餐 · 待取' },
+      { public: (await student6(NO1, stuC)).body.order.publicStatus, label: (await student6(NO1, stuC)).body.order.statusLabel });
+
+    const p1 = await move6(open1.id, 'pickup', RA);
+    eq('32.12 A 确认取餐 → picked_up', 'picked_up', p1.body.order.status);
+    eq('32.13 从商家取餐起学生看到「配送中」', '配送中',
+      (await student6(NO1, stuC)).body.order.statusLabel);
+
+    /* 取餐之后由骑手决定去向：直送是一条路，送中转站是另一条。
+       走到这里还没选择，所以任务停在「已取餐」，二段也还没生成。 */
+    eq('32.14 一段取餐后任务停在「已取餐」', 'picked_up', p1.body.task.status);
+    eq('32.15 还没入站，所以还没有二段任务', 0, Number((await db6.query(
+      `select count(*)::int c from delivery_tasks where order_no = $1 and segment = 2`,
+      [NO1]))[0].c));
+
+    /* 入站：一段完成 + 订单推进 + 二段任务，同一事务 */
+    const arr = await move6(open1.id, 'arrive', RA, { stationId: 'xh-z1' });
+    eq('32.16 确认入站 → 200', 200, arr.status);
+    eq('32.17 订单进入 at_station', 'at_station', arr.body.order.status);
+    eq('32.18 一段任务完成并记下中转站',
+      { status: 'completed', station: 'xh-z1', hasTime: true },
+      {
+        status: arr.body.task.status, station: arr.body.task.station?.id,
+        hasTime: !!arr.body.task.completedAt
+      });
+    eq('32.19 餐品位置变成中转站',
+      { kind: 'station', id: 'xh-z1' },
+      { kind: arr.body.order.delivery.itemLocation.kind, id: arr.body.order.delivery.itemLocation.id });
+
+    const seg2rows = await db6.query(
+      `select segment, status, station_id from delivery_tasks where order_no = $1 order by segment`, [NO1]);
+    eq('32.20 库里恰好两条任务，二段只有一条且开放',
+      [{ seg: 1, status: 'completed', station: 'xh-z1' }, { seg: 2, status: 'open', station: 'xh-z1' }],
+      seg2rows.map((r: any) => ({ seg: Number(r.segment), status: r.status, station: r.station_id })));
+    eq('32.21 二段任务对本站骑手可见',
+      { seg: 2, station: 'xh-z1' },
+      { seg: (await taskOf(NO1, RB))?.segment, station: (await taskOf(NO1, RB))?.station?.id });
+    check('32.22 同校跨站的骑手看不到这段',
+      !(await taskOf(NO1, RC)), JSON.stringify((await board6(RC)).body.open.map((t: any) => t.order.no)));
+    eq('32.23 同校跨站骑手抢二段 → 403',
+      403, (await move6((await taskOf(NO1, RB)).id, 'claim', RC)).status);
+    eq('32.24 错误码 NOT_YOUR_STATION', 'NOT_YOUR_STATION',
+      (await move6((await taskOf(NO1, RB)).id, 'claim', RC)).body.error.code);
+
+    /* 一段的骑手不能自己接二段 */
+    const seg2task = await taskOf(NO1, RB);
+    eq('32.25 送完一段的人不能接这单二段 → 409', 409,
+      (await move6(seg2task.id, 'claim', RA)).status);
+    eq('32.26 错误码 SAME_RIDER_RELAY', 'SAME_RIDER_RELAY',
+      (await move6(seg2task.id, 'claim', RA)).body.error.code);
+
+    const c2 = await move6(seg2task.id, 'claim', RB);
+    eq('32.27 B 抢到二段 → seg2_assigned', 'seg2_assigned', c2.body.order.status);
+    eq('32.28 B 抢到但没取走，餐品位置仍是中转站', 'station',
+      c2.body.order.delivery.itemLocation.kind);
+    eq('32.29 学生在这期间一直是「配送中」', 'delivering',
+      (await student6(NO1, stuC)).body.order.publicStatus);
+
+    const p2 = await move6(seg2task.id, 'pickup', RB);
+    eq('32.30 B 从站取走 → seg2_picked_up', 'seg2_picked_up', p2.body.order.status);
+    eq('32.31 取走后餐品位置是骑手', 'rider', p2.body.order.delivery.itemLocation.kind);
+
+    const d2 = await move6(seg2task.id, 'deliver', RB);
+    eq('32.32 B 送达 → delivered', 'delivered', d2.body.order.status);
+    eq('32.33 学生最终看到「已送达」', '已送达', (await student6(NO1, stuC)).body.order.statusLabel);
+    const tl = (await student6(NO1, stuC)).body.order.timeline;
+    eq('32.34 学生时间线六步全部完成',
+      ['下单', '支付成功', '商家接单', '已出餐待取', '配送中', '已送达'],
+      tl.map((s: any) => s.label));
+    check('32.35 每一步都有时间', tl.every((s: any) => !!s.at));
+
+    const stuJson1 = JSON.stringify((await student6(NO1, stuC)).body.order);
+    check('32.36 学生响应里没有骑手、站点、段次',
+      !/rider-|星湖·东门站|xh-z1|阿青|老周/.test(stuJson1), stuJson1.slice(0, 300));
+
+    /* 支付不变 */
+    const txn1 = await txn6(NO1);
+    eq('32.37 送达后仍只有一笔成功流水', 1, Number((await db6.query(
+      `select count(*)::int c from payment_transactions where order_no = $1`, [NO1]))[0].c));
+    eq('32.38 流水金额仍是 25 元', 2500, Number(txn1.amount_cents));
+    const repay1 = await pay6(NO1, 'pay-32-after', stuC);
+    eq('32.39 送达后再发起支付 → already-paid', 'already-paid', repay1.body.outcome);
+    const txn1b = await txn6(NO1);
+    eq('32.40 流水号、金额、渠道、时间一字不差',
+      [txn1.txn_no, Number(txn1.amount_cents), txn1.gateway, String(txn1.created_at)],
+      [txn1b.txn_no, Number(txn1b.amount_cents), txn1b.gateway, String(txn1b.created_at)]);
+
+    const q1 = await getAt(base6, '/api/merchant/queue', mC);
+    check('32.41 商家接单台里这单已经收尾（送达后不留）',
+      ![...q1.body.buckets.pending_acceptance, ...q1.body.buckets.preparing,
+        ...q1.body.buckets.ready, ...q1.body.buckets.delivering]
+        .some((o: any) => o.no === NO1));
+
+    /* ---- C. 订单 2：交换分工（全职 B 一段，兼职 A 二段） ---- */
+    const NO2 = await readyOrder('relay-2');
+    const t2a = await taskOf(NO2, RB);
+    const c2a = await move6(t2a.id, 'claim', RB);
+    eq('32.42 全职 B 接一段', 'rider_assigned', c2a.body.order.status);
+    await move6(t2a.id, 'pickup', RB);
+    const arr2 = await move6(t2a.id, 'arrive', RB, { stationId: 'xh-z1' });
+    eq('32.43 B 入站后二段开放', 'at_station', arr2.body.order.status);
+    const t2b = await taskOf(NO2, RA);
+    eq('32.44 兼职 A 能接这一段二段', 'open', t2b.status);
+    const c2b = await move6(t2b.id, 'claim', RA);
+    eq('32.45 A 抢到二段', 'seg2_assigned', c2b.body.order.status);
+    await move6(t2b.id, 'pickup', RA);
+    const d2b = await move6(t2b.id, 'deliver', RA);
+    eq('32.46 交换分工的一单也送达', 'delivered', d2b.body.order.status);
+
+    /* ---- D. 订单 3：一名骑手直送 ---- */
+    const NO3 = await readyOrder('direct-1');
+    const t3 = await taskOf(NO3, RA);
+    eq('32.47 直送从一段开始', { seg: 1, mode: 'direct' }, { seg: t3.segment, mode: t3.mode });
+    await move6(t3.id, 'claim', RA);
+    await move6(t3.id, 'pickup', RA);
+    const d3 = await move6(t3.id, 'deliver', RA);
+    eq('32.48 直送不经中转即可送达', 'delivered', d3.body.order.status);
+    const t3rows = await db6.query(
+      `select count(*)::int c from delivery_tasks where order_no = $1`, [NO3]);
+    eq('32.49 直送只有一段任务', 1, t3rows[0].c);
+
+    /* ---- E. 并发与重复 ---- */
+    const NO4 = await readyOrder('race-1');
+    const t4 = await taskOf(NO4, RA);
+    const [g1, g2] = await Promise.all([
+      move6(t4.id, 'claim', RA), move6(t4.id, 'claim', RB)
+    ]);
+    eq('32.50 两人同时抢同一段：一个成功一个被拒',
+      [200, 409].sort(), [g1.status, g2.status].sort());
+    eq('32.51 只有一个人拿到任务', 1,
+      Number((await db6.query(
+        `select count(*)::int c from delivery_tasks where id = $1 and rider_id is not null`, [t4.id]))[0].c));
+    const claimedEvent = await db6.query(
+      `select count(*)::int c from delivery_events where order_no = $1 and segment = 1 and event = 'claimed'`,
+      [NO4]);
+    eq('32.52 抢单事件只记一条', 1, claimedEvent[0].c);
+
+    const winner = (await db6.query(
+      `select rider_id from delivery_tasks where id = $1`, [t4.id]))[0].rider_id;
+    const winC = winner === 'rider-a' ? RA : RB;
+    const loseC = winner === 'rider-a' ? RB : RA;
+
+    /* 未取餐就送达 */
+    eq('32.53 未取餐就要送达 → 409', 409, (await move6(t4.id, 'deliver', winC)).status);
+    await move6(t4.id, 'pickup', winC);
+    /* 重复取餐：不重复记录 */
+    const pickAgain = await move6(t4.id, 'pickup', winC);
+    eq('32.54 重复确认取餐不再推进', false, pickAgain.body.changed);
+    eq('32.55 取餐事件仍只有一条', 1, Number((await db6.query(
+      `select count(*)::int c from delivery_events where order_no = $1 and event = 'picked_up'`,
+      [NO4]))[0].c));
+
+    const arr4 = await move6(t4.id, 'arrive', winC, { stationId: 'xh-z1' });
+    eq('32.56 入站成功', 200, arr4.status);
+    const arrAgain = await move6(t4.id, 'arrive', winC, { stationId: 'xh-z1' });
+    eq('32.57 重复确认入站不再推进', false, arrAgain.body.changed);
+    const seg2n = await db6.query(
+      `select count(*)::int c from delivery_tasks where order_no = $1 and segment = 2`, [NO4]);
+    eq('32.58 重复入站只产生一个二段任务', 1, seg2n[0].c);
+    eq('32.59 入站事件只记一条', 1, Number((await db6.query(
+      `select count(*)::int c from delivery_events where order_no = $1 and event = 'arrived_station'`,
+      [NO4]))[0].c));
+
+    const t4b = await taskOf(NO4, loseC === RC ? RB : loseC);
+    const secondRider = winner === 'rider-a' ? RB : RA;
+    const c4b = await move6(t4b.id, 'claim', secondRider);
+    eq('32.60 另一名骑手接二段', 'seg2_assigned', c4b.body.order.status);
+    await move6(t4b.id, 'pickup', secondRider);
+    const d4 = await move6(t4b.id, 'deliver', secondRider);
+    eq('32.61 送达成功', 'delivered', d4.body.order.status);
+    const dAgain = await move6(t4b.id, 'deliver', secondRider);
+    eq('32.62 重复送达不再推进', false, dAgain.body.changed);
+    eq('32.63 完成记录只有一条', 1, Number((await db6.query(
+      `select count(*)::int c from delivery_tasks where order_no = $1 and status = 'completed' and segment = 2`,
+      [NO4]))[0].c));
+    eq('32.64 送达事件只有一条', 1, Number((await db6.query(
+      `select count(*)::int c from delivery_events where order_no = $1 and event = 'delivered'`,
+      [NO4]))[0].c));
+
+    /* 数据库兜底：同一段同一事件插第二条被拒 */
+    {
+      let rejected = false; let code = '';
+      try {
+        await db6.query(
+          `insert into delivery_events
+             (order_no, segment, event, from_status, to_status, actor_id, actor_name)
+           values ($1, 2, 'delivered', 'seg2_picked_up', 'delivered', 'rider-b', '老周（全职）')`,
+          [NO4]);
+      } catch (e: any) { rejected = true; code = String(e?.code || ''); }
+      check('32.65 重复送达事件被唯一索引拒绝', rejected, '没被拒绝');
+      eq('32.66 是唯一约束（23505）', '23505', code);
+    }
+
+    /* ---- F. 授权与前置状态 ---- */
+    const NO5 = await readyOrder('auth-1');
+    const t5 = await taskOf(NO5, RA);
+
+    eq('32.67 跨校区骑手抢一段 → 403', 403, (await move6(t5.id, 'claim', RD)).status);
+    eq('32.68 错误码 NOT_YOUR_SITE', 'NOT_YOUR_SITE',
+      (await move6(t5.id, 'claim', RD)).body.error.code);
+    eq('32.69 无骑手会话读任务板 → 401', 401, (await getAt(base6, '/api/rider/board')).status);
+    eq('32.70 学生会话读任务板 → 401', 401, (await getAt(base6, '/api/rider/board', stuC)).status);
+    eq('32.71 拿学生 cookie 冒充骑手 → 401', 401,
+      (await getAt(base6, '/api/rider/board',
+        { Cookie: stu.cookie.replace('dsh_sid=', 'dsh_rid=') })).status);
+
+    await move6(t5.id, 'claim', RA);
+    eq('32.72 别的骑手取我的餐 → 403', 403, (await move6(t5.id, 'pickup', RB)).status);
+    eq('32.73 错误码 NOT_YOUR_TASK', 'NOT_YOUR_TASK',
+      (await move6(t5.id, 'pickup', RB)).body.error.code);
+    eq('32.74 别的骑手替人送达 → 403', 403, (await move6(t5.id, 'deliver', RB)).status);
+    eq('32.75 异校中转站不能入站 → 409', 409,
+      (await move6(t5.id, 'arrive', RA, { stationId: 'yg-z1' })).status);
+    eq('32.76 错误码 STATION_NOT_IN_SITE', 'STATION_NOT_IN_SITE',
+      (await move6(t5.id, 'arrive', RA, { stationId: 'yg-z1' })).body.error.code);
+    eq('32.77 不存在的中转站 → 404', 404,
+      (await move6(t5.id, 'arrive', RA, { stationId: 'nope' })).status);
+
+    /* 未出餐的订单没有一段任务；未接就拿不到任务编号 */
+    const NO6raw = await postAt(base6, '/api/orders', orderBody('tok-32-notyet'), stuC);
+    const NO6 = NO6raw.body.order.no;
+    eq('32.78 未支付的单还没有配送任务', 0, Number((await db6.query(
+      `select count(*)::int c from delivery_tasks where order_no = $1`, [NO6]))[0].c));
+    eq('32.79 任务编号不存在 → 404', 404,
+      (await postAt(base6, '/api/rider/tasks/99999/claim', {}, RA)).status);
+    eq('32.80 错误码 TASK_NOT_FOUND', 'TASK_NOT_FOUND',
+      (await postAt(base6, '/api/rider/tasks/99999/claim', {}, RA)).body.error.code);
+
+    /* 默认 / 生产模式：测试骑手身份不可颁发 */
+    const dRider = await openRider(BASE_DEFAULT, 'rider-a');
+    eq('32.81 默认模式建骑手会话 → 403', 403, dRider.status);
+    eq('32.82 错误码 DEMO_DISABLED', 'DEMO_DISABLED', dRider.body.error.code);
+    eq('32.83 默认模式任务板 → 401', 401, (await getAt(BASE_DEFAULT, '/api/rider/board', RA)).status);
+    eq('32.84 默认模式不给骑手清单', 403, (await getAt(BASE_DEFAULT, '/api/demo/riders')).status);
+    eq('32.85 生产模式即使误开开关也不能建骑手会话', 403,
+      (await openRider(BASE_PROD, 'rider-a')).status);
+    eq('32.86 生产模式不认早先建好的骑手 cookie', 401,
+      (await getAt(BASE_PROD, '/api/rider/board', RA)).status);
+
+    /* ---- G. 重启：B 已抢二段但还没取走 ---- */
+    const NO7 = await readyOrder('restart-1');
+    const t7 = await taskOf(NO7, RA);
+    await move6(t7.id, 'claim', RA);
+    await move6(t7.id, 'pickup', RA);
+    await move6(t7.id, 'arrive', RA, { stationId: 'xh-z1' });
+    const t7b = await taskOf(NO7, RB);
+    await move6(t7b.id, 'claim', RB);
+
+    const before = await student6(NO7, stuC);
+    eq('32.87 重启前学生看到配送中', 'delivering', before.body.order.publicStatus);
+    const txn7 = await txn6(NO7);
+
+    await new Promise<void>(r => srv6.close(() => r()));
+    await db6.close();
+
+    db6 = await openDb({ dataDir: tmp6 });
+    srv6 = createApp(db6, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base6 = await baseOf(srv6);
+
+    const afterRestart = await getAt(base6, '/api/rider/board', RB);
+    const stillMine = (afterRestart.body.mine || []).find((t: any) => t.order.no === NO7);
+    eq('32.88 重启后任务仍归 B',
+      { seg: 2, rider: 'rider-b' }, { seg: stillMine?.segment, rider: stillMine?.rider?.id });
+    eq('32.89 重启后餐品位置仍是中转站', 'station',
+      ((await getAt(base6, '/api/merchant/queue', mC)).body.buckets.delivering || [])
+        .find((o: any) => o.no === NO7)?.delivery?.itemLocation?.kind);
+    eq('32.90 重启后学生仍看到配送中', 'delivering',
+      (await getAt(base6, '/api/orders/' + NO7, stuC)).body.order.publicStatus);
+    eq('32.91 重启后支付流水不变',
+      [txn7.txn_no, Number(txn7.amount_cents)],
+      [(await txn6(NO7)).txn_no, Number((await txn6(NO7)).amount_cents)]);
+
+    const p7 = await postAt(base6, `/api/rider/tasks/${t7b.id}/pickup`, {}, RB);
+    eq('32.92 重启后 B 仍能取餐', 200, p7.status);
+    const d7 = await postAt(base6, `/api/rider/tasks/${t7b.id}/deliver`, {}, RB);
+    eq('32.93 重启后仍能送达', 'delivered', d7.body.order.status);
+    eq('32.94 两段任务都在，各记完成时间',
+      [{ seg: 1, done: true }, { seg: 2, done: true }],
+      (await db6.query(
+        `select segment, (completed_at is not null) as done from delivery_tasks
+          where order_no = $1 order by segment`, [NO7]))
+        .map((r: any) => ({ seg: Number(r.segment), done: !!r.done })));
+
+    await new Promise<void>(r => srv6.close(() => r()));
+    await db6.close();
+    fs.rmSync(tmp6, { recursive: true, force: true });
   }
 
   /* ---------------- 汇总 ---------------- */
