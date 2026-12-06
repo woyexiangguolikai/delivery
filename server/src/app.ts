@@ -56,6 +56,8 @@ const SESSION_COOKIE = 'dsh_sid';
 /* 商家会话单独一条 cookie：学生身份与商家身份互不覆盖。
  *  商家接口只认这条，学生接口只认上面那条。 */
 const MERCHANT_COOKIE = 'dsh_mid';
+/* 骑手会话第三条 cookie：三种身份各走各的门，互不顶替。 */
+const RIDER_COOKIE = 'dsh_rid';
 
 function readCookie(req: Request, name: string): string {
   const raw = req.headers.cookie;
@@ -427,6 +429,104 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
   app.post('/api/merchant/orders/:no/accept', merchantMove('accept'));
   app.post('/api/merchant/orders/:no/serve', merchantMove('serve'));
 
+  /* ---------------- 骑手履约 ----------------
+   * 身份来自 dsh_rid 对应的骑手会话；站点与校区由会话推到骑手再推到站点。
+   * 请求里带 riderId / stationId 都不参与授权（入站时选的中转站除外，
+   * 那是个业务参数，且必须属于这张订单的校区）。
+   */
+
+  const findRider = async (req: Request) => {
+    if (!demoEnabled) return null;
+    const rid = readCookie(req, RIDER_COOKIE);
+    return rid ? repo.riderSession(db, rid) : null;
+  };
+
+  const requireRider = async (req: Request) => {
+    const r = await findRider(req);
+    if (!r) {
+      throw new ApiError(401, 'RIDER_SESSION_REQUIRED',
+        '没有可信骑手身份：请先在已开启的本机测试模式下建立骑手会话');
+    }
+    return r;
+  };
+
+  const riderOf = (r: repo.RiderSessionInfo) => ({
+    riderId: r.id, riderName: r.name, employment: r.employment,
+    stationId: r.stationId, stationName: r.stationName,
+    siteId: r.siteId, siteName: r.siteName
+  });
+
+  app.get('/api/rider/session', wrap(async (req, res) => {
+    const r = await findRider(req);
+    if (!r) {
+      res.status(401).json({
+        error: { code: 'RIDER_SESSION_REQUIRED', message: '还没有建立骑手会话' }
+      });
+      return;
+    }
+    res.json({ session: riderOf(r) });
+  }));
+
+  app.post('/api/rider/session', demoGate, wrap(async (req, res) => {
+    const riderId = need(req.body?.riderId, 'riderId');
+    const r = await repo.createRiderSession(db, riderId);
+    res.cookie(RIDER_COOKIE, r.sessionId, {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 24 * 3600 * 1000
+    });
+    res.status(201).json({ session: riderOf(r) });
+  }));
+
+  app.delete('/api/rider/session', wrap(async (req, res) => {
+    const rid = readCookie(req, RIDER_COOKIE);
+    if (rid && demoEnabled) await repo.dropRiderSession(db, rid);
+    res.clearCookie(RIDER_COOKIE, { path: '/' });
+    res.status(204).end();
+  }));
+
+  /* 任务板：可抢的、我手上的、我刚完成的 */
+  app.get('/api/rider/board', wrap(async (req, res) => {
+    const r = await requireRider(req);
+    res.json(await repo.riderBoard(db, r));
+  }));
+
+  /* 入站可选的中转站：只给本校区，跨校的站不在选项里 */
+  app.get('/api/rider/stations', wrap(async (req, res) => {
+    const r = await requireRider(req);
+    res.json({ stations: await repo.listStations(db, r.siteId) });
+  }));
+
+  const taskId = (req: Request) => {
+    const n = Number(req.params.id);
+    if (!Number.isInteger(n) || n < 1) throw bad('BAD_PARAM', '任务编号不合法');
+    return n;
+  };
+
+  const riderMove = (
+    action: 'claim' | 'pickup' | 'arrive' | 'deliver',
+    fn: (db: Db, rider: repo.RiderSessionInfo, req: Request) => Promise<repo.DeliveryChange>
+  ) => wrap(async (req, res) => {
+    const r = await requireRider(req);
+    const change = await fn(db, r, req);
+    res.json({
+      task: change.task, order: change.order,
+      action: change.action, changed: change.changed,
+      previousStatus: change.previousStatus,
+      by: riderOf(r)
+    });
+  });
+
+  app.post('/api/rider/tasks/:id/claim', riderMove('claim', (d, r, req) =>
+    repo.claimTask(d, r, taskId(req))));
+  app.post('/api/rider/tasks/:id/pickup', riderMove('pickup', (d, r, req) =>
+    repo.pickupTask(d, r, taskId(req))));
+  app.post('/api/rider/tasks/:id/arrive', riderMove('arrive', (d, r, req) =>
+    repo.arriveStation(d, r, taskId(req), need(req.body?.stationId, 'stationId'))));
+  app.post('/api/rider/tasks/:id/deliver', riderMove('deliver', (d, r, req) =>
+    repo.deliverTask(d, r, taskId(req))));
+
   /* ---------------- 演示接口（默认关闭） ---------------- */
 
   app.get('/api/demo/overview', demoGate, wrap(async (_req, res) => {
@@ -437,6 +537,14 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
      真实环境里员工身份由登录流程给出，不从这里读。 */
   app.get('/api/demo/merchant-staff', demoGate, wrap(async (_req, res) => {
     res.json({ staff: await repo.listMerchantStaff(db) });
+  }));
+
+  /* 本机测试用的骑手清单：同样只在演示模式提供，用来建骑手会话。 */
+  app.get('/api/demo/riders', demoGate, wrap(async (_req, res) => {
+    res.json({
+      riders: await repo.listRiders(db),
+      stations: await repo.listStations(db)
+    });
   }));
 
   app.post('/api/demo/shops/:shopId/status', demoGate, wrap(async (req, res) => {

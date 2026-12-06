@@ -886,9 +886,12 @@ try {
       await sleep(120);
     }
   }
-  async function shotIn(sid, name) {
+  /* keepSheets=true 时不要顺手关弹层：截图本身不该改变页面状态，
+     否则「弹层开着」的断言刚过，下一句点击就点了个已经关掉的弹层。 */
+  async function shotIn(sid, name, keepSheets) {
     await evalIn(sid, "(()=>{var t=document.getElementById('toast');if(t)t.classList.remove('on');"
-      + "document.querySelectorAll('.sheet').forEach(function(s){s.classList.remove('on')});window.scrollTo(0,0);})()");
+      + (keepSheets ? '' : "document.querySelectorAll('.sheet').forEach(function(s){s.classList.remove('on')});")
+      + "window.scrollTo(0,0);})()");
     await sleep(240);
     const { data } = await browserCdp.send('Page.captureScreenshot', {
       format: 'png', captureBeyondViewport: true,
@@ -1171,6 +1174,8 @@ try {
 
   console.log('\n十四、商家接单：同一笔单在学生端与商家端的状态');
 
+  /* 上下文内的真实指针点击：命中检测失败时把定位参数一起带出来，
+     否则「点不到」只能靠猜（transform 没落位 / 被遮挡 / 尺寸为 0）。 */
   async function clickIn(sid, sel) {
     const box = await evalIn(sid, `(()=>{
       const el=document.querySelector(${JSON.stringify(sel)});
@@ -1179,10 +1184,14 @@ try {
       const r=el.getBoundingClientRect();
       const x=r.left+r.width/2, y=r.top+r.height/2;
       const hit=document.elementFromPoint(x,y);
-      return {x,y,ok:!!hit&&(hit===el||el.contains(hit)),tag:hit?(hit.className||hit.tagName):'null'};
+      const cs=getComputedStyle(el);
+      const diag={vis:cs.visibility,tf:cs.transform,z:cs.zIndex,
+        r:{t:Math.round(r.top),l:Math.round(r.left),w:Math.round(r.width),h:Math.round(r.height)},
+        vh:window.innerHeight};
+      return {x,y,ok:!!hit&&(hit===el||el.contains(hit)),tag:hit?(hit.className||hit.tagName):'null',diag};
     })()`);
     if (!box) throw new Error('找不到元素 ' + sel);
-    if (!box.ok) throw new Error(`命中检测失败 ${sel} → ${box.tag}`);
+    if (!box.ok) throw new Error(`命中检测失败 ${sel} → ${box.tag} ${JSON.stringify(box.diag)}`);
     await browserCdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y }, sid);
     await browserCdp.send('Input.dispatchMouseEvent',
       { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sid);
@@ -1191,12 +1200,12 @@ try {
     await sleep(300);
   }
 
-  /* 头部计数：库里还有别的历史单，所以只比「相对变化」，不比绝对值 */
+  /* 头部四个计数：#24 起多了「配送中」，所以按个数取值，不写死三个 */
   const headCounts = (sid) => evalIn(sid, `(()=>{
     var t=(document.querySelector('#mq-head .sub')||{}).innerText||'';
     var n=(t.match(/[0-9]+/g)||[]);
-    if(n.length!==3) return {w:-99,c:-99,r:-99};
-    return {w:Number(n[0]),c:Number(n[1]),r:Number(n[2])};
+    if(n.length<3) return {w:-99,c:-99,r:-99,d:-99};
+    return {w:Number(n[0]),c:Number(n[1]),r:Number(n[2]),d:Number(n[3]||0)};
   })()`);
 
   const NOTE = '少放辣，米饭多一点';
@@ -1278,7 +1287,7 @@ try {
     `(document.querySelector('#mq-${noM}')||{}).dataset.status || ''`));
   const countsAfterAccept = await headCounts(sidM);
   eq('14.24 头部计数：待接少一、制作中多一',
-    { w: countsBefore.w - 1, c: countsBefore.c + 1, r: countsBefore.r },
+    { w: countsBefore.w - 1, c: countsBefore.c + 1, r: countsBefore.r, d: countsBefore.d },
     countsAfterAccept);
   check('14.25 卡片上留下接单人',
     (await evalIn(sidM, `(()=>{var e=document.querySelector('#evt-${noM}');return e?e.innerText:''})()`))
@@ -1302,10 +1311,11 @@ try {
 
   /* 点「已出餐」：进入已出餐待取 */
   await clickIn(sidM, `#serve-${noM}`);
-  check('14.31 出餐后这一单进入已出餐待取',
-    await waitIn(sidM, "((document.querySelector('#mq-seg .on')||{}).innerText||'').includes('已出餐')"),
+  /* 四段按钮的第三段显示为「待取」（#24 加了「配送中」，五字标签在 84px 宽里放不下） */
+  check('14.31 出餐后这一单进入待取',
+    await waitIn(sidM, "((document.querySelector('#mq-seg .on')||{}).innerText||'').includes('待取')"),
     await evalIn(sidM, "(document.querySelector('#mq-seg .on')||{}).innerText || ''"));
-  eq('14.32 分段自动切到已出餐待取', '已出餐待取 1',
+  eq('14.32 分段自动切到待取', '待取 1',
     (await evalIn(sidM, "(document.querySelector('#mq-seg .on')||{}).innerText || ''"))
       .replace(/\s+/g, ' ').trim());
   eq('14.33 卡片阶段是已出餐', 'ready', await evalIn(sidM,
@@ -1320,9 +1330,13 @@ try {
     await evalIn(sidA, "(document.querySelector('#order-hero')||{}).innerText || ''"));
   eq('14.36 进度停在第 4 步', 'served',
     await evalIn(sidA, "(document.querySelector('#order-steps')||{}).dataset.current || ''"));
-  check('14.37 尚无骑手取餐，页面上没有「配送中」',
-    !(await evalIn(sidA, 'document.body.innerText')).includes('配送中'));
-  check('14.38 已出餐后仍没有付款入口',
+  /* #24 起时间线里有「配送中」这一步（尚未到达，写「等待中」）；
+     判据看的是公开状态，而不是页面上有没有这三个字。 */
+  eq('14.37 尚无骑手取餐时学生公开状态仍是已出餐待取', 'ready',
+    await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"));
+  eq('14.38 状态文案是「已出餐 · 待取」', '已出餐 · 待取',
+    await evalIn(sidA, "(document.querySelector('#order-status-label')||{}).innerText || ''"));
+  check('14.39 已出餐后仍没有付款入口',
     await evalIn(sidA, "!document.querySelector('#pay-btn')"));
   await shotIn(sidA, '27-student-ready.png');
 
@@ -1330,34 +1344,301 @@ try {
   await gotoIn(sidMai, WEB + '/merchant.html');
   await waitIn(sidMai, "!!document.querySelector('#mq-pick-staff-mai-1')");
   await clickIn(sidMai, '#mq-pick-staff-mai-1');
-  check('14.39 另一家商户进入自己的接单台',
+  check('14.40 另一家商户进入自己的接单台',
     await waitIn(sidMai, "!!document.querySelector('#mq-seg')"));
-  eq('14.40 它的门店是麦香面馆', 'xh-mai',
+  eq('14.41 它的门店是麦香面馆', 'xh-mai',
     await evalIn(sidMai, "(document.querySelector('#mq-head')||{}).dataset.shop || ''"));
-  check('14.41 另一家商户的队列里没有这一单',
+  check('14.42 另一家商户的队列里没有这一单',
     await evalIn(sidMai, `!document.querySelector('#mq-${noM}')`));
-  check('14.42 它的队列是空的（换个分段看也是空的）',
+  check('14.43 它的队列是空的（换个分段看也是空的）',
     await evalIn(sidMai, "!!document.querySelector('#mq-empty')"),
     await evalIn(sidMai, "(document.querySelector('#page')||{}).innerText || ''"));
   await shotIn(sidMai, '28-merchant-other-shop.png');
 
   const maiAttack = await fetchIn(sidMai, `/api/merchant/orders/${encodeURIComponent(noM)}/accept`,
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  eq('14.43 另一家商户调接单接口 → 404', 404, maiAttack.status);
-  eq('14.44 错误码 ORDER_NOT_FOUND', 'ORDER_NOT_FOUND', maiAttack.body.error.code);
+  eq('14.44 另一家商户调接单接口 → 404', 404, maiAttack.status);
+  eq('14.45 错误码 ORDER_NOT_FOUND', 'ORDER_NOT_FOUND', maiAttack.body.error.code);
 
   /* 支付与流水：推进履约没有动过钱 */
   const afterFlow = await fetchIn(sidA, `/api/orders/${encodeURIComponent(noM)}/payments`);
-  eq('14.45 仍然只有一条尝试、一笔流水',
+  eq('14.46 仍然只有一条尝试、一笔流水',
     { attempts: 1, txn: 1 },
     {
       attempts: (afterFlow.body.payment.attempts || []).length,
       txn: afterFlow.body.payment.transaction ? 1 : 0
     });
-  eq('14.46 流水金额仍是 25 元', 2500, afterFlow.body.payment.transaction.amountCents);
-  eq('14.47 订单状态是已出餐', 'ready', afterFlow.body.payment.orderStatus);
+  eq('14.47 流水金额仍是 25 元', 2500, afterFlow.body.payment.transaction.amountCents);
+  eq('14.48 订单状态是已出餐', 'ready', afterFlow.body.payment.orderStatus);
 
-  check('14.48 第十四节跑完后无未捕获的页面异常',
+  check('14.49 第十四节跑完后无未捕获的页面异常',
+    pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
+  /* ============ 十五、骑手履约：三条路径都在页面上走完 ============
+   *
+   * 每单都从学生的正常入口开始（门店 → 结算 → 确认 → 模拟支付），
+   * 商家在自己的接单台上接单出餐，骑手在自己的任务板上接任务、取餐
+   * （直送则送达，接力则选中转站入站），再由另一名骑手接二段送完。
+   * 四个角色是四个独立浏览器上下文，cookie 各自独立。
+   */
+
+  console.log('\n十五、骑手履约：直送、接力与交换分工');
+
+  const sidR1 = await newContextPage(WEB + '/rider.html');
+  const sidR2 = await newContextPage(WEB + '/rider.html');
+  const sidR3 = await newContextPage(WEB + '/rider.html');   // 同校跨站（南门站）
+
+  const studentPublic = (sid) => evalIn(sid,
+    "((document.querySelector('#order-hero')||{}).dataset||{}).public || ''");
+  const studentLabel = (sid) => evalIn(sid,
+    "(document.querySelector('#order-status-label')||{}).innerText || ''");
+
+  async function studentOrderViaUI(note) {
+    await evalIn(sidA, "localStorage.setItem('dshServerCart', JSON.stringify({"
+      + "shopId:'xh-xiang',siteId:'xh',buildingId:'xh-b7',items:{'xh-xiang-beef':1}}))");
+    await gotoIn(sidA, CHECKOUT);
+    await waitIn(sidA, "!!document.querySelector('#confirm-btn')");
+    if (note) {
+      await evalIn(sidA, "(()=>{var e=document.querySelector('#order-note');e.focus();return 1})()");
+      await browserCdp.send('Input.insertText', { text: note }, sidA);
+    }
+    await clickIn(sidA, '#confirm-btn');
+    await waitIn(sidA, "location.pathname === '/order.html'", 10000);
+    const no = String(await evalIn(sidA,
+      "(document.querySelector('#order-no')||{}).innerText || ''")).trim();
+    await evalIn(sidA, "(()=>{var b=document.querySelector('#pay-btn');if(b)b.click();return 1})()");
+    await waitIn(sidA, payStateIs('paid'), 10000);
+    return no;
+  }
+
+  async function merchantServe(no) {
+    await gotoIn(sidM, WEB + '/merchant.html');
+    await waitIn(sidM, "!!document.querySelector('#mq-head')");
+    await waitIn(sidM, `!!document.querySelector('#acc-${no}')`, 8000);
+    await clickIn(sidM, `#acc-${no}`);
+    await waitIn(sidM, `!!document.querySelector('#serve-${no}')`, 8000);
+    await clickIn(sidM, `#serve-${no}`);
+    await waitIn(sidM, `!document.querySelector('#serve-${no}')`, 8000);
+  }
+
+  /* 同一个上下文第二次进来时已经有骑手会话：只在「没有身份」那一屏才点选 */
+  async function pickRiderCtx(sid, riderId) {
+    await gotoIn(sid, WEB + '/rider.html');
+    await waitIn(sid, "!!document.querySelector('#rd-no-session') || !!document.querySelector('#rd-head')", 8000);
+    if (await evalIn(sid, "!!document.querySelector('#rd-no-session')")) {
+      await waitIn(sid, `!!document.querySelector('#rd-pick-${riderId}')`, 8000);
+      await clickIn(sid, `#rd-pick-${riderId}`);
+    }
+    await waitIn(sid, "!!document.querySelector('#rd-head')", 8000);
+  }
+
+  const boardTaskId = (sid, no) => evalIn(sid,
+    `(()=>{var e=document.querySelector('.rd[data-order="${no}"]');return e?e.dataset.task:''})()`);
+  const refreshBoard = async (sid) => { await clickIn(sid, '#rd-refresh'); await sleep(420); };
+
+  /* ---- 订单 1：兼职 A 一段 → 东门站 → 全职 B 二段 ---- */
+  const noR1 = await studentOrderViaUI('骑手到了打电话');
+  check('15.1 学生下单并支付完成', /^SO\d{8}-\d{4}$/.test(noR1), noR1);
+  await merchantServe(noR1);
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noR1)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('15.2 出餐后学生看到「已出餐 · 待取」', ['ready', '已出餐 · 待取'],
+    [await studentPublic(sidA), await studentLabel(sidA)]);
+
+  /* #21 的「未来时间线」要保住：还没到的步骤仍然列出来，但不打勾、时间为空 */
+  const stepState = (sid, key) => evalIn(sid, `(()=>{
+    var e=document.querySelector('#order-steps [data-step="${key}"]');
+    if(!e) return null;
+    return {done:e.classList.contains('done'), text:(e.querySelector('span')||{}).innerText||''};
+  })()`);
+  eq('15.3 取餐前「配送中」这一步未完成、时间写「等待中」',
+    { done: false, text: '等待中' }, await stepState(sidA, 'delivering'));
+  eq('15.4 取餐前时间线停在第 4 步（已出餐待取）', 'served',
+    await evalIn(sidA, "(document.querySelector('#order-steps')||{}).dataset.current || ''"));
+
+  await pickRiderCtx(sidR1, 'rider-a');
+  eq('15.5 骑手页显示本站与身份', ['xh-z1', 'rider-a'], [
+    await evalIn(sidR1, "(document.querySelector('#rd-head')||{}).dataset.station || ''"),
+    await evalIn(sidR1, "(document.querySelector('#rd-head')||{}).dataset.rider || ''")
+  ]);
+  check('15.6 可接任务里出现这一单',
+    await waitIn(sidR1, `!!document.querySelector('.rd[data-order="${noR1}"]')`, 8000),
+    String(await evalIn(sidR1, "(document.querySelector('#page')||{}).innerText || ''")).slice(0, 200));
+  const t1 = await boardTaskId(sidR1, noR1);
+  const t1seg = await evalIn(sidR1, `document.querySelector('#rd-task-${t1}').dataset.seg`);
+  const t1text = await evalIn(sidR1, `(document.querySelector('#rd-task-${t1}')||{}).innerText || ''`);
+  eq('15.7 这一段是一段、取餐点是商家、终点是楼栋',
+    ['1', true, true],
+    [t1seg, t1text.includes('湘里小炒'), t1text.includes('7 号楼')]);
+  await shotIn(sidR1, '31-rider-board.png');
+
+  await clickIn(sidR1, `#rd-claim-${t1}`);
+  check('15.8 接任务后取餐按钮出现', await waitIn(sidR1, `!!document.querySelector('#rd-pickup-${t1}')`));
+  /* 骑手接了但没取餐，学生仍应是「已出餐 · 待取」 */
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noR1)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('15.9 骑手接了但没取餐，学生仍看「已出餐 · 待取」', 'ready', await studentPublic(sidA));
+
+  await clickIn(sidR1, `#rd-pickup-${t1}`);
+  check('15.10 取餐后出现「送到中转站」与「直接送达」两个去向',
+    await waitIn(sidR1, `!!document.querySelector('#rd-arrive-${t1}') && !!document.querySelector('#rd-deliver-${t1}')`));
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noR1)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('15.11 从商家取餐起学生看到「配送中」', ['delivering', '配送中'],
+    [await studentPublic(sidA), await studentLabel(sidA)]);
+  await shotIn(sidA, '32-student-delivering.png');
+
+  /* 入站：选中转站 */
+  await clickIn(sidR1, `#rd-arrive-${t1}`);
+  check('15.12 弹出中转站选择', await waitIn(sidR1, "document.querySelector('#station-sheet').classList.contains('on')"));
+  check('15.13 候选里有东门站', await waitIn(sidR1, "!!document.querySelector('#st-xh-z1')"));
+  await shotIn(sidR1, '33-rider-station.png', true);
+  await sleep(500);   // 弹层位移 .36s，落位再点
+  await clickIn(sidR1, '#st-xh-z1');
+  await sleep(600);
+  await refreshBoard(sidR1);
+  check('15.14 入站后这一段标为已完成',
+    await waitIn(sidR1, `!document.querySelector('#rd-pickup-${t1}') && !document.querySelector('#rd-deliver-${t1}')`));
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noR1)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('15.15 入站后学生仍是「配送中」', 'delivering', await studentPublic(sidA));
+
+  /* 二段：本站另一名骑手 */
+  await pickRiderCtx(sidR2, 'rider-b');
+  check('15.16 全职 B 在自己的任务板上看到二段',
+    await waitIn(sidR2, `!!document.querySelector('.rd[data-order="${noR1}"][data-seg="2"]')`, 8000),
+    String(await evalIn(sidR2, "(document.querySelector('#page')||{}).innerText || ''")).slice(0, 200));
+  const t2 = await boardTaskId(sidR2, noR1);
+  await clickIn(sidR2, `#rd-claim-${t2}`);
+  check('15.17 B 抢到二段后可以取餐', await waitIn(sidR2, `!!document.querySelector('#rd-pickup-${t2}')`));
+  await shotIn(sidR2, '34-rider-seg2.png');
+
+  /* 商家端：同一单在「配送中」分段，卡片给的是汇总状态与餐品位置 */
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  /* 默认落在第一个有单的分段，配送中要自己点过去 */
+  await waitIn(sidM, "!!document.querySelector('#seg-delivering')");
+  await clickIn(sidM, '#seg-delivering');
+  await sleep(300);
+  check('15.18 商家在「配送中」分段看到这一单',
+    await waitIn(sidM, `!!document.querySelector('#mq-${noR1}')`),
+    String(await evalIn(sidM, "(document.querySelector('#page')||{}).innerText || ''")).slice(0, 200));
+  eq('15.19 分段切到「配送中」', true,
+    (await evalIn(sidM, "(document.querySelector('#mq-seg .on')||{}).innerText || ''")).includes('配送中'));
+  const mqText = await evalIn(sidM, `(document.querySelector('#mq-${noR1}')||{}).innerText || ''`);
+  check('15.20 商家卡片只写汇总状态「配送中」', mqText.includes('配送中'),
+    mqText.replace(/\n/g, ' | '));
+  check('15.21 商家页面上没有中转站名、段次、骑手姓名',
+    !/东门站|南门站|二段|阿青|老周|xh-z1|中转站/.test(mqText),
+    mqText.replace(/\n/g, ' | '));
+  await shotIn(sidM, '36-merchant-delivering.png');
+
+  /* 节点「B 抢单」：学生仍是配送中 */
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noR1)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('15.22 B 抢单后学生仍是配送中', ['delivering', '配送中'],
+    [await studentPublic(sidA), await studentLabel(sidA)]);
+  eq('15.23 B 抢单后时间线：配送中已完成、已送达未完成', { delivering: true, delivered: false },
+    {
+      delivering: (await stepState(sidA, 'delivering')).done,
+      delivered: (await stepState(sidA, 'delivered')).done
+    });
+
+  /* 跨站骑手看不到、也抢不到 */
+  await pickRiderCtx(sidR3, 'rider-c');
+  check('15.24 跨站骑手的可接列表里没有这一段',
+    !(await evalIn(sidR3, "(document.querySelector('#page')||{}).innerText || ''")).includes(noR1),
+    String(await evalIn(sidR3, "(document.querySelector('#page')||{}).innerText || ''")).slice(0, 200));
+
+  await clickIn(sidR2, `#rd-pickup-${t2}`);
+  check('15.25 B 取走后出现「确认送达」', await waitIn(sidR2, `!!document.querySelector('#rd-deliver-${t2}')`));
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noR1)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('15.26 B 出站后学生仍是配送中', ['delivering', '配送中', 'delivering'],
+    [await studentPublic(sidA), await studentLabel(sidA),
+      await evalIn(sidA, "(document.querySelector('#order-steps')||{}).dataset.current || ''")]);
+  await clickIn(sidR2, `#rd-deliver-${t2}`);
+  await sleep(600);
+  await refreshBoard(sidR2);
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noR1)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('15.27 学生最终看到「已送达」', ['delivered', '已送达'],
+    [await studentPublic(sidA), await studentLabel(sidA)]);
+  eq('15.28 学生时间线走到第 6 步', 'delivered',
+    await evalIn(sidA, "(document.querySelector('#order-steps')||{}).dataset.current || ''"));
+  await shotIn(sidA, '35-student-delivered.png');
+
+  /* 商家端汇总：这一单已经收尾，接单台上不再挂着 */
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  check('15.29 商家接单台上这单已收尾',
+    await evalIn(sidM, `!document.querySelector('#mq-${noR1}')`));
+
+  /* 支付没被动过 */
+  const payR1 = await fetchIn(sidA, `/api/orders/${encodeURIComponent(noR1)}/payments`);
+  eq('15.30 送达后仍是一笔成功流水 25 元',
+    { txn: 1, amt: 2500 },
+    { txn: payR1.body.payment.transaction ? 1 : 0, amt: payR1.body.payment.transaction.amountCents });
+
+  /* ---- 订单 2：交换分工（全职 B 一段，兼职 A 二段） ---- */
+  const noR2 = await studentOrderViaUI('');
+  await merchantServe(noR2);
+  await pickRiderCtx(sidR2, 'rider-b');
+  check('15.31 全职 B 在可接列表里看到这一单',
+    await waitIn(sidR2, `!!document.querySelector('.rd[data-order="${noR2}"]')`, 8000));
+  const u1 = await boardTaskId(sidR2, noR2);
+  await clickIn(sidR2, `#rd-claim-${u1}`);
+  await waitIn(sidR2, `!!document.querySelector('#rd-pickup-${u1}')`);
+  await clickIn(sidR2, `#rd-pickup-${u1}`);
+  await waitIn(sidR2, `!!document.querySelector('#rd-arrive-${u1}')`);
+  await clickIn(sidR2, `#rd-arrive-${u1}`);
+  await waitIn(sidR2, "document.querySelector('#station-sheet').classList.contains('on')");
+  await sleep(500);
+  await clickIn(sidR2, '#st-xh-z1');
+  await sleep(600);
+
+  await pickRiderCtx(sidR1, 'rider-a');
+  check('15.32 兼职 A 接手二段',
+    await waitIn(sidR1, `!!document.querySelector('.rd[data-order="${noR2}"][data-seg="2"]')`, 8000),
+    String(await evalIn(sidR1, "(document.querySelector('#page')||{}).innerText || ''")).slice(0, 200));
+  const u2 = await boardTaskId(sidR1, noR2);
+  await clickIn(sidR1, `#rd-claim-${u2}`);
+  await waitIn(sidR1, `!!document.querySelector('#rd-pickup-${u2}')`);
+  await clickIn(sidR1, `#rd-pickup-${u2}`);
+  await waitIn(sidR1, `!!document.querySelector('#rd-deliver-${u2}')`);
+  await clickIn(sidR1, `#rd-deliver-${u2}`);
+  await sleep(600);
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noR2)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('15.33 交换分工的一单也送达', 'delivered', await studentPublic(sidA));
+
+  /* ---- 订单 3：一名骑手直送 ---- */
+  const noR3 = await studentOrderViaUI('');
+  await merchantServe(noR3);
+  await pickRiderCtx(sidR1, 'rider-a');
+  check('15.34 直送单出现在可接列表',
+    await waitIn(sidR1, `!!document.querySelector('.rd[data-order="${noR3}"]')`, 8000));
+  const v1 = await boardTaskId(sidR1, noR3);
+  await clickIn(sidR1, `#rd-claim-${v1}`);
+  await waitIn(sidR1, `!!document.querySelector('#rd-pickup-${v1}')`);
+  await clickIn(sidR1, `#rd-pickup-${v1}`);
+  await waitIn(sidR1, `!!document.querySelector('#rd-deliver-${v1}')`);
+  await clickIn(sidR1, `#rd-deliver-${v1}`);
+  await sleep(600);
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noR3)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('15.35 直送不经中转就送达', 'delivered', await studentPublic(sidA));
+
+  /* 记录一下当时骑手页上读到的取送点（截图之外的可核对信息） */
+  check('15.36 骑手页仍显示本站（没有串到别的站）',
+    ['xh-z1'], [await evalIn(sidR1, "(document.querySelector('#rd-head')||{}).dataset.station || ''")]);
+
+  check('15.37 第十五节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */

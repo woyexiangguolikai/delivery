@@ -41,6 +41,7 @@ npm start
 | http://127.0.0.1:5178/checkout.html?site=xh&building=xh-b7&shop=xh-xiang | 确认订单（服务端报价 → 创建待支付订单） | 同左 |
 | http://127.0.0.1:5178/order.html?no=SO20261204-1001&stu=stu-a | 订单详情（只读，待支付） | 同左 |
 | http://127.0.0.1:5178/merchant.html | 商家接单台：没有可信商家会话时只显示「没有身份」 | 可选本机测试店员进入，本店待接单 / 制作中 / 已出餐待取 |
+| http://127.0.0.1:5178/rider.html | 骑手任务板：没有可信骑手身份时只显示「没有身份」 | 可选本机测试骑手进入，看可接任务、取餐、选中转站入站、送达 |
 | http://127.0.0.1:5178/console.html | **404，不对外提供** | 演示数据控制台：改营业状态、改菜价 |
 | http://127.0.0.1:5178/prototype/index.html | **原型的独立回归入口**（纯静态，不经过服务端） | 同左 |
 
@@ -118,8 +119,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（424 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（221 项；真实浏览器点击，含会话隔离、模拟支付与商家接单）
+npm test                       # 接口级集成测试（560 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（259 项；真实浏览器点击，含会话隔离、支付、商家接单与骑手履约）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -154,11 +155,20 @@ payment_attempts 支付尝试（每次发起一行，含失败；order_no + clie
 payment_transactions 有效成功流水（order_no 唯一 → 一个订单最多一笔）
 orders           订单（no / student_id / client_token / 状态 / 归属快照 / 四项金额 / 优惠规则 / note / quote_snapshot）
                  状态：pending_payment → pending_acceptance → preparing → ready
+                       → rider_assigned → picked_up →（at_station → seg2_assigned → seg2_picked_up）→ delivered
 order_items      订单明细快照（菜名 / 规格 / 数量 / 成交单价 / 行小计）
 merchant_staff   商家员工（id / shop_id / name / role）  ← 员工属于哪家店，只存在这里
 merchant_sessions 商家会话（id / staff_id / 时间戳），商家身份的唯一来源
 order_events     操作台账（order_no / event=accepted|served / from_status / to_status / 操作人 / 时间）
                  (order_no, event) 唯一 → 同一订单同一事件最多一条
+stations         中转站（id / site_id / name）
+riders           骑手（id / name / employment=part_time|full_time / station_id）  ← 站点再决定校区
+rider_sessions   骑手会话（id / rider_id），骑手身份的唯一来源
+delivery_tasks   配送任务，一单最多两段：order_no / segment / mode=direct|relay / status
+                 rider_id / station_id / 取送点 / claimed_at / picked_up_at / completed_at
+                 unique (order_no, segment) → 重复入站插不进第二个二段
+delivery_events  履约事件（order_no / segment / event / 操作骑手 / 站点 / 时间）
+                 unique (order_no, segment, event) → 重复送达只留一次
 ```
 
 三条设计约束：
@@ -194,7 +204,16 @@ order_events     操作台账（order_no / event=accepted|served / from_status /
 | DELETE | `/api/merchant/session` | 退出商家会话（只清自己那条） |
 | GET | `/api/merchant/queue` | **本店接单台**：按会话推出的门店取三段队列（需商家会话） |
 | POST | `/api/merchant/orders/:no/accept` | **接单**：`pending_acceptance → preparing`（需商家会话） |
-| POST | `/api/merchant/orders/:no/serve` | **出餐**：`preparing → ready`（需商家会话） |
+| POST | `/api/merchant/orders/:no/serve` | **出餐**：`preparing → ready`，同事务开放一段配送任务 |
+| GET | `/api/rider/session` | 当前骑手会话（没有就 401 `RIDER_SESSION_REQUIRED`） |
+| POST | `/api/rider/session` | 建立本机测试骑手会话（**仅本机测试模式**，否则 403） |
+| DELETE | `/api/rider/session` | 退出骑手会话 |
+| GET | `/api/rider/board` | **骑手任务板**：可接 / 我手上 / 刚完成（需骑手会话） |
+| GET | `/api/rider/stations` | 本校区的中转站（入站选项） |
+| POST | `/api/rider/tasks/:id/claim` | **接任务**（一段同校区、二段本站） |
+| POST | `/api/rider/tasks/:id/pickup` | **确认取餐**（一段从商家、二段从中转站） |
+| POST | `/api/rider/tasks/:id/arrive` | **确认入站**（`{ stationId }`）：一段完成 + 二段开放，同一事务 |
+| POST | `/api/rider/tasks/:id/deliver` | **确认送达**（直送的一段、接力的二段） |
 
 **演示接口（默认关闭，`DEMO_OPS=1` 且非生产模式才可用）**
 
@@ -202,6 +221,7 @@ order_events     操作台账（order_no / event=accepted|served / from_status /
 |---|---|---|
 | GET | `/api/demo/overview` | 演示数据全量（控制台用） |
 | GET | `/api/demo/merchant-staff` | 本机测试商家员工清单（用来建商家会话） |
+| GET | `/api/demo/riders` | 本机测试骑手与站点清单（用来建骑手会话） |
 | POST | `/api/demo/shops/:shopId/status` | 改营业状态（`open` / `paused` / `closed`） |
 | POST | `/api/demo/dishes/:dishId/price` | 改菜价（`{ "priceCents": 2800 }`） |
 | POST | `/api/demo/dishes/:dishId/sold-out` | 置售罄 / 恢复在售（`{ "soldOut": true }`） |
@@ -430,6 +450,76 @@ pending_payment ──支付成功──> pending_acceptance ──接单──>
 | `ORDER_STATE_CONFLICT` | 409 | 其它状态不允许这个操作（例如已取消） |
 | `ORDER_NOT_FOUND` | 404 | 订单不存在，**或不属于本店**（不泄露存在性） |
 
+## 骑手履约：取餐、中转接力与送达
+
+已出餐的订单会在**骑手任务板**（`/rider.html`）出现一段任务。两条路径都由服务端状态机驱动：
+
+```
+                      ┌──────── 直送 ────────┐
+ready ──接任务──> rider_assigned ──取餐──> picked_up ──送达──> delivered
+                                                  │
+                                                  └─入站─> at_station ──二段抢单──> seg2_assigned
+                                                             → seg2_picked_up ──送达──> delivered
+```
+
+- **入站是一个事务里的三件事**：一段 `completed`（记中转站与完成时间）、订单进 `at_station`、
+  插入唯一二段任务（`unique (order_no, segment)` 兜底）。重复入站返回 `changed:false`，插不进第二条。
+- **餐品位置不单独存**：由订单状态 + 任务推出（`ready/rider_assigned` 在店、`picked_up` 在一段骑手、
+  `at_station/seg2_assigned` 在中转站、`seg2_picked_up` 在二段骑手、`delivered` 在学生）。
+  两个字段各存一份必然漂移，所以只留一个真相。
+- **两段必须不同骑手**：送完一段的人再抢这单二段会被拒绝（`409 SAME_RIDER_RELAY`）。
+
+### 授权
+
+| 动作 | 谁可以 | 拒绝 |
+|---|---|---|
+| 抢一段 | 与订单同校区的骑手 | 403 `NOT_YOUR_SITE` / 409 `TASK_TAKEN` |
+| 抢二段 | 站点 = 任务中转站的骑手 | 403 `NOT_YOUR_STATION` / 409 `SAME_RIDER_RELAY` |
+| 取餐 / 入站 / 送达 | 任务当前的骑手本人 | 403 `NOT_YOUR_TASK` / 409 `TASK_NOT_*` |
+| 建骑手会话 | 仅本机测试模式 | 403 `DEMO_DISABLED`（生产模式旧 cookie 也 401） |
+
+### 三种角色三套输出（同一个订单视图，scope 不同）
+
+| 角色 | `status` 是什么 | `delivery` 里有什么 |
+|---|---|---|
+| 学生 | **公开状态**（`pending_payment` … `delivering` / `delivered`） | 没有这个字段 |
+| 商家 | **汇总状态**（待接单 / 制作中 / 待取 / 配送中 / 已送达） | 只有 `{ status, label }`，四个汇总值 |
+| 骑手 | 内部状态（`picked_up` / `at_station` / `seg2_assigned` …） | 段次、取送点、餐品位置、负责骑手、任务列表 |
+
+学生能看到的三处（列表、详情、支付查询）用的都是公开状态：
+
+| 内部状态 | 学生看到的 |
+|---|---|
+| `ready` / `rider_assigned` | 已出餐 · 待取 |
+| `picked_up` / `at_station` / `seg2_assigned` / `seg2_picked_up` | 配送中 |
+| `delivered` | 已送达 |
+
+学生订单对象里**没有** `delivery` 字段，`status` / `publicStatus` / `statusLabel`
+与支付查询的 `orderStatus` 全部落在公开枚举内；时间线只有标签与时间。
+商家看不到段次、中转站、骑手，也拿不到承载这些信息的任务列表。
+骑手端反过来：必须看得准才能送。
+
+```bash
+# 骑手：建会话 → 看板 → 接任务 → 取餐 → 入站 → 送达
+curl -c /tmp/dsh-r.txt -X POST http://127.0.0.1:5178/api/rider/session \
+  -H 'Content-Type: application/json' -d '{"riderId":"rider-a"}'
+curl -b /tmp/dsh-r.txt http://127.0.0.1:5178/api/rider/board
+curl -b /tmp/dsh-r.txt -X POST http://127.0.0.1:5178/api/rider/tasks/1/claim
+curl -b /tmp/dsh-r.txt -X POST http://127.0.0.1:5178/api/rider/tasks/1/pickup
+curl -b /tmp/dsh-r.txt -X POST http://127.0.0.1:5178/api/rider/tasks/1/arrive \
+  -H 'Content-Type: application/json' -d '{"stationId":"xh-z1"}'
+```
+
+| code | HTTP | 触发 |
+|---|---|---|
+| `RIDER_SESSION_REQUIRED` / `RIDER_UNKNOWN` | 401 | 没有可信骑手身份 / 骑手不存在 |
+| `TASK_NOT_FOUND` | 404 | 任务编号不存在 |
+| `TASK_TAKEN` | 409 | 已被别的骑手抢走 |
+| `TASK_NOT_CLAIMABLE` / `TASK_NOT_PICKABLE` / `TASK_NOT_ARRIVABLE` / `TASK_NOT_DELIVERABLE` | 409 | 前置状态不对 |
+| `NOT_YOUR_TASK` / `NOT_YOUR_STATION` / `NOT_YOUR_SITE` | 403 | 不是你的任务 / 中转站 / 校区 |
+| `SAME_RIDER_RELAY` | 409 | 同一人想接同一单的两段 |
+| `STATION_NOT_FOUND` / `STATION_NOT_IN_SITE` | 404 / 409 | 中转站不存在 / 不在订单所在校区 |
+
 ## 错误响应
 
 对外统一是 `{ "error": { "code": "...", "message": "...", "details": {...} } }`：
@@ -448,6 +538,9 @@ pending_payment ──支付成功──> pending_acceptance ──接单──>
 | `DEMO_DISABLED` | 403 | 演示模式未开启，写接口不对外 |
 | `MERCHANT_SESSION_REQUIRED` / `MERCHANT_UNKNOWN` | 401 | 没有可信商家身份 / 员工不存在 |
 | `ORDER_NOT_PAID` / `ORDER_NOT_ACCEPTED` / `ORDER_STATE_CONFLICT` | 409 | 未支付不能接单、未接单不能出餐、状态不允许该操作 |
+| `RIDER_SESSION_REQUIRED` / `RIDER_UNKNOWN` | 401 | 没有可信骑手身份 / 骑手不存在 |
+| `TASK_TAKEN` / `TASK_NOT_*` / `SAME_RIDER_RELAY` / `STATION_NOT_IN_SITE` | 409 | 抢单冲突、前置状态不对、两段同一人、中转站不在本校区 |
+| `NOT_YOUR_TASK` / `NOT_YOUR_STATION` / `NOT_YOUR_SITE` | 403 | 任务、中转站、校区都不属于当前骑手 |
 | `ORIGIN_NOT_ALLOWED` | 403 | 跨域来源不在允许列表 |
 | `BUILDING_SITE_MISMATCH` | 409 | 楼栋不属于该校区 |
 | `SHOP_SITE_MISMATCH` | 409 | 门店不属于该校区 |
@@ -488,10 +581,12 @@ server/
   migrations/005_payments.sql   支付尝试与有效成功流水
   migrations/006_single_active_attempt.sql 同一订单最多一条「确认中」尝试
   migrations/007_merchant_queue.sql 商家员工、商家会话、preparing/ready、订单备注与操作台账
+  migrations/008_rider_delivery.sql 站点 / 骑手 / 骑手会话 / 配送任务 / 履约事件
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
   seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   seed/003_students.sql         两个本地测试学生
   seed/004_merchant_staff.sql   两店三名本地测试店员
+  seed/005_delivery.sql         三个中转站、四名本地测试骑手
   src/config.ts                 环境变量与路径
   src/mode.ts                   运行模式的唯一判定处（默认 / 演示 / 生产）
   src/db.ts                     PGlite / pg 双驱动的同一条接口
@@ -500,9 +595,9 @@ server/
   src/preflight.ts              启动前检查（连接 + 迁移版本，只读）
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
-  public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 演示控制台
-  tests/integration.test.ts     接口级（424 项，含三种模式、报价、会话、订单、支付与商家接单）
-  tests/page.mjs                页面级（221 项，CDP 真点击，多浏览器上下文）
+  public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 演示控制台
+  tests/integration.test.ts     接口级（560 项，含三种模式、报价、订单、支付、商家接单、骑手履约与角色可见范围）
+  tests/page.mjs                页面级（259 项，CDP 真点击，多浏览器上下文）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```

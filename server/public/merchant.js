@@ -23,10 +23,15 @@
 
   var $ = UI.$, esc = UI.esc, money = Api.money;
 
+  /* 前三段是商家自己的动作，第四段是「已出餐、正在送到学生手上」——
+     骑手接单、取餐、入站、二段接力都落在这里，商家只需要一个汇总状态。 */
+  /* 四段按钮在 390 宽下每个只有 ~84px，第三段用「待取」而不是「已出餐待取」，
+     否则会和右边的计数挤在一起；卡片与头部仍写全称。 */
   var SEGS = [
     ['pending_acceptance', '待接单', 'tag--signal'],
     ['preparing', '制作中', 'tag--warn'],
-    ['ready', '已出餐待取', 'tag--jade']
+    ['ready', '待取', 'tag--jade'],
+    ['delivering', '配送中', 'tag--jade']
   ];
   var SEG_LABEL = {};
   SEGS.forEach(function (s) { SEG_LABEL[s[0]] = s[1]; });
@@ -156,7 +161,8 @@
         ' · ' + role + '</span></h1>' +
       '<div class="sub"><span>待接 ' + (c.pending_acceptance || 0) + '</span><span class="dot2">·</span>' +
         '<span>制作中 ' + (c.preparing || 0) + '</span><span class="dot2">·</span>' +
-        '<span>已出餐 ' + (c.ready || 0) + '</span></div>' +
+        '<span>待取 ' + (c.ready || 0) + '</span><span class="dot2">·</span>' +
+        '<span>配送中 ' + (c.delivering || 0) + '</span></div>' +
       '</div>';
   }
 
@@ -169,6 +175,13 @@
     }).join('') + '</div>';
   }
 
+  /* 卡片上的状态词只来自服务端的汇总：商家不需要知道餐在中转站、
+     是第几段、哪位骑手在送 —— 那些信息只会让卡片变得难读。 */
+  var CARD_LABEL = {
+    pending_acceptance: '待接单', preparing: '制作中', ready: '已出餐待取',
+    delivering: '配送中'
+  };
+
   function cardHTML(o) {
     var eventLabel = o.events && o.events.length
       ? o.events.map(function (e) {
@@ -176,13 +189,15 @@
         }).join(' · ')
       : '';
     var qty = (o.items || []).reduce(function (a, i) { return a + i.qty; }, 0);
+    var delivering = o.status === 'delivering';
 
     return '<article class="mq" id="mq-' + esc(o.no) + '" data-no="' + esc(o.no) +
         '" data-status="' + esc(o.status) + '">' +
       '<div class="top"><span class="no">' + esc(o.no) + '</span>' +
         '<span class="tag ' + (o.status === 'pending_acceptance' ? 'tag--signal'
           : o.status === 'preparing' ? 'tag--warn' : 'tag--jade') + '">' +
-        esc(SEG_LABEL[o.status] || o.status) + '</span>' +
+        esc(delivering ? ((o.delivery && o.delivery.label) || '配送中')
+          : (CARD_LABEL[o.status] || o.status)) + '</span>' +
         '<span class="at">' + esc(dayClock(o.createdAt)) + ' 下单</span></div>' +
       '<div class="items">' + (o.items || []).map(function (i) {
         return '<div class="li"><span class="n">' + esc(i.name) +
@@ -198,9 +213,13 @@
           : o.status === 'preparing'
             ? '<button class="btn btn--sm btn--ink" id="serve-' + esc(o.no) + '"' +
               (S.busy ? ' disabled' : '') + ' onclick="doMove(\'' + esc(o.no) + '\',\'serve\')">已出餐</button>'
-            : '<span class="small muted">等待取餐</span>') +
+            : delivering
+              ? '<span class="small muted" id="rd-state-' + esc(o.no) + '">等待送达</span>'
+              : '<span class="small muted">等待骑手接单</span>') +
       '</div>' +
-      (eventLabel ? '<div class="evt" id="evt-' + esc(o.no) + '">' + eventLabel + '</div>' : '') +
+      (eventLabel
+        ? '<div class="evt" id="evt-' + esc(o.no) + '">' + eventLabel + '</div>'
+        : '') +
       '</article>';
   }
 

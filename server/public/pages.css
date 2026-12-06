@@ -248,10 +248,12 @@ body.console-body{margin:0;background:var(--page);color:var(--ink-1);font-size:1
 .mq-head .sub{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:11.5px;color:var(--ink-3);flex-wrap:wrap}
 .mq-head .dot2{color:var(--border-2)}
 
-.seg{height:40px;padding:3px;display:grid;grid-template-columns:repeat(3,1fr);gap:3px;
+/* 分段按钮的列数跟着按钮走：#21 是三段（待接单/制作中/已出餐待取），
+   #24 加了「配送中」变四段，写死 repeat(3,1fr) 就会挤成一坨。 */
+.seg{height:40px;padding:3px;display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:3px;
   background:var(--inset);border:1px solid var(--border);border-radius:11px;margin-top:12px}
-.seg button{border-radius:9px;font-size:12.5px;font-weight:600;color:var(--ink-2);
-  display:flex;align-items:center;justify-content:center;gap:5px}
+.seg button{border-radius:9px;font-size:12px;font-weight:600;color:var(--ink-2);
+  display:flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap}
 .seg button b{font-family:var(--mono);font-size:11.5px;color:var(--ink-3);font-weight:500}
 .seg button.on{background:var(--ink-1);color:var(--on-ink);box-shadow:var(--shadow)}
 .seg button.on b{color:rgba(var(--light-rgb),.75)}
@@ -300,3 +302,42 @@ body.console-body{margin:0;background:var(--page);color:var(--ink-1);font-size:1
 .step.done b{color:var(--ink-1)}
 .step span{font-size:11px;color:var(--ink-3);font-family:var(--mono);text-align:right}
 .step.cur b{color:var(--jade)}
+
+/* ---------- 骑手任务板（Issue #24） ----------
+   一段 / 二段用票据卡的同一套语言：段次标签、取送点、虚线撕口、底部操作。
+   取送点画成一条竖线（上取下送），骑手一眼看得出方向。 */
+.rd-head{padding:2px 0 0}
+.rd-head h1{font-size:19px;font-weight:800;letter-spacing:-.02em;line-height:1.25}
+.rd-head h1 span{font-size:12px;font-weight:500;color:var(--ink-3);margin-left:6px}
+.rd-head .sub{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:11.5px;
+  color:var(--ink-3);flex-wrap:wrap}
+.rd-head .dot2{color:var(--border-2)}
+
+.rd{background:var(--bg);border:1px solid var(--border);border-radius:16px;box-shadow:var(--shadow);
+  margin-top:11px;overflow:hidden}
+.rd .top{display:flex;align-items:center;gap:7px;padding:12px 15px 0}
+.rd .no{font-family:var(--mono);font-size:12.5px;font-weight:600}
+.rd .at{margin-left:auto;font-size:11px;color:var(--ink-3);font-family:var(--mono)}
+.rd .route{padding:10px 15px 0}
+.rd .pt{display:flex;align-items:baseline;gap:8px;font-size:13.5px}
+.rd .pt b{font-weight:650}
+.rd .pt span{font-size:11px;color:var(--ink-3);margin-left:auto}
+.rd .pt i{width:7px;height:7px;border-radius:50%;flex:none;display:inline-block}
+.rd .pt i.from{background:var(--accent)}
+.rd .pt i.to{background:var(--jade)}
+.rd .ln{width:1px;height:14px;background:var(--border-2);margin:3px 0 3px 3px}
+.rd .note{margin:8px 15px 0;padding:7px 9px;background:var(--amber-soft);border-radius:8px;
+  font-size:11.5px;color:#6B4710;line-height:1.45}
+.rd .note b{color:var(--amber);font-size:11px;font-weight:700;margin-right:5px}
+.rd .status{margin:10px 15px 0;padding-top:9px;border-top:1px dashed var(--border-2);
+  font-size:11.5px;color:var(--ink-3);line-height:1.5}
+.rd .acts{display:flex;gap:8px;padding:10px 15px 12px}
+.rd .acts .btn{flex:1;--h:40px;padding:0 10px;font-size:12.5px;border-radius:9px}
+
+.rd-picks{width:100%;display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.rd-picks-st{font-size:11px;color:var(--ink-3);letter-spacing:.02em}
+.rd-picks .btn{width:100%}
+
+/* 送达是个「完成」信号：用青，不用品牌红。
+   订单还没有完成时红色代表「正在发生」，完成后换成青，扫一眼就知道收尾了。 */
+.order-hero[data-public="delivered"] .st{color:var(--jade)}
