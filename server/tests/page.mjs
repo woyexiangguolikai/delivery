@@ -874,7 +874,10 @@ try {
     const r = await browserCdp.send('Runtime.evaluate',
       { expression: expr, returnByValue: true, awaitPromise: true }, sid);
     if (r.exceptionDetails) {
-      throw new Error('上下文执行出错: ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+      const desc = r.exceptionDetails.exception?.description || r.exceptionDetails.text || '';
+      /* 表达式本身写坏（引号没闭合等）时，报错行号指向的是调用点，看不出坏在哪。
+         这里把出错的表达式原样带出来，省掉再翻一遍文件。 */
+      throw new Error('上下文执行出错: ' + desc + '\n  表达式: ' + expr);
     }
     return r.result.value;
   }
@@ -1267,7 +1270,7 @@ try {
     await waitIn(sidM, `!!document.querySelector('#mq-${noM}')`),
     String(await evalIn(sidM, 'document.body.innerText')).slice(0, 200));
   eq('14.17 卡片上的阶段是待接单', 'pending_acceptance', await evalIn(sidM,
-    `(document.querySelector('#mq-${noM}')||{}).dataset.status || ''`));
+    `((document.querySelector('#mq-${noM}')||{}).dataset||{}).status || ''`));
   const merchantCard = await evalIn(sidM,
     `(()=>{var e=document.querySelector('#mq-${noM}');return e?e.innerText:''})()`);
   check('14.18 卡片写清菜品、规格与数量',
@@ -1639,6 +1642,303 @@ try {
     ['xh-z1'], [await evalIn(sidR1, "(document.querySelector('#rd-head')||{}).dataset.station || ''")]);
 
   check('15.37 第十五节跑完后无未捕获的页面异常',
+    pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
+  /* ============ 十六、薪酬：页面上的三组业务 ============
+   *
+   * 配送本身的页面验收在第十五节；这一段只验薪酬页面上的三组业务：
+   *   1) 两笔接力单交换分工 + 一笔直送的计件单价
+   *   2) 跨年归期（12-31 一段 / 次年 1-1 二段）
+   *   3) 分次发薪、重复凭证、结清与重启
+   * 为了让「按完成时间归期」是库里真的发生的事，完成时间用演示接口挪到指定月份。
+   */
+
+  console.log('\n十六、薪酬：计件、跨年归期与分次发薪');
+
+  const sidPay = await newContextPage(WEB + '/payroll.html');
+  const sidPayRider = await newContextPage(WEB + '/payroll.html');
+  const sidPayZ2 = await newContextPage(WEB + '/payroll.html');
+  const sidR4 = await newContextPage(WEB + '/rider.html');   // 第二位兼职（小林）
+
+  async function riderSessionIn(sid, riderId) {
+    const r = await evalIn(sid, `fetch(${JSON.stringify(API_BASE)}+'/api/rider/session',{method:'POST',`
+      + `credentials:'include',headers:{'Content-Type':'application/json'},`
+      + `body:JSON.stringify({riderId:${JSON.stringify(riderId)}})}).then(x=>x.status)`);
+    return r;
+  }
+  await riderSessionIn(sidR4, 'rider-e');
+
+  /* 用接口把一单推到「已送达」：先下单支付，商家接单出餐，两名骑手接力 */
+  async function relayOrderViaApi(tag, firstSid, secondSid) {
+    const payloadNo = await evalIn(sidA, `fetch(${JSON.stringify(API_BASE)}+'/api/orders',{method:'POST',`
+      + `credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({`
+      + `siteId:'xh',buildingId:'xh-b7',shopId:'xh-xiang',items:[{dishId:'xh-xiang-beef',qty:1}],`
+      + `clientToken:${JSON.stringify('tok-16-' + tag)},`
+      + `expected:{totalCents:2500,subtotalCents:2600,packingCents:200,deliveryCents:0,`
+      + `discountCents:300,items:[{dishId:'xh-xiang-beef',unitPriceCents:2600}]}})})`
+      + `.then(async r=>({s:r.status,b:await r.json()}))`);
+    const no = payloadNo.b.order.no;
+    await evalIn(sidA, `fetch(${JSON.stringify(API_BASE)}+'/api/orders/${no}/pay',{method:'POST',`
+      + `credentials:'include',headers:{'Content-Type':'application/json'},`
+      + `body:JSON.stringify({clientToken:${JSON.stringify('pay-16-' + tag)}})})`);
+    await evalIn(sidM, `fetch(${JSON.stringify(API_BASE)}+'/api/merchant/orders/${no}/accept',`
+      + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:'{}'})`);
+    await evalIn(sidM, `fetch(${JSON.stringify(API_BASE)}+'/api/merchant/orders/${no}/serve',`
+      + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:'{}'})`);
+
+    const taskOf = (sid) => evalIn(sid, `fetch(${JSON.stringify(API_BASE)}+'/api/rider/board',`
+      + `{credentials:'include'}).then(r=>r.json()).then(j=>{var t=[...j.open,...j.mine]`
+      + `.find(x=>x.order.no===${JSON.stringify(no)});return t?t.id:0})`);
+
+    const t1 = await taskOf(firstSid);
+    for (const act of ['claim', 'pickup']) {
+      await evalIn(firstSid, `fetch(${JSON.stringify(API_BASE)}+'/api/rider/tasks/${t1}/${act}',`
+        + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:'{}'})`);
+    }
+    await evalIn(firstSid, `fetch(${JSON.stringify(API_BASE)}+'/api/rider/tasks/${t1}/arrive',`
+      + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},`
+      + `body:JSON.stringify({stationId:'xh-z1'})})`);
+    const t2 = await taskOf(secondSid);
+    for (const act of ['claim', 'pickup', 'deliver']) {
+      await evalIn(secondSid, `fetch(${JSON.stringify(API_BASE)}+'/api/rider/tasks/${t2}/${act}',`
+        + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:'{}'})`);
+    }
+    return no;
+  }
+
+  async function directOrderViaApi(tag, sid) {
+    const created = await evalIn(sidA, `fetch(${JSON.stringify(API_BASE)}+'/api/orders',{method:'POST',`
+      + `credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({`
+      + `siteId:'xh',buildingId:'xh-b7',shopId:'xh-xiang',items:[{dishId:'xh-xiang-beef',qty:1}],`
+      + `clientToken:${JSON.stringify('tok-16d-' + tag)},`
+      + `expected:{totalCents:2500,subtotalCents:2600,packingCents:200,deliveryCents:0,`
+      + `discountCents:300,items:[{dishId:'xh-xiang-beef',unitPriceCents:2600}]}})})`
+      + `.then(async r=>({s:r.status,b:await r.json()}))`);
+    const no = created.b.order.no;
+    await evalIn(sidA, `fetch(${JSON.stringify(API_BASE)}+'/api/orders/${no}/pay',{method:'POST',`
+      + `credentials:'include',headers:{'Content-Type':'application/json'},`
+      + `body:JSON.stringify({clientToken:${JSON.stringify('pay-16d-' + tag)}})})`);
+    await evalIn(sidM, `fetch(${JSON.stringify(API_BASE)}+'/api/merchant/orders/${no}/accept',`
+      + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:'{}'})`);
+    await evalIn(sidM, `fetch(${JSON.stringify(API_BASE)}+'/api/merchant/orders/${no}/serve',`
+      + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:'{}'})`);
+    const t = await evalIn(sid, `fetch(${JSON.stringify(API_BASE)}+'/api/rider/board',`
+      + `{credentials:'include'}).then(r=>r.json()).then(j=>{var x=[...j.open,...j.mine]`
+      + `.find(y=>y.order.no===${JSON.stringify(no)});return x?x.id:0})`);
+    for (const act of ['claim', 'pickup', 'deliver']) {
+      await evalIn(sid, `fetch(${JSON.stringify(API_BASE)}+'/api/rider/tasks/${t}/${act}',`
+        + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:'{}'})`);
+    }
+    return no;
+  }
+
+  const shiftAt = (no, segment, at) => evalIn(sidA,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/demo/payroll/shift-completion',{method:'POST',`
+    + `headers:{'Content-Type':'application/json'},body:JSON.stringify({orderNo:${JSON.stringify(no)},`
+    + `segment:${segment},at:${JSON.stringify(at)}})}).then(r=>r.status)`);
+
+  /* 五月：两笔接力交换分工 + 一笔直送（避开第十五节已经落在 12 月的数据） */
+  const SWAP = '2027-05';
+  const noS1 = await relayOrderViaApi('s1', sidR1, sidR2);   // A 一段 / B 二段
+  const noS2 = await relayOrderViaApi('s2', sidR2, sidR1);   // B 一段 / A 二段
+  const noS3 = await directOrderViaApi('d1', sidR4);         // 小林直送
+  eq('16.1 五月两笔接力与一笔直送都已送达',
+    ['delivered', 'delivered', 'delivered'],
+    await Promise.all([noS1, noS2, noS3].map((no) => evalIn(sidA,
+      `fetch(${JSON.stringify(API_BASE)}+'/api/orders/${no}',{credentials:'include'})`
+      + `.then(r=>r.json()).then(j=>j.order.publicStatus)`))));
+  await shiftAt(noS1, 1, '2027-05-10T18:00:00+08:00');
+  await shiftAt(noS1, 2, '2027-05-10T19:00:00+08:00');
+  await shiftAt(noS2, 1, '2027-05-11T18:00:00+08:00');
+  await shiftAt(noS2, 2, '2027-05-11T19:00:00+08:00');
+  await shiftAt(noS3, 1, '2027-05-12T12:00:00+08:00');
+
+  /* 站长登录薪酬页 */
+  await gotoIn(sidPay, WEB + '/payroll.html');
+  check('16.2 薪酬页先要求可信身份',
+    await waitIn(sidPay, "!!document.querySelector('#pay-no-session')"),
+    String(await evalIn(sidPay, 'location.href')));
+  await clickIn(sidPay, '#pay-pick-mgr-mgr-z1');
+  check('16.3 站长进入本站薪资',
+    await waitIn(sidPay, "!!document.querySelector('#pay-station')"),
+    String(await evalIn(sidPay, "(document.querySelector('#page')||{}).innerText || ''")).slice(0, 200));
+  eq('16.4 站点与站长显示正确', ['xh-z1', 'mgr-z1'], [
+    await evalIn(sidPay, "(document.querySelector('#pay-station')||{}).dataset.station || ''"),
+    await evalIn(sidPay, "(document.querySelector('#pay-station')||{}).dataset.manager || ''")
+  ]);
+
+  /* 期间切换是纯点击：页面本来就有上/下个月按钮，测试不去改状态。
+     sid 可传：站长页与骑手页各有一个浏览器上下文，同一个函数两边都能用。 */
+  const payPeriodShift = async (target, sid = sidPay) => {
+    for (let i = 0; i < 30; i++) {
+      const now = await evalIn(sid, "(document.querySelector('#pay-period')||{}).innerText || ''");
+      if (now === target) return true;
+      await clickIn(sid, now < target ? '#pay-next' : '#pay-prev');
+      await sleep(260);
+    }
+    return false;
+  };
+  check('16.5 能切到 2027-05', await payPeriodShift(SWAP), SWAP);
+
+  const riderRowText = (id) => evalIn(sidPay,
+    `(()=>{var e=document.querySelector('#pay-rider-${id}');return e?e.innerText:''})()`);
+  const aRow = await riderRowText('rider-a');
+  check('16.6 兼职 A 五月应付 ¥5.00（一段 2 + 二段 3）',
+    aRow.includes('¥5.00'), aRow.replace(/\n/g, ' | '));
+  const bRow = await riderRowText('rider-b');
+  check('16.7 全职 B 五月应付 ¥4,500.00', bRow.includes('¥4,500.00'), bRow.replace(/\n/g, ' | '));
+  const eRow = await riderRowText('rider-e');
+  check('16.8 兼职小林的直送单独一笔 ¥4.00', eRow.includes('¥4.00'), eRow.replace(/\n/g, ' | '));
+  await shotIn(sidPay, '41-payroll-station.png');
+
+  /* A 的明细：两行、单价与订单号都在 */
+  await clickIn(sidPay, '#pay-rider-rider-a');
+  await waitIn(sidPay, "!!document.querySelector('#pay-detail')");
+  const aLines = await evalIn(sidPay, "(document.querySelector('#pay-lines')||{}).innerText || ''");
+  check('16.9 明细两行分别是一段与二段',
+    aLines.includes('一段') && aLines.includes('二段'), aLines.replace(/\n/g, ' | '));
+  check('16.10 明细写出单价 2 元与 3 元',
+    aLines.includes('¥2.00') && aLines.includes('¥3.00'), aLines.replace(/\n/g, ' | '));
+  check('16.11 明细能追到订单号',
+    aLines.includes(noS1) && aLines.includes(noS2), aLines.replace(/\n/g, ' | '));
+  check('16.12 明细写出完成时间（五月）',
+    /05-1[01]/.test(aLines), aLines.replace(/\n/g, ' | '));
+  await shotIn(sidPay, '42-payroll-detail.png');
+
+  /* ---- 分次发薪：2 元 → 重复凭证 → 3 元结清 ---- */
+  const typeInto = async (sel, value) => {
+    await evalIn(sidPay, `(()=>{var e=document.querySelector(${JSON.stringify(sel)});`
+      + `if(e){e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));}})()`);
+    await clickIn(sidPay, sel);
+    await browserCdp.send('Input.insertText', { text: value }, sidPay);
+    await sleep(150);
+  };
+  await typeInto('#pay-amount', '2');
+  await typeInto('#pay-voucher', 'PV-1605-001');
+  await clickIn(sidPay, '#pay-submit');
+  check('16.13 登记 2 元后待付变成 ¥3.00',
+    await waitIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText === '¥3.00'"),
+    await evalIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText || ''"));
+  check('16.14 实付列表里出现这张凭证',
+    (await evalIn(sidPay, "(document.querySelector('#pay-payouts')||{}).innerText || ''")).includes('PV-1605-001'));
+  await shotIn(sidPay, '43-payroll-partial.png');
+
+  /* 同一张凭证再提交：不新增、余额不变 */
+  const beforeDup = await evalIn(sidPay, "document.querySelector('#pay-payouts').children.length");
+  await typeInto('#pay-amount', '2');
+  await typeInto('#pay-voucher', 'PV-1605-001');
+  await clickIn(sidPay, '#pay-submit');
+  await sleep(900);
+  eq('16.15 重复凭证后余额仍是 ¥3.00', '¥3.00',
+    await evalIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText || ''"));
+  eq('16.16 重复凭证没有新增实付记录', beforeDup,
+    await evalIn(sidPay, "document.querySelector('#pay-payouts').children.length"));
+  check('16.17 页面提示这张凭证已登记过',
+    (await evalIn(sidPay, "(document.querySelector('#toast')||{}).innerText || ''")).includes('凭证'),
+    await evalIn(sidPay, "(document.querySelector('#toast')||{}).innerText || ''"));
+
+  /* 再登记 3 元：结清 */
+  await typeInto('#pay-amount', '3');
+  await typeInto('#pay-voucher', 'PV-1605-002');
+  await clickIn(sidPay, '#pay-submit');
+  check('16.18 再登记 3 元后结清',
+    await waitIn(sidPay, "!!document.querySelector('#pay-cleared')"),
+    await evalIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText || ''"));
+  eq('16.19 结清后待付 0', '¥0.00',
+    await evalIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText || ''"));
+  check('16.20 结清后不再显示登记表单', await evalIn(sidPay, "!document.querySelector('#pay-form')"));
+
+  /* 全职月薪分两次结清 */
+  await clickIn(sidPay, '#pay-rider-rider-b');
+  await waitIn(sidPay, "document.querySelector('#pay-detail').dataset.rider === 'rider-b'");
+  check('16.21 全职显示工作量', (await evalIn(sidPay,
+    "(document.querySelector('#pay-workload')||{}).innerText || ''")).includes('一段 1'),
+    await evalIn(sidPay, "(document.querySelector('#pay-workload')||{}).innerText || ''"));
+  await typeInto('#pay-amount', '2000');
+  await typeInto('#pay-voucher', 'PV-1605-101');
+  await clickIn(sidPay, '#pay-submit');
+  check('16.22 先发 2,000 元，待付 2,500 元',
+    await waitIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText === '¥2,500.00'"),
+    await evalIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText || ''"));
+  await typeInto('#pay-amount', '2500');
+  await typeInto('#pay-voucher', 'PV-1605-102');
+  await clickIn(sidPay, '#pay-submit');
+  check('16.23 再发 2,500 元结清月薪',
+    await waitIn(sidPay, "!!document.querySelector('#pay-cleared')"),
+    await evalIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText || ''"));
+
+  /* ---- 跨年归期：12-31 一段 / 次年 1-1 二段 ---- */
+  const noNY = await relayOrderViaApi('ny', sidR1, sidR4);    // A 一段 · 小林 二段
+  await shiftAt(noNY, 1, '2027-12-31T22:30:00+08:00');
+  await shiftAt(noNY, 2, '2028-01-01T00:30:00+08:00');
+
+  check('16.24 切到 2027-12', await payPeriodShift('2027-12'));
+  const aDec = await riderRowText('rider-a');
+  check('16.25 十二月只有 12-31 那一段 ¥2.00', aDec.includes('¥2.00'), aDec.replace(/\n/g, ' | '));
+  await clickIn(sidPay, '#pay-rider-rider-a');
+  await waitIn(sidPay, "document.querySelector('#pay-detail').dataset.period === '2027-12'");
+  const decLines = await evalIn(sidPay, "(document.querySelector('#pay-lines')||{}).innerText || ''");
+  check('16.26 十二月的明细只有一段、时间是 12-31',
+    decLines.includes('一段') && decLines.includes('12-31'), decLines.replace(/\n/g, ' | '));
+
+  check('16.27 切到 2028-01', await payPeriodShift('2028-01'));
+  const eJan = await riderRowText('rider-e');
+  check('16.28 一月出现二段 ¥3.00（跨年后归到一月）', eJan.includes('¥3.00'), eJan.replace(/\n/g, ' | '));
+  await clickIn(sidPay, '#pay-rider-rider-e');
+  await waitIn(sidPay, "document.querySelector('#pay-detail').dataset.period === '2028-01'");
+  const janLines = await evalIn(sidPay, "(document.querySelector('#pay-lines')||{}).innerText || ''");
+  check('16.29 一月的明细是二段、时间是 01-01',
+    janLines.includes('二段') && janLines.includes('01-01'), janLines.replace(/\n/g, ' | '));
+  await shotIn(sidPay, '44-payroll-crossyear.png');
+
+  /* 重启服务：应付、实付、余额、原始凭证都在 */
+  await payPeriodShift('2027-05');
+  const beforeRestart = {
+    balance: await evalIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText || ''"),
+    vouchers: await evalIn(sidPay, "(document.querySelector('#pay-payouts')||{}).innerText || ''")
+  };
+  await stopApi();
+  await startApi();
+  await gotoIn(sidPay, WEB + '/payroll.html');
+  await waitIn(sidPay, "!!document.querySelector('#pay-station')", 10000);
+  await payPeriodShift('2027-05');
+  await clickIn(sidPay, '#pay-rider-rider-a');
+  check('16.30 重启后回到五月仍是结清', await waitIn(sidPay,
+    "!!document.querySelector('#pay-cleared')"),
+    await evalIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText || ''"));
+  check('16.31 重启后两张凭证都还在',
+    (await evalIn(sidPay, "(document.querySelector('#pay-payouts')||{}).innerText || ''"))
+      .includes('PV-1605-001') &&
+    (await evalIn(sidPay, "(document.querySelector('#pay-payouts')||{}).innerText || ''"))
+      .includes('PV-1605-002'));
+
+  /* ---- 骑手视角：只看自己，没有登记入口 ---- */
+  await riderSessionIn(sidPayRider, 'rider-a');
+  await gotoIn(sidPayRider, WEB + '/payroll.html');
+  await waitIn(sidPayRider, "!!document.querySelector('#pay-detail')", 10000);
+  eq('16.32 骑手页只显示自己的账', 'rider-a',
+    await evalIn(sidPayRider, "(document.querySelector('#pay-detail')||{}).dataset.rider || ''"));
+  check('16.33 骑手看不到站点总览', await evalIn(sidPayRider, "!document.querySelector('#pay-station')"));
+  check('16.34 骑手没有登记实付的入口',
+    await evalIn(sidPayRider, "!document.querySelector('#pay-form') && !document.querySelector('#pay-submit')"));
+  /* 骑手页默认落在当月，要自己翻到五月才看得到那两笔 —— 顺带证明骑手也能切期间 */
+  check('16.35 骑手能翻到五月自己的账', await payPeriodShift(SWAP, sidPayRider), SWAP);
+  check('16.36 骑手能看见自己的实付凭证',
+    (await evalIn(sidPayRider, "(document.querySelector('#pay-payouts')||{}).innerText || ''"))
+      .includes('PV-1605-001'));
+  await shotIn(sidPayRider, '45-payroll-rider.png');
+
+  /* ---- 别的站长：只看得到本站的人 ---- */
+  await gotoIn(sidPayZ2, WEB + '/payroll.html');
+  await waitIn(sidPayZ2, "!!document.querySelector('#pay-pick-mgr-mgr-z2')");
+  await clickIn(sidPayZ2, '#pay-pick-mgr-mgr-z2');
+  await waitIn(sidPayZ2, "!!document.querySelector('#pay-station')");
+  eq('16.37 南门站站长看到的是自己站点', 'xh-z2',
+    await evalIn(sidPayZ2, "(document.querySelector('#pay-station')||{}).dataset.station || ''"));
+  check('16.38 东门站的人不在他的名单里',
+    await evalIn(sidPayZ2, "!document.querySelector('#pay-rider-rider-a') && !document.querySelector('#pay-rider-rider-b')"));
+
+  check('16.39 第十六节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */

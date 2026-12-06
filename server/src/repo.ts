@@ -1410,6 +1410,482 @@ export async function deliverTask(db: Db, rider: RiderInfo, taskId: number): Pro
   });
 }
 
+/* ---------------- 骑手薪酬 ----------------
+ *
+ * 应付不落台账，而是「#24 的履约记录 × 当时生效的单价」算出来的：
+ *   delivery_tasks 里每一段完成就有 rider / segment / mode / completed_at，
+ *   这就是计件的唯一事实来源。所以重复核算、重复送达都不会多出一笔。
+ *
+ * 期间一律按北京时间（+08:00）取完成时间的年月 —— 12 月 31 日 23:59 与
+ * 1 月 1 日 00:01 分属两个月，这条只在 periodOf() 里实现一次。
+ */
+
+export type PayrollPeriod = string;   // 'YYYY-MM'
+
+/** 北京时间的年月 */
+export function periodOf(at: string | Date): PayrollPeriod {
+  const d = at instanceof Date ? at : new Date(at);
+  return new Date(d.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 7);
+}
+
+/** 北京时间的日期（用于取「当天生效」的单价） */
+function beijingDay(at: string | Date): string {
+  const d = at instanceof Date ? at : new Date(at);
+  return new Date(d.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+export type PayRateKind = 'direct' | 'seg1' | 'seg2' | 'monthly';
+
+export interface PayRate {
+  id: string; kind: PayRateKind; amountCents: number; effectiveFrom: string; note: string;
+}
+
+export async function listPayRates(db: Db | Tx): Promise<PayRate[]> {
+  const rows = await db.query(
+    `select id, kind, amount_cents, effective_from, note
+       from pay_rates order by kind, effective_from`);
+  /* date 列在 PGlite 与 pg 两种驱动下回来的是 Date 或 'YYYY-MM-DD' 字符串，
+     统一成北京口径的日期字符串，别让 String(Date) 变成 'Fri Jan 01 …'。 */
+  const asDay = (v: any): string => {
+    if (v instanceof Date) return new Date(v.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    return String(v).slice(0, 10);
+  };
+  return rows.map((r: any) => ({
+    id: r.id, kind: r.kind, amountCents: Number(r.amount_cents),
+    effectiveFrom: asDay(r.effective_from), note: r.note
+  }));
+}
+
+/** 取「这一天生效」的那一版单价：生效日 <= 当天里最晚的一条 */
+function rateAt(rates: PayRate[], kind: PayRateKind, day: string): PayRate | null {
+  let picked: PayRate | null = null;
+  for (const r of rates) {
+    if (r.kind !== kind) continue;
+    if (r.effectiveFrom <= day && (!picked || r.effectiveFrom > picked.effectiveFrom)) picked = r;
+  }
+  return picked;
+}
+
+const PIECE_LABEL: Record<'direct' | 'seg1' | 'seg2', string> = {
+  direct: '直送', seg1: '一段', seg2: '二段'
+};
+
+export interface PayrollLine {
+  kind: 'direct' | 'seg1' | 'seg2' | 'monthly';
+  label: string;
+  orderNo: string | null;
+  segment: 1 | 2 | null;
+  completedAt: string | null;
+  /** 这一笔用的是哪一条单价（能追到版本与生效日） */
+  rateId: string;
+  rateEffectiveFrom: string;
+  unitCents: number;
+  amountCents: number;
+  period: PayrollPeriod;
+}
+
+export interface PayrollWorkload {
+  direct: number; seg1: number; seg2: number;
+}
+
+export interface PayrollPayout {
+  id: number;
+  amountCents: number;
+  paidAt: string;
+  handlerId: string;
+  handlerName: string;
+  stationId: string;
+  voucherNo: string;
+  note: string;
+}
+
+export interface PayrollDetail {
+  rider: { id: string; name: string; employment: Employment; stationId: string; stationName: string };
+  period: PayrollPeriod;
+  lines: PayrollLine[];
+  workload: PayrollWorkload;
+  payableCents: number;
+  paidCents: number;
+  balanceCents: number;
+  payouts: PayrollPayout[];
+}
+
+const toPayout = (r: any): PayrollPayout => ({
+  id: Number(r.id),
+  amountCents: Number(r.amount_cents),
+  paidAt: new Date(r.paid_at).toISOString(),
+  handlerId: r.handler_id,
+  handlerName: r.handler_name,
+  stationId: r.station_id,
+  voucherNo: r.voucher_no,
+  note: r.note || ''
+});
+
+/** 对外：没有这个骑手时的统一错误（站点明细接口先查归属再查明细） */
+export function notFoundRider(riderId: string): ApiError {
+  return notFound('RIDER_NOT_FOUND', `没有这个骑手：${riderId}`);
+}
+
+async function riderRow(db: Db | Tx, riderId: string) {
+  const rows = await db.query(
+    `select r.id, r.name, r.employment, r.station_id, st.name as station_name
+       from riders r join stations st on st.id = r.station_id
+      where r.id = $1`, [riderId]);
+  if (!rows[0]) throw notFound('RIDER_NOT_FOUND', `没有这个骑手：${riderId}`);
+  return rows[0];
+}
+
+/** 这个骑手在这个月完成的所有段（按段展开，不合并） */
+async function completedSegments(db: Db | Tx, riderId: string, period: PayrollPeriod) {
+  const rows = await db.query(
+    `select t.order_no, t.segment, t.mode, t.completed_at
+       from delivery_tasks t
+      where t.rider_id = $1 and t.status = 'completed' and t.completed_at is not null
+      order by t.completed_at, t.segment`, [riderId]);
+  return rows.filter((r: any) => periodOf(r.completed_at) === period);
+}
+
+/** 兼职计件：一段 / 二段 / 直送，各按完成当天生效的单价 */
+function pieceLines(
+  segs: any[], rates: PayRate[], period: PayrollPeriod
+): { lines: PayrollLine[]; workload: PayrollWorkload } {
+  const lines: PayrollLine[] = [];
+  const workload: PayrollWorkload = { direct: 0, seg1: 0, seg2: 0 };
+
+  for (const s of segs) {
+    const segment = Number(s.segment) === 2 ? 2 : 1;
+    const kind: 'direct' | 'seg1' | 'seg2' =
+      segment === 2 ? 'seg2' : (s.mode === 'direct' ? 'direct' : 'seg1');
+    workload[kind] += 1;
+
+    const completedAt = new Date(s.completed_at).toISOString();
+    const rate = rateAt(rates, kind, beijingDay(completedAt));
+    if (!rate) {
+      throw conflict('RATE_MISSING', `这一天没有生效的单价：${kind}`,
+        { kind, day: beijingDay(completedAt) });
+    }
+    lines.push({
+      kind, label: PIECE_LABEL[kind],
+      orderNo: s.order_no, segment,
+      completedAt,
+      rateId: rate.id, rateEffectiveFrom: rate.effectiveFrom,
+      unitCents: rate.amountCents, amountCents: rate.amountCents,
+      period
+    });
+  }
+  return { lines, workload };
+}
+
+/**
+ * 某个骑手某个月的账。
+ *
+ * 兼职：每完成一段一行，按段计件。
+ * 全职：每人每月一笔月薪（单价取该月 1 号生效的那一版），
+ *       同月的段数作为工作量记在旁边，不参与金额。
+ * 只有「这个月有完成的段」才会生成月薪那一行 —— 没有履约就没有账，
+ * 避免凭空给不存在的月份造钱。
+ */
+export async function payrollDetail(
+  db: Db | Tx, riderId: string, period: PayrollPeriod
+): Promise<PayrollDetail> {
+  const rider = await riderRow(db, riderId);
+  const rates = await listPayRates(db);
+  const segs = await completedSegments(db, riderId, period);
+  const payouts = (await db.query(
+    `select * from payroll_payouts where rider_id = $1 and period = $2 order by paid_at, id`,
+    [riderId, period])).map(toPayout);
+
+  let lines: PayrollLine[] = [];
+  let workload: PayrollWorkload = { direct: 0, seg1: 0, seg2: 0 };
+
+  if (rider.employment === 'part_time') {
+    ({ lines, workload } = pieceLines(segs, rates, period));
+  } else {
+    for (const s of segs) {
+      const segment = Number(s.segment) === 2 ? 2 : 1;
+      workload[segment === 2 ? 'seg2' : (s.mode === 'direct' ? 'direct' : 'seg1')] += 1;
+    }
+    if (segs.length) {
+      const rate = rateAt(rates, 'monthly', `${period}-01`);
+      if (!rate) {
+        throw conflict('RATE_MISSING', `这个月没有生效的全职月薪单价`, { period });
+      }
+      lines = [{
+        kind: 'monthly', label: '全职月薪',
+        orderNo: null, segment: null, completedAt: null,
+        rateId: rate.id, rateEffectiveFrom: rate.effectiveFrom,
+        unitCents: rate.amountCents, amountCents: rate.amountCents,
+        period
+      }];
+    }
+  }
+
+  const payableCents = lines.reduce((a, l) => a + l.amountCents, 0);
+  const paidCents = payouts.reduce((a, p) => a + p.amountCents, 0);
+
+  return {
+    rider: {
+      id: rider.id, name: rider.name, employment: rider.employment,
+      stationId: rider.station_id, stationName: rider.station_name
+    },
+    period, lines, workload,
+    payableCents, paidCents, balanceCents: payableCents - paidCents,
+    payouts
+  };
+}
+
+/* ---------------- 站长身份 ---------------- */
+
+export interface StationManagerInfo {
+  id: string; name: string; stationId: string; stationName: string;
+  siteId: string; siteName: string;
+}
+
+export type ManagerSessionInfo = StationManagerInfo & { sessionId: string };
+
+const MANAGER_SQL = `
+  select m.id, m.name, m.station_id, st.name as station_name, st.site_id, si.name as site_name
+    from station_managers m
+    join stations st on st.id = m.station_id
+    join sites si on si.id = st.site_id`;
+
+const toManager = (r: any): StationManagerInfo => ({
+  id: r.id, name: r.name, stationId: r.station_id, stationName: r.station_name,
+  siteId: r.site_id, siteName: r.site_name
+});
+
+export async function listStationManagers(db: Db): Promise<StationManagerInfo[]> {
+  return (await db.query(`${MANAGER_SQL} order by st.sort, m.id`)).map(toManager);
+}
+
+export async function createManagerSession(db: Db, managerId: string): Promise<ManagerSessionInfo> {
+  const rows = await db.query(`${MANAGER_SQL} where m.id = $1`, [managerId]);
+  if (!rows[0]) {
+    throw new ApiError(401, 'MANAGER_UNKNOWN', `没有这个本地测试站长：${managerId}`);
+  }
+  const id = randomBytes(24).toString('hex');
+  await db.query(`insert into manager_sessions (id, manager_id) values ($1, $2)`, [id, managerId]);
+  return { ...toManager(rows[0]), sessionId: id };
+}
+
+export async function managerSession(db: Db, sessionId: string): Promise<ManagerSessionInfo | null> {
+  if (!sessionId) return null;
+  const rows = await db.query(
+    `${MANAGER_SQL} where m.id = (select manager_id from manager_sessions where id = $1)`,
+    [sessionId]);
+  if (!rows[0]) return null;
+  await db.query(`update manager_sessions set last_seen_at = now() where id = $1`, [sessionId]);
+  return { ...toManager(rows[0]), sessionId };
+}
+
+export async function dropManagerSession(db: Db, sessionId: string): Promise<void> {
+  await db.query(`delete from manager_sessions where id = $1`, [sessionId]);
+}
+
+/* ---------------- 演示：把某一段的完成时间挪到指定时刻 ----------------
+ *
+ * 跨年归期这类场景必须能「造出 12 月 31 日完成、1 月 1 日完成」的真实数据，
+ * 否则只能在测试里直接改库。这一段挂在演示闸门后面，只在本机验收可用，
+ * 不是产品功能：真实系统里完成时间由骑手点击那一刻决定。
+ * 相对顺序保留：同段的事件与时间戳整体平移同样的间隔。
+ */
+export async function shiftSegmentCompletion(
+  db: Db, orderNo: string, segment: 1 | 2, at: string
+): Promise<{ orderNo: string; segment: number; completedAt: string; shiftedMs: number }> {
+  const when = new Date(at);
+  const task = (await db.query(
+    `select id, claimed_at, picked_up_at, completed_at from delivery_tasks
+      where order_no = $1 and segment = $2`, [orderNo, segment]))[0];
+  if (!task) throw notFound('TASK_NOT_FOUND', `这一单没有第 ${segment} 段`);
+  if (!task.completed_at) throw conflict('TASK_NOT_COMPLETED', '这一段还没完成，改不了完成时间');
+
+  const delta = when.getTime() - new Date(task.completed_at).getTime();
+  const shift = (v: any) => (v ? new Date(new Date(v).getTime() + delta).toISOString() : null);
+
+  await db.query(
+    `update delivery_tasks
+        set claimed_at = $2, picked_up_at = $3, completed_at = $4
+      where id = $1`,
+    [task.id, shift(task.claimed_at), shift(task.picked_up_at), when.toISOString()]);
+
+  await db.query(
+    `update delivery_events
+        set created_at = created_at + ($3 * interval '1 millisecond')
+      where order_no = $1 and segment = $2`,
+    [orderNo, segment, delta]);
+
+  return {
+    orderNo, segment,
+    completedAt: when.toISOString(),
+    shiftedMs: delta
+  };
+}
+
+/* ---------------- 站点的薪资总览 ---------------- */
+
+export interface StationPayrollRow {
+  rider: { id: string; name: string; employment: Employment };
+  workload: PayrollWorkload;
+  payableCents: number;
+  paidCents: number;
+  balanceCents: number;
+}
+
+export interface StationPayroll {
+  manager: { id: string; name: string };
+  station: { id: string; name: string; siteId: string; siteName: string };
+  period: PayrollPeriod;
+  rows: StationPayrollRow[];
+  totals: { payableCents: number; paidCents: number; balanceCents: number };
+}
+
+/** 站长只看自己站点的人：站点来自会话，不接受查询参数 */
+export async function stationPayroll(
+  db: Db, manager: ManagerSessionInfo, period: PayrollPeriod
+): Promise<StationPayroll> {
+  const riders = await db.query(
+    `select id, name, employment from riders where station_id = $1 and active order by employment desc, id`,
+    [manager.stationId]);
+
+  const rows: StationPayrollRow[] = [];
+  for (const r of riders) {
+    const d = await payrollDetail(db, r.id, period);
+    rows.push({
+      rider: { id: r.id, name: r.name, employment: r.employment },
+      workload: d.workload,
+      payableCents: d.payableCents, paidCents: d.paidCents, balanceCents: d.balanceCents
+    });
+  }
+
+  return {
+    manager: { id: manager.id, name: manager.name },
+    station: {
+      id: manager.stationId, name: manager.stationName,
+      siteId: manager.siteId, siteName: manager.siteName
+    },
+    period, rows,
+    totals: {
+      payableCents: rows.reduce((a, r) => a + r.payableCents, 0),
+      paidCents: rows.reduce((a, r) => a + r.paidCents, 0),
+      balanceCents: rows.reduce((a, r) => a + r.balanceCents, 0)
+    }
+  };
+}
+
+/* ---------------- 线下发薪登记 ---------------- */
+
+export interface PayoutInput {
+  riderId: string;
+  period: PayrollPeriod;
+  amountCents: number;
+  voucherNo: string;
+  paidAt?: string;
+  note?: string;
+}
+
+export interface PayoutResult {
+  payout: PayrollPayout;
+  changed: boolean;
+  /** 同一张凭证之前已经登记过：这次没有新增，余额也没变 */
+  duplicate: boolean;
+  detail: PayrollDetail;
+}
+
+/**
+ * 登记一笔线下实付。
+ *
+ * 三条规则都在事务里完成：
+ *   1. 凭证号全局唯一 —— 重复提交同一张凭证只回原来那一笔（duplicate=true）；
+ *   2. 先锁骑手行再算余额 —— 两名经办人同时登记，第二个人读到的是已经算进第一笔的余额；
+ *   3. 金额不能超过待付余额 —— 超额直接 409，不写库。
+ */
+export async function registerPayout(
+  db: Db, manager: ManagerSessionInfo, input: PayoutInput
+): Promise<PayoutResult> {
+  const period = input.period;
+  if (!/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(period)) {
+    throw bad('BAD_PERIOD', `工资期间要写成 YYYY-MM，收到 ${period}`);
+  }
+  if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) {
+    throw bad('BAD_AMOUNT', `实付金额必须是正整数分，收到 ${input.amountCents}`);
+  }
+  const voucher = (input.voucherNo || '').trim();
+  if (voucher.length < 1 || voucher.length > 64) {
+    throw bad('BAD_VOUCHER', '凭证编号必填，最长 64 个字符');
+  }
+
+  return db.withTransaction(async (tx) => {
+    /* 先看凭证：已经登记过就原样返回，不再锁、不再算 */
+    const dup = (await tx.query(
+      `select * from payroll_payouts where voucher_no = $1`, [voucher]))[0];
+    if (dup) {
+      if (dup.rider_id !== input.riderId) {
+        throw conflict('VOUCHER_USED', '这张凭证已经登记给另一位骑手',
+          { voucherNo: voucher, riderId: dup.rider_id });
+      }
+      return {
+        payout: toPayout(dup), changed: false, duplicate: true,
+        detail: await payrollDetail(tx, input.riderId, period)
+      };
+    }
+
+    /* 锁骑手行：同一骑手的并发登记在这里排队，余额不会两个人各算一遍 */
+    const rider = (await tx.query(
+      `select id, station_id from riders where id = $1 for update`, [input.riderId]))[0];
+    if (!rider) throw notFound('RIDER_NOT_FOUND', `没有这个骑手：${input.riderId}`);
+    if (rider.station_id !== manager.stationId) {
+      throw forbidden('NOT_YOUR_STATION', '这位骑手不在你负责的站点',
+        { riderStationId: rider.station_id, managerStationId: manager.stationId });
+    }
+
+    const before = await payrollDetail(tx, input.riderId, period);
+    if (input.amountCents > before.balanceCents) {
+      throw conflict('PAYOUT_OVER_BALANCE', '实付金额超过了待付余额', {
+        amountCents: input.amountCents,
+        balanceCents: before.balanceCents,
+        payableCents: before.payableCents,
+        paidCents: before.paidCents
+      });
+    }
+
+    const paidAt = input.paidAt ? new Date(input.paidAt) : new Date();
+    if (isNaN(paidAt.getTime())) throw bad('BAD_PARAM', 'paidAt 不是合法时间');
+
+    let inserted: any;
+    try {
+      inserted = (await tx.query(
+        `insert into payroll_payouts
+           (rider_id, period, amount_cents, paid_at, handler_id, handler_name, station_id, voucher_no, note)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         returning *`,
+        [input.riderId, period, input.amountCents, paidAt.toISOString(),
+          manager.id, manager.name, manager.stationId, voucher, (input.note || '').trim()]))[0];
+    } catch (e) {
+      /* 并发下同一张凭证撞唯一索引：读回已存在的那一笔，当作幂等 */
+      if ((e as any)?.code === '23505') {
+        const winner = (await tx.query(
+          `select * from payroll_payouts where voucher_no = $1`, [voucher]))[0];
+        if (winner && winner.rider_id !== input.riderId) {
+          throw conflict('VOUCHER_USED', '这张凭证已经登记给另一位骑手',
+            { voucherNo: voucher, riderId: winner.rider_id });
+        }
+        if (winner) {
+          return {
+            payout: toPayout(winner), changed: false, duplicate: true,
+            detail: await payrollDetail(tx, input.riderId, period)
+          };
+        }
+      }
+      throw e;
+    }
+
+    return {
+      payout: toPayout(inserted), changed: true, duplicate: false,
+      detail: await payrollDetail(tx, input.riderId, period)
+    };
+  });
+}
+
 export async function listStations(db: Db, siteId?: string): Promise<{ id: string; name: string; siteId: string }[]> {
   const rows = siteId
     ? await db.query(`select id, name, site_id from stations where site_id = $1 order by sort`, [siteId])

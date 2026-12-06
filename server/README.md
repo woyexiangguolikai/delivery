@@ -119,8 +119,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（560 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（259 项；真实浏览器点击，含会话隔离、支付、商家接单与骑手履约）
+npm test                       # 接口级集成测试（621 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（298 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -169,6 +169,14 @@ delivery_tasks   配送任务，一单最多两段：order_no / segment / mode=d
                  unique (order_no, segment) → 重复入站插不进第二个二段
 delivery_events  履约事件（order_no / segment / event / 操作骑手 / 站点 / 时间）
                  unique (order_no, segment, event) → 重复送达只留一次
+pay_rates        单价表（kind=direct|seg1|seg2|monthly / amount_cents / effective_from）
+                 unique (kind, effective_from) → 同一个档期只有一版单价
+                 ↑ 按「完成当天生效的那一条」取价，历史账不会被后面的调价改写
+station_managers 站长（id / name / station_id）  ← 只管一个站点
+manager_sessions 站长会话（id / manager_id / 时间戳），站长身份的唯一来源
+payroll_payouts  线下实付登记（rider_id / period / amount_cents / paid_at /
+                 handler_id / handler_name / station_id / voucher_no / note）
+                 voucher_no 唯一 → 同一张凭证只能登记一次
 ```
 
 三条设计约束：
@@ -520,6 +528,105 @@ curl -b /tmp/dsh-r.txt -X POST http://127.0.0.1:5178/api/rider/tasks/1/arrive \
 | `SAME_RIDER_RELAY` | 409 | 同一人想接同一单的两段 |
 | `STATION_NOT_FOUND` / `STATION_NOT_IN_SITE` | 404 / 409 | 中转站不存在 / 不在订单所在校区 |
 
+## 薪酬：按段计件、全职月薪与站长登记实付
+
+薪酬页（`/payroll.html`）一套页面两个视角：站长看**本站**所有骑手，骑手只看**自己那本账**。
+身份同样只来自服务端会话（`dsh_mgr` / `dsh_rid`），请求里带别的 id 一律不读。
+
+### 应付是算出来的，不是存出来的
+
+**应付不落台账。** 每一笔应付都由 #24 的履约记录推导：
+
+```
+delivery_tasks.status = 'completed'
+  → rider_id（谁做的）+ segment/mode（哪一段）+ completed_at（什么时候完成）
+  × pay_rates 里「完成当天生效」的那一版单价
+```
+
+这样重复核算、重复送达都不会多出一笔；调价也不会把已经发过的历史账改写。
+反过来说：**没有履约就没有账** —— 这个月没有完成任何一段，就没有这个月的行（全职也不会凭空生成月薪）。
+
+| 用工类型 | 金额怎么来 | 工作量 |
+|---|---|---|
+| 兼职 `part_time` | 每完成一段一行：直送 / 一段 / 二段，各按当天生效单价，逐笔累加 | 就是行数 |
+| 全职 `full_time` | 每人每月**一笔**月薪（取该月 1 号生效的那一版） | 同月完成的段数，记在旁边**不参与金额** |
+
+### 归期按北京时间，且只实现一次
+
+期间是 `YYYY-MM`。归期只由 `periodOf()` 一处实现：把完成时间加 8 小时再取年月。
+
+```
+2027-12-31 22:30 (+08:00) → 2027-12
+2028-01-01 00:30 (+08:00) → 2028-01
+```
+
+同一单的两段跨了年，就分别落在两个月里 —— 这是**正确**的，不是数据错乱：
+钱是按「这一段什么时候完成」给的。所以一单的两段可以出现在两个期间，
+明细里每一行都带订单号、段次、完成时间与当时单价，能逐笔对回去。
+
+### 单价版本化
+
+`pay_rates` 的唯一键是 `(kind, effective_from)`，取值规则是「生效日 ≤ 当天里最晚的一条」。
+调价只新增一行，不改旧行。演示数据（`seed/006_payroll.sql`）：一段 2 元、二段 3 元、直送 4 元、月薪 4500 元，
+生效日 2026-01-01。
+
+某天取不到任何单价时，接口直接 `409 RATE_MISSING` 并在 `details` 里给出 `kind` 与 `day`
+—— 不猜、不按 0 计。
+
+### 站长登记线下实付
+
+钱在线下发，系统只登记。一笔登记要四个要素：**金额 / 时间 / 经办人 / 凭证号**，
+经办人与所属站点由会话推出，客户端不能指定。
+
+| 规则 | 实现 |
+|---|---|
+| 分次登记 | 一次可以只发一部分，余额 = 应付 − 已登记之和 |
+| 凭证幂等 | `voucher_no` 唯一。重复提交同一张凭证 → `changed:false, duplicate:true`，回原来那一笔，余额不变 |
+| 凭证不能挪用 | 同一张凭证登记给另一位骑手 → `409 VOUCHER_USED` |
+| 超额拒绝 | 金额 > 待付余额 → `409 PAYOUT_OVER_BALANCE`，`details` 给出四个数，不写库 |
+| 并发 | 事务里先 `select … for update` 锁**骑手行**再算余额；撞唯一索引（`23505`）时读回已存在那一笔当幂等 |
+| 结清 | 余额为 0 时页面不再显示登记表单（服务端仍会拒绝再登记） |
+
+两个人同时给同一位骑手登记，第二个人读到的是**已经算进第一笔**的余额：
+金额加起来不会超过应付，也不会因为各算一遍而重复扣减。
+
+### 授权
+
+| 动作 | 谁可以 | 拒绝 |
+|---|---|---|
+| 看本站薪资总览 | 该站点的站长 | 401 `MANAGER_SESSION_REQUIRED` / `MANAGER_UNKNOWN` |
+| 看某个骑手明细 | 只限**自己站点**的骑手 | 403 `NOT_YOUR_STATION` |
+| 看自己的账 | 骑手本人 | 401 `RIDER_SESSION_REQUIRED` |
+| 登记实付 | 该站点的站长，且骑手属于本站 | 403 `NOT_YOUR_STATION` / 409 `PAYOUT_OVER_BALANCE` |
+| 建站长会话 | 仅本机演示模式 | 403 `DEMO_DISABLED` |
+
+骑手端拿不到站点总览，也拿不到登记入口 —— 页面元素本身就不渲染（`#pay-station` / `#pay-form` 不存在），
+不是靠前端隐藏。
+
+```bash
+# 站长：建会话 → 本站总览 → 某骑手明细 → 登记一笔
+curl -c /tmp/dsh-mgr.txt -X POST http://127.0.0.1:5178/api/manager/session \
+  -H 'Content-Type: application/json' -d '{"managerId":"mgr-z1"}'
+curl -b /tmp/dsh-mgr.txt 'http://127.0.0.1:5178/api/payroll/station?period=2027-05'
+curl -b /tmp/dsh-mgr.txt 'http://127.0.0.1:5178/api/payroll/riders/rider-a?period=2027-05'
+curl -b /tmp/dsh-mgr.txt -X POST http://127.0.0.1:5178/api/payroll/payouts \
+  -H 'Content-Type: application/json' \
+  -d '{"riderId":"rider-a","period":"2027-05","amountCents":200,"voucherNo":"PV-1605-001"}'
+
+# 骑手：只看自己
+curl -b /tmp/dsh-r.txt 'http://127.0.0.1:5178/api/payroll/me?period=2027-05'
+```
+
+| code | HTTP | 触发 |
+|---|---|---|
+| `MANAGER_SESSION_REQUIRED` / `MANAGER_UNKNOWN` | 401 | 没有可信站长身份 / 站长不存在 |
+| `RIDER_NOT_FOUND` | 404 | 没有这个骑手 |
+| `NOT_YOUR_STATION` | 403 | 骑手不在你负责的站点 |
+| `BAD_PERIOD` / `BAD_AMOUNT` / `BAD_VOUCHER` | 400 | 期间不是 `YYYY-MM` / 金额不是正整数分 / 凭证号空或超 64 字 |
+| `VOUCHER_USED` | 409 | 这张凭证已经登记给别的骑手 |
+| `PAYOUT_OVER_BALANCE` | 409 | 实付超过了待付余额 |
+| `RATE_MISSING` | 409 | 这一天 / 这个月没有生效的单价 |
+
 ## 错误响应
 
 对外统一是 `{ "error": { "code": "...", "message": "...", "details": {...} } }`：
@@ -541,6 +648,9 @@ curl -b /tmp/dsh-r.txt -X POST http://127.0.0.1:5178/api/rider/tasks/1/arrive \
 | `RIDER_SESSION_REQUIRED` / `RIDER_UNKNOWN` | 401 | 没有可信骑手身份 / 骑手不存在 |
 | `TASK_TAKEN` / `TASK_NOT_*` / `SAME_RIDER_RELAY` / `STATION_NOT_IN_SITE` | 409 | 抢单冲突、前置状态不对、两段同一人、中转站不在本校区 |
 | `NOT_YOUR_TASK` / `NOT_YOUR_STATION` / `NOT_YOUR_SITE` | 403 | 任务、中转站、校区都不属于当前骑手 |
+| `MANAGER_SESSION_REQUIRED` / `MANAGER_UNKNOWN` | 401 | 没有可信站长身份 / 站长不存在 |
+| `BAD_PERIOD` / `BAD_AMOUNT` / `BAD_VOUCHER` | 400 | 期间格式、实付金额、凭证号不合法 |
+| `VOUCHER_USED` / `PAYOUT_OVER_BALANCE` / `RATE_MISSING` | 409 | 凭证已登记给别人、超额登记、当天没有生效单价 |
 | `ORIGIN_NOT_ALLOWED` | 403 | 跨域来源不在允许列表 |
 | `BUILDING_SITE_MISMATCH` | 409 | 楼栋不属于该校区 |
 | `SHOP_SITE_MISMATCH` | 409 | 门店不属于该校区 |
@@ -582,11 +692,13 @@ server/
   migrations/006_single_active_attempt.sql 同一订单最多一条「确认中」尝试
   migrations/007_merchant_queue.sql 商家员工、商家会话、preparing/ready、订单备注与操作台账
   migrations/008_rider_delivery.sql 站点 / 骑手 / 骑手会话 / 配送任务 / 履约事件
+  migrations/009_payroll.sql    单价表 / 站长与站长会话 / 线下实付登记（凭证唯一）
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
   seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   seed/003_students.sql         两个本地测试学生
   seed/004_merchant_staff.sql   两店三名本地测试店员
-  seed/005_delivery.sql         三个中转站、四名本地测试骑手
+  seed/005_delivery.sql         三个中转站、五名本地测试骑手
+  seed/006_payroll.sql          四档单价、四个站长
   src/config.ts                 环境变量与路径
   src/mode.ts                   运行模式的唯一判定处（默认 / 演示 / 生产）
   src/db.ts                     PGlite / pg 双驱动的同一条接口
@@ -595,9 +707,9 @@ server/
   src/preflight.ts              启动前检查（连接 + 迁移版本，只读）
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
-  public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 演示控制台
-  tests/integration.test.ts     接口级（560 项，含三种模式、报价、订单、支付、商家接单、骑手履约与角色可见范围）
-  tests/page.mjs                页面级（259 项，CDP 真点击，多浏览器上下文）
+  public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
+  tests/integration.test.ts     接口级（621 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（298 项，CDP 真点击，多浏览器上下文）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```
