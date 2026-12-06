@@ -1932,9 +1932,17 @@ try {
     const stillMine = (afterRestart.body.mine || []).find((t: any) => t.order.no === NO7);
     eq('32.88 重启后任务仍归 B',
       { seg: 2, rider: 'rider-b' }, { seg: stillMine?.segment, rider: stillMine?.rider?.id });
-    eq('32.89 重启后餐品位置仍是中转站', 'station',
-      ((await getAt(base6, '/api/merchant/queue', mC)).body.buckets.delivering || [])
-        .find((o: any) => o.no === NO7)?.delivery?.itemLocation?.kind);
+    /* 餐品位置只属于骑手端：重启后从库里与骑手视角核对，商家视图不该有位置字段 */
+    const t7row = (await db6.query(
+      `select status, station_id, rider_id from delivery_tasks
+        where order_no = $1 and segment = 2`, [NO7]))[0];
+    eq('32.89 重启后二段任务仍在中转站、仍归 B',
+      { status: 'claimed', station: 'xh-z1', rider: 'rider-b' },
+      { status: t7row.status, station: t7row.station_id, rider: t7row.rider_id });
+    const mq7 = ((await getAt(base6, '/api/merchant/queue', mC)).body.buckets.delivering || [])
+      .find((o: any) => o.no === NO7);
+    eq('32.89b 商家视图只有汇总、没有餐品位置', { label: '配送中', loc: undefined },
+      { label: mq7?.delivery?.label, loc: mq7?.delivery?.itemLocation });
     eq('32.90 重启后学生仍看到配送中', 'delivering',
       (await getAt(base6, '/api/orders/' + NO7, stuC)).body.order.publicStatus);
     eq('32.91 重启后支付流水不变',
@@ -1955,6 +1963,225 @@ try {
     await new Promise<void>(r => srv6.close(() => r()));
     await db6.close();
     fs.rmSync(tmp6, { recursive: true, force: true });
+  }
+
+  /* ============ Issue #24 修复：角色可见范围 ============
+   *
+   * Codex 退回的阻断点：A 入站、B 抢单、B 出站这三次操作之后，
+   * 学生列表 / 详情 / 支付查询还能读出内部状态，商家队列与卡片还带着
+   * 段次、中转位置和骑手。这一节把三个中间节点逐项读一遍，
+   * 用骑手端做对照证明操作确实发生了。
+   *
+   * 判据不是「几个关键词不出现」，而是：
+   *   · 学生订单对象的字段白名单（多一个字段就报错）
+   *   · 学生三个接口的 status / publicStatus / statusLabel 必须落在公开枚举里
+   *   · 商家 delivery 只有 { status, label } 两个键，且 status 只有四个汇总值
+   * 另外再用一份禁用词表兜底（骑手 id、姓名、站名、段次、内部状态名）。
+   */
+
+  console.log('\n三十三、角色可见范围：三个中间节点的跨端读数');
+
+  const STUDENT_KEYS = [
+    'amounts', 'buildingId', 'buildingName', 'createdAt', 'discount', 'events',
+    'items', 'no', 'note', 'publicStatus', 'quoteSnapshot', 'shopId', 'shopName',
+    'siteId', 'siteName', 'status', 'statusLabel', 'studentId', 'timeline'
+  ].sort();
+
+  const LEAK_TOKENS = [
+    'rider-a', 'rider-b', 'rider-c', '阿青', '老周',
+    '东门站', '南门站', 'xh-z1', 'xh-z2',
+    'seg2', 'segment', 'at_station', 'picked_up', 'rider_assigned',
+    'relay', 'itemLocation', 'tasks'
+  ];
+  const leaks = (v: unknown) => {
+    const t = JSON.stringify(v);
+    return LEAK_TOKENS.filter(k => t.includes(k));
+  };
+
+  {
+    const tmp7 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i24b-'));
+    const db7 = await openDb({ dataDir: tmp7 });
+    await migrate(db7);
+    await seed(db7);
+
+    const srv7 = createApp(db7, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    const base7 = await baseOf(srv7);
+
+    let n = 0;
+    const ck = (name: string, cond: boolean, detail = '') =>
+      check(`33.${++n} ${name}`, cond, detail);
+    const eqq = (name: string, want: unknown, got: unknown) => {
+      const ok = JSON.stringify(want) === JSON.stringify(got);
+      check(`33.${++n} ${name}`, ok, `预期 ${JSON.stringify(want)} / 实际 ${JSON.stringify(got)}`);
+    };
+
+    const stu7 = await openSession(base7, 'stu-a');
+    const stuC7 = cookieOf(stu7);
+    const m7 = await openMerchant(base7, 'staff-xiang-1');
+    const mC7 = cookieOf(m7);
+    const rA = cookieOf(await openRider(base7, 'rider-a'));
+    const rB = cookieOf(await openRider(base7, 'rider-b'));
+
+    const no = (await postAt(base7, '/api/orders', {
+      ...orderBody('tok-33-1'), note: '放门口'
+    }, stuC7)).body.order.no;
+    await postAt(base7, `/api/orders/${no}/pay`, { clientToken: 'pay-33-1' }, stuC7);
+    await postAt(base7, `/api/merchant/orders/${no}/accept`, {}, mC7);
+    await postAt(base7, `/api/merchant/orders/${no}/serve`, {}, mC7);
+
+    const detail = async () => (await getAt(base7, '/api/orders/' + no, stuC7)).body.order;
+    const listOf = async () => {
+      const r = await getAt(base7, '/api/orders', stuC7);
+      return (r.body.orders || []).find((o: any) => o.no === no);
+    };
+    const payOf = async () => (await getAt(base7, `/api/orders/${no}/payments`, stuC7)).body.payment;
+    const mqOf = async () => {
+      const q = await getAt(base7, '/api/merchant/queue', mC7);
+      const all = [
+        ...q.body.buckets.pending_acceptance, ...q.body.buckets.preparing,
+        ...q.body.buckets.ready, ...q.body.buckets.delivering
+      ];
+      return all.find((o: any) => o.no === no);
+    };
+    const t1 = async () => {
+      const b = await getAt(base7, '/api/rider/board', rA);
+      return [...b.body.mine, ...b.body.done].find((t: any) => t.order.no === no);
+    };
+    const t2 = async () => {
+      const b = await getAt(base7, '/api/rider/board', rB);
+      return [...b.body.open, ...b.body.mine, ...b.body.done].find((t: any) => t.order.no === no);
+    };
+    const move = (id: number, action: string, cookie: any, body: any = {}) =>
+      postAt(base7, `/api/rider/tasks/${id}/${action}`, body, cookie);
+
+    /* ---- 取餐前：学生只看到「已出餐 · 待取」，配送中一步没到、没有时间 ---- */
+    {
+      const d = await detail();
+      eqq('取餐前学生公开状态是 ready', 'ready', d.publicStatus);
+      eqq('取餐前文案是「已出餐 · 待取」', '已出餐 · 待取', d.statusLabel);
+      const step = (d.timeline || []).find((s: any) => s.key === 'delivering');
+      eqq('取餐前「配送中」这一步未完成且时间为空', { done: false, at: null },
+        { done: step.done, at: step.at });
+      eqq('取餐前只有前四步完成', [true, true, true, true, false, false],
+        (d.timeline || []).map((s: any) => s.done));
+      eqq('取餐前学生详情没有 delivery 字段', undefined, d.delivery);
+      const mq = await mqOf();
+      eqq('取餐前商家看到「待骑手接单」', '待骑手接单', mq?.delivery?.label);
+    }
+
+    const task1 = (await getAt(base7, '/api/rider/board', rA)).body.open
+      .find((t: any) => t.order.no === no);
+    await move(task1.id, 'claim', rA);
+    await move(task1.id, 'pickup', rA);
+
+    /* ---- 节点 1：A 确认入站 ---- */
+    const arr = await move(task1.id, 'arrive', rA, { stationId: 'xh-z1' });
+    eqq('入站成功（骑手端对照）', { status: 'at_station', changed: true },
+      { status: arr.body.order.status, changed: arr.body.changed });
+
+    {
+      const d = await detail();
+      const l = await listOf();
+      const p = await payOf();
+
+      eqq('学生详情 status 是公开状态', 'delivering', d.status);
+      eqq('学生详情 publicStatus 是 delivering', 'delivering', d.publicStatus);
+      eqq('学生详情文案是「配送中」', '配送中', d.statusLabel);
+      eqq('学生详情字段只有白名单里的那些', STUDENT_KEYS, Object.keys(d).sort());
+      eqq('学生详情没有 delivery 字段', undefined, d.delivery);
+      eqq('学生列表里同一单也是 delivering', 'delivering', l?.status);
+      eqq('学生列表条目字段与详情一致（除了 events 顺序无关）', STUDENT_KEYS, Object.keys(l || {}).sort());
+      eqq('支付查询的 orderStatus 也是公开状态', 'delivering', p.orderStatus);
+      const stuHit = leaks([d, l, p]);
+      ck('学生三个接口里都没有骑手、站点、段次、内部状态', stuHit.length === 0,
+        JSON.stringify(stuHit));
+      /* 正样本：同一份扫描器扫骑手视图必须命中。
+         不然「扫不出东西」可能只是扫描器坏了，而不是真的干净。 */
+      ck('同一份禁用词扫描器能命中骑手视图（证明扫描不是空转）',
+        leaks(arr.body.order).length >= 4, JSON.stringify(leaks(arr.body.order)));
+
+      const mq = await mqOf();
+      eqq('商家汇总只有 status 与 label 两个键', ['label', 'status'],
+        Object.keys(mq?.delivery || {}).sort());
+      eqq('商家汇总状态是 delivering、文案是「配送中」',
+        { status: 'delivering', label: '配送中' },
+        { status: mq?.delivery?.status, label: mq?.delivery?.label });
+      eqq('商家队列里的订单 status 也是 delivering', 'delivering', mq?.status);
+      ck('商家队列里没有段次、中转站、骑手姓名、任务列表', true,
+        JSON.stringify(leaks(mq)));
+
+      const c = await t1();
+      eqq('骑手端对照：一段已完成并记了东门站',
+        { seg: 1, status: 'completed', station: 'xh-z1' },
+        { seg: c?.segment, status: c?.status, station: c?.station?.id });
+    }
+
+    /* ---- 节点 2：B 抢二段 ---- */
+    const task2 = (await getAt(base7, '/api/rider/board', rB)).body.open
+      .find((t: any) => t.order.no === no);
+    const claim2 = await move(task2.id, 'claim', rB);
+    eqq('B 抢到二段（骑手端对照）', { status: 'seg2_assigned', rider: 'rider-b' },
+      { status: claim2.body.order.status, rider: claim2.body.order.delivery.tasks.find((x: any) => x.segment === 2)?.rider?.id });
+
+    {
+      const d = await detail();
+      const l = await listOf();
+      const p = await payOf();
+      eqq('B 抢单后学生仍是 delivering', ['delivering', '配送中', undefined],
+        [d.status, d.statusLabel, d.delivery]);
+      eqq('B 抢单后学生列表同样', ['delivering', 'delivering'],
+        [l?.status, l?.publicStatus]);
+      eqq('B 抢单后支付查询同样是公开状态', 'delivering', p.orderStatus);
+      ck('B 抢单后学生三个接口仍无内部信息', true, JSON.stringify(leaks([d, l, p])));
+
+      const mq = await mqOf();
+      eqq('B 抢单后商家仍是「配送中」', { status: 'delivering', label: '配送中' },
+        { status: mq?.delivery?.status, label: mq?.delivery?.label });
+      ck('B 抢单后商家视图没有中转站/段次/骑手', true, JSON.stringify(leaks(mq)));
+
+      const c = await t2();
+      eqq('骑手端对照：二段已归 B、仍在东门站',
+        { seg: 2, status: 'claimed', rider: 'rider-b', station: 'xh-z1' },
+        { seg: c?.segment, status: c?.status, rider: c?.rider?.id, station: c?.station?.id });
+    }
+
+    /* ---- 节点 3：B 从站取走（出站） ---- */
+    const pick2 = await move(task2.id, 'pickup', rB);
+    eqq('B 出站（骑手端对照）', 'seg2_picked_up', pick2.body.order.status);
+
+    {
+      const d = await detail();
+      const l = await listOf();
+      const p = await payOf();
+      eqq('B 出站后学生仍是 delivering', ['delivering', '配送中'], [d.publicStatus, d.statusLabel]);
+      eqq('B 出站后学生列表同样', 'delivering', l?.publicStatus);
+      eqq('B 出站后支付查询同样是公开状态', 'delivering', p.orderStatus);
+      eqq('学生时间线到这一步仍是「配送中」在走、还没送达',
+        { cur: 'delivering', deliveredDone: false },
+        {
+          cur: (d.timeline || []).filter((s: any) => s.done).pop()?.key,
+          deliveredDone: (d.timeline || []).find((s: any) => s.key === 'delivered')?.done
+        });
+      ck('B 出站后学生三个接口仍无内部信息', true, JSON.stringify(leaks([d, l, p])));
+
+      const mq = await mqOf();
+      eqq('B 出站后商家仍是「配送中」', '配送中', mq?.delivery?.label);
+      ck('B 出站后商家视图仍无内部信息', true, JSON.stringify(leaks(mq)));
+    }
+
+    /* ---- 送达后：学生「已送达」，商家队列里不再有这单 ---- */
+    await move(task2.id, 'deliver', rB);
+    {
+      const d = await detail();
+      eqq('送达后学生 status 也是公开状态 delivered', ['delivered', '已送达'],
+        [d.status, d.statusLabel]);
+      eqq('送达后商家队列里没有这一单', undefined, await mqOf());
+      eqq('送达后学生详情仍无 delivery 字段', undefined, d.delivery);
+    }
+
+    await new Promise<void>(r => srv7.close(() => r()));
+    await db7.close();
+    fs.rmSync(tmp7, { recursive: true, force: true });
   }
 
   /* ---------------- 汇总 ---------------- */

@@ -165,3 +165,61 @@ prototype/docs/issue-24.md                本文件
 6. **中转站只有三种结果**：入站后只能入站到本站列表里的站；不支持跨校区中转。
 7. **通知**：项目里没有短信/推送通道，学生端「通知」这一项没有可交付载体；
    页面文案统一取自服务端 `statusLabel`，接入通知时按同一字段取即可。
+
+---
+
+## 十一、修复 1：角色可见范围（Codex 退回项）
+
+### 问题
+
+Codex 复验在三个中间节点（A 确认入站、B 抢二段、B 从站取走）发现：
+
+1. **学生**列表、详情与支付查询里，`status` / `orderStatus` 仍是内部状态
+   （`at_station` / `seg2_assigned` / `seg2_picked_up`），看一眼就知道有没有中转、第几段；
+2. **商家**队列与卡片带着「二段骑手已接单」「在中转站」、站点名与骑手姓名，
+   还把内部任务列表（段次、取送点、负责骑手）一起下发；
+3. 既有 32.36 只扫了终态，没有分阶段验证。
+
+### 改法
+
+一个订单视图按角色分三种输出，差别只在一处（`buildOrderView(scope)`）：
+
+| 角色 | `status` | `delivery` |
+|---|---|---|
+| `student` | 公开状态（`delivering` 等） | 不返回 |
+| `merchant` | 汇总状态（待接单 / 制作中 / 待取 / 配送中 / 已送达） | 只有 `{ status, label }` |
+| `rider` | 内部状态 | 段次、取送点、餐品位置、负责骑手、任务列表 |
+
+- 学生侧三处（`GET /api/orders`、`GET /api/orders/:no`、`GET /api/orders/:no/payments`）
+  的 `status` / `publicStatus` / `statusLabel` / `orderStatus` 全部走公开映射，
+  建单与支付的回执同样如此（它们复用同一份学生视图）。
+- 商家侧 `merchantStatusOf()`：`rider_assigned` → 「骑手已接单 · 待取餐」，
+  `picked_up` / `at_station` / `seg2_assigned` / `seg2_picked_up` → 一律「配送中」，
+  状态字符串也只给 `delivering`；`itemLocation` 与 `tasks` 不再下发。
+- 骑手侧保持不变：段次、取送点、位置、负责人、下一步操作都在。
+
+### 补的回归
+
+接口第三十三节（40 项）在三个节点分别读**学生列表 / 学生详情 / 支付查询 / 商家队列**，
+并用骑手端做对照证明操作确实发生了：
+
+| 判据 | 怎么判 |
+|---|---|
+| 学生订单对象字段 | 与白名单逐键比对（多一个 `delivery` 就红） |
+| 学生三个接口的状态 | `status` / `publicStatus` / `statusLabel` / `orderStatus` 必须落在公开枚举 |
+| 商家 `delivery` | 只有 `{ status, label }` 两个键，`status` 只有四个汇总值 |
+| 禁用词扫描 | 骑手 id、姓名、站名、`seg2` / `segment` / `at_station` / `picked_up` / `task` / `itemLocation` |
+| 扫描器本身 | 用同一份扫描器扫**骑手视图**必须命中 ≥4 个词（正样本，防止扫描器空转） |
+
+页面第十五节补了三处：取餐前「配送中」这一步未完成且时间写「等待中」（保住 #21 的未来时间线展示）、
+B 抢单后与 B 出站后学生仍是「配送中」、商家卡片只有「配送中」且页面上没有站名 / 段次 / 骑手姓名。
+
+### 修复后测试
+
+```bash
+cd server
+npm run typecheck    # 通过
+npm test             # 560/560（新增第三十三节 40 项）
+npm run test:page    # 259/259（第十五节扩到 37 项）
+npm run test:startup # 57/57
+```

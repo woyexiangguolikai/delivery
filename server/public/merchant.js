@@ -175,12 +175,11 @@
     }).join('') + '</div>';
   }
 
-  /* 内部状态 → 商家卡片上的那一句话。四个分段各自的第一种状态是常态，
-     其余是配送过程中的细分（骑手已接单但没取、已入站、二段已接单……）。 */
+  /* 卡片上的状态词只来自服务端的汇总：商家不需要知道餐在中转站、
+     是第几段、哪位骑手在送 —— 那些信息只会让卡片变得难读。 */
   var CARD_LABEL = {
     pending_acceptance: '待接单', preparing: '制作中', ready: '已出餐待取',
-    rider_assigned: '骑手已接单 · 待取餐', picked_up: '骑手配送中',
-    at_station: '已到中转站', seg2_assigned: '二段骑手已接单', seg2_picked_up: '二段配送中'
+    delivering: '配送中'
   };
 
   function cardHTML(o) {
@@ -190,15 +189,15 @@
         }).join(' · ')
       : '';
     var qty = (o.items || []).reduce(function (a, i) { return a + i.qty; }, 0);
-    var delivering = o.delivery && (o.status === 'rider_assigned' || o.status === 'picked_up' ||
-      o.status === 'at_station' || o.status === 'seg2_assigned' || o.status === 'seg2_picked_up');
+    var delivering = o.status === 'delivering';
 
     return '<article class="mq" id="mq-' + esc(o.no) + '" data-no="' + esc(o.no) +
         '" data-status="' + esc(o.status) + '">' +
       '<div class="top"><span class="no">' + esc(o.no) + '</span>' +
         '<span class="tag ' + (o.status === 'pending_acceptance' ? 'tag--signal'
           : o.status === 'preparing' ? 'tag--warn' : 'tag--jade') + '">' +
-        esc(CARD_LABEL[o.status] || o.status) + '</span>' +
+        esc(delivering ? ((o.delivery && o.delivery.label) || '配送中')
+          : (CARD_LABEL[o.status] || o.status)) + '</span>' +
         '<span class="at">' + esc(dayClock(o.createdAt)) + ' 下单</span></div>' +
       '<div class="items">' + (o.items || []).map(function (i) {
         return '<div class="li"><span class="n">' + esc(i.name) +
@@ -215,16 +214,11 @@
             ? '<button class="btn btn--sm btn--ink" id="serve-' + esc(o.no) + '"' +
               (S.busy ? ' disabled' : '') + ' onclick="doMove(\'' + esc(o.no) + '\',\'serve\')">已出餐</button>'
             : delivering
-              ? '<span class="small muted" id="rd-state-' + esc(o.no) + '">' +
-                (o.delivery.itemLocation.kind === 'station' ? '在中转站'
-                  : o.delivery.itemLocation.kind === 'rider' ? '在骑手手上' : '已交接') + '</span>'
+              ? '<span class="small muted" id="rd-state-' + esc(o.no) + '">等待送达</span>'
               : '<span class="small muted">等待骑手接单</span>') +
       '</div>' +
-      (eventLabel || delivering
-        ? '<div class="evt" id="evt-' + esc(o.no) + '">' +
-          (delivering && o.delivery.itemLocation
-            ? '餐在：' + esc(o.delivery.itemLocation.name) + (eventLabel ? ' · ' : '') : '') +
-          eventLabel + '</div>'
+      (eventLabel
+        ? '<div class="evt" id="evt-' + esc(o.no) + '">' + eventLabel + '</div>'
         : '') +
       '</article>';
   }

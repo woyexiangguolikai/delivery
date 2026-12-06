@@ -58,11 +58,9 @@
   function statusText(o) { return o.statusLabel || o.status; }
 
   /* 已支付（含之后的履约状态）：钱已经收下，页面不再提供付款入口 */
+  /* 服务端只下发公开状态，这里也就不再出现内部状态名 */
   var PAID = {
-    pending_acceptance: 1, preparing: 1, ready: 1,
-    rider_assigned: 1, picked_up: 1, at_station: 1,
-    seg2_assigned: 1, seg2_picked_up: 1, delivered: 1,
-    paid: 1
+    pending_acceptance: 1, preparing: 1, ready: 1, delivering: 1, delivered: 1
   };
 
   /* 履约进度：下单 → 支付 → 商家接单 → 已出餐待取 → 配送中 → 已送达。

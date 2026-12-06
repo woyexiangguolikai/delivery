@@ -650,7 +650,7 @@ export interface OrderView {
   /** 公开时间线：不含骑手、站点、段次，学生端直接照着渲染 */
   timeline: TimelineStep[];
   /** 履约汇总（骑手、站点、餐品位置）。只有商家端与骑手端拿得到，学生响应里没有这个字段 */
-  delivery?: DeliverySummary;
+  delivery?: MerchantDeliverySummary | RiderDeliverySummary;
   quoteSnapshot: unknown;
 }
 
@@ -697,24 +697,38 @@ function diffQuote(expected: ExpectedQuote, q: QuoteResult): QuoteChange[] {
 }
 
 /**
- * 组装订单视图。
+ * 组装订单视图。三种角色三套输出，差别只在这里，别处不各写一份。
  *
- * scope 决定「谁能看到什么」：
- *   student —— 只有公开状态与公开时间线，没有骑手、站点、餐品位置；
- *   staff   —— 商家端与骑手端，额外带 delivery 汇总（骑手 / 站点 / 餐品位置 / 分段任务）。
- * 唯一的差别就是这一个字段，其它内容两端完全一致，避免两套口径漂移。
+ *   student  —— status 就是公开状态；不带 delivery，学生无法从响应里
+ *               推断中转站、段次、骑手，连状态字符串都不含这些信息；
+ *   merchant —— status 是「商家经营所需的汇总状态」；delivery 只有
+ *               { status, label }，没有任务列表、没有餐品位置、没有站点与骑手；
+ *   rider    —— status 是内部状态，delivery 带段次、取送点、位置、负责骑手，
+ *               骑手必须看得准才能送。
  */
-async function buildOrderView(db: Db | Tx, row: any, scope: 'student' | 'staff'): Promise<OrderView> {
+export type OrderScope = 'student' | 'merchant' | 'rider';
+
+async function buildOrderView(db: Db | Tx, row: any, scope: OrderScope): Promise<OrderView> {
   const [items, events, timeline, delivery] = await Promise.all([
     itemsOf(db, row.id),
     eventsOf(db, row.no),
     timelineOf(db, row),
-    scope === 'staff' ? deliverySummaryOf(db, row) : Promise.resolve(undefined)
+    scope === 'student'
+      ? Promise.resolve(undefined)
+      : scope === 'merchant'
+        ? merchantDeliveryOf(row)
+        : riderDeliveryOf(db, row)
   ]);
+
+  /* 学生与商家都不返回内部状态字符串：seg2_assigned / at_station 这类值
+     本身就能数出段次与中转，等于把内部流程印在响应里。 */
+  const shownStatus = scope === 'rider' ? row.status
+    : scope === 'merchant' ? merchantStatusOf(row.status).status
+    : publicStatusOf(row.status);
 
   return {
     no: row.no,
-    status: row.status,
+    status: shownStatus,
     publicStatus: publicStatusOf(row.status),
     statusLabel: publicStatusLabel(row.status),
     createdAt: new Date(row.created_at).toISOString(),
@@ -919,13 +933,39 @@ export interface DeliveryTaskCore {
   completedAt: string | null;
 }
 
-export interface DeliverySummary {
-  /** 内部状态，商家 / 骑手看得懂的那一层 */
+/* 商家只看「本店经营需要的汇总」：餐有没有被骑手接走、在不在路上、送到了没有。
+   段次、中转站、骑手是谁都不下发 —— 那些是骑手端的活，商家知道了也做不了什么。 */
+export type MerchantDeliveryStatus =
+  | 'awaiting_rider' | 'rider_assigned' | 'delivering' | 'delivered';
+
+export interface MerchantDeliverySummary {
+  status: MerchantDeliveryStatus;
+  label: string;
+}
+
+/** 骑手端要的是精确信息：段次、取送点、餐在哪、谁负责 */
+export interface RiderDeliverySummary {
   status: string;
   label: string;
-  /** 餐现在在谁手上 / 在哪：由状态与任务推出，不另存字段 */
   itemLocation: { kind: 'shop' | 'rider' | 'station' | 'student'; id: string; name: string };
   tasks: DeliveryTaskCore[];
+}
+
+
+/**
+ * 商家汇总状态。
+ *
+ * 履约中的四个内部状态（取餐 / 入站 / 二段接单 / 二段取餐）在商家这里
+ * 都收成一个「配送中」：从商家的角度，餐离开店之后就只有「在路上」这一个事实。
+ * 状态字符串本身也不下发内部值 —— 否则前端从 status 就能数出段次。
+ */
+export function merchantStatusOf(status: string): { status: string; label: string } {
+  if (status === 'rider_assigned') return { status: 'delivering', label: '骑手已接单 · 待取餐' };
+  if (status === 'picked_up' || status === 'at_station' ||
+      status === 'seg2_assigned' || status === 'seg2_picked_up') {
+    return { status: 'delivering', label: '配送中' };
+  }
+  return { status: publicStatusOf(status), label: publicStatusLabel(status) };
 }
 
 const TASK_SQL = `
@@ -962,6 +1002,20 @@ export async function deliveryTasksOf(db: Db | Tx, orderNo: string): Promise<Del
   return rows.map(toTaskCore);
 }
 
+/** 商家汇总：只有状态与一句人话，没有任务、站点、骑手 */
+function merchantDeliveryOf(row: any): MerchantDeliverySummary | undefined {
+  const M: Record<string, MerchantDeliverySummary> = {
+    ready: { status: 'awaiting_rider', label: '待骑手接单' },
+    rider_assigned: { status: 'delivering', label: '骑手已接单 · 待取餐' },
+    picked_up: { status: 'delivering', label: '配送中' },
+    at_station: { status: 'delivering', label: '配送中' },
+    seg2_assigned: { status: 'delivering', label: '配送中' },
+    seg2_picked_up: { status: 'delivering', label: '配送中' },
+    delivered: { status: 'delivered', label: '已送达' }
+  };
+  return M[row.status];
+}
+
 const STAFF_STATUS_LABEL: Record<string, string> = {
   ready: '待骑手接单',
   rider_assigned: '骑手已接单 · 待取餐',
@@ -972,15 +1026,15 @@ const STAFF_STATUS_LABEL: Record<string, string> = {
   delivered: '已送达'
 };
 
-/** 商家 / 骑手看的履约汇总：状态文案 + 餐品位置 + 每段任务 */
-async function deliverySummaryOf(db: Db | Tx, row: any): Promise<DeliverySummary | undefined> {
+/** 骑手端汇总：状态 + 餐品位置 + 每段任务（骑手必须看准） */
+async function riderDeliveryOf(db: Db | Tx, row: any): Promise<RiderDeliverySummary | undefined> {
   if (stageIndexOf(row.status) < 3) return undefined;
 
   const tasks = await deliveryTasksOf(db, row.no);
   const t1 = tasks.find(t => t.segment === 1);
   const t2 = tasks.find(t => t.segment === 2);
 
-  let loc: DeliverySummary['itemLocation'];
+  let loc: RiderDeliverySummary['itemLocation'];
   switch (row.status) {
     case 'picked_up':
       loc = t1 && t1.rider
@@ -1185,7 +1239,7 @@ export async function claimTask(db: Db, rider: RiderInfo, taskId: number): Promi
     const fresh = (await tx.query(`select * from orders where no = $1`, [order.no]))[0];
     return {
       task: toTaskCore((await tx.query(`${TASK_SQL} where t.id = $1`, [taskId]))[0]),
-      order: await buildOrderView(tx, fresh, 'staff'),
+      order: await buildOrderView(tx, fresh, 'rider'),
       action: 'claim', changed: true, previousStatus: expect
     };
   });
@@ -1208,7 +1262,7 @@ export async function pickupTask(db: Db, rider: RiderInfo, taskId: number): Prom
     if (t.status === 'picked_up' || t.status === 'completed') {
       return {
         task: toTaskCore((await tx.query(`${TASK_SQL} where t.id = $1`, [taskId]))[0]),
-        order: await buildOrderView(tx, order, 'staff'),
+        order: await buildOrderView(tx, order, 'rider'),
         action: 'pickup', changed: false, previousStatus: order.status
       };
     }
@@ -1230,7 +1284,7 @@ export async function pickupTask(db: Db, rider: RiderInfo, taskId: number): Prom
     const fresh = (await tx.query(`select * from orders where no = $1`, [order.no]))[0];
     return {
       task: toTaskCore((await tx.query(`${TASK_SQL} where t.id = $1`, [taskId]))[0]),
-      order: await buildOrderView(tx, fresh, 'staff'),
+      order: await buildOrderView(tx, fresh, 'rider'),
       action: 'pickup', changed: true, previousStatus: expect
     };
   });
@@ -1270,7 +1324,7 @@ export async function arriveStation(
     if (t.status === 'completed') {
       return {
         task: toTaskCore((await tx.query(`${TASK_SQL} where t.id = $1`, [taskId]))[0]),
-        order: await buildOrderView(tx, order, 'staff'),
+        order: await buildOrderView(tx, order, 'rider'),
         action: 'arrive', changed: false, previousStatus: order.status
       };
     }
@@ -1304,7 +1358,7 @@ export async function arriveStation(
     const fresh = (await tx.query(`select * from orders where no = $1`, [order.no]))[0];
     return {
       task: toTaskCore((await tx.query(`${TASK_SQL} where t.id = $1`, [taskId]))[0]),
-      order: await buildOrderView(tx, fresh, 'staff'),
+      order: await buildOrderView(tx, fresh, 'rider'),
       action: 'arrive', changed: true, previousStatus: 'picked_up'
     };
   });
@@ -1324,7 +1378,7 @@ export async function deliverTask(db: Db, rider: RiderInfo, taskId: number): Pro
     if (t.status === 'completed') {
       return {
         task: toTaskCore((await tx.query(`${TASK_SQL} where t.id = $1`, [taskId]))[0]),
-        order: await buildOrderView(tx, order, 'staff'),
+        order: await buildOrderView(tx, order, 'rider'),
         action: 'deliver', changed: false, previousStatus: order.status
       };
     }
@@ -1350,7 +1404,7 @@ export async function deliverTask(db: Db, rider: RiderInfo, taskId: number): Pro
     const fresh = (await tx.query(`select * from orders where no = $1`, [order.no]))[0];
     return {
       task: toTaskCore((await tx.query(`${TASK_SQL} where t.id = $1`, [taskId]))[0]),
-      order: await buildOrderView(tx, fresh, 'staff'),
+      order: await buildOrderView(tx, fresh, 'rider'),
       action: 'deliver', changed: true, previousStatus: expect
     };
   });
@@ -1554,7 +1608,9 @@ export async function paymentsOf(db: Db, studentId: string, orderNo: string): Pr
 
   return {
     orderNo: order.no,
-    orderStatus: order.status,
+    /* 支付查询也是学生接口：这里给公开状态，别让 orderStatus 把
+       at_station / seg2_assigned 这类内部值漏出去。 */
+    orderStatus: publicStatusOf(order.status),
     amountCents: Number(order.total_cents),
     attempts: attempts.map(toAttemptView),
     transaction: txns[0] ? toTxnView(txns[0]) : null
@@ -1861,7 +1917,7 @@ export async function merchantQueue(db: Db, sess: MerchantSessionInfo): Promise<
   };
 
   for (const row of rows) {
-    const view = await buildOrderView(db, row, 'staff');
+    const view = await buildOrderView(db, row, 'merchant');
     buckets[QUEUE_BUCKET[row.status] || 'ready'].push(view);
   }
 
@@ -1976,7 +2032,7 @@ export async function merchantTransition(
 
     const fresh = (await tx.query(`select * from orders where no = $1`, [row.no]))[0];
     return {
-      order: await buildOrderView(tx, fresh, 'staff'),
+      order: await buildOrderView(tx, fresh, 'merchant'),
       action,
       changed: !done && fresh.status === spec.to && previousStatus === spec.from,
       previousStatus

@@ -119,8 +119,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（518 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（253 项；真实浏览器点击，含会话隔离、支付、商家接单与骑手履约）
+npm test                       # 接口级集成测试（560 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（259 项；真实浏览器点击，含会话隔离、支付、商家接单与骑手履约）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -478,7 +478,15 @@ ready ──接任务──> rider_assigned ──取餐──> picked_up ──
 | 取餐 / 入站 / 送达 | 任务当前的骑手本人 | 403 `NOT_YOUR_TASK` / 409 `TASK_NOT_*` |
 | 建骑手会话 | 仅本机测试模式 | 403 `DEMO_DISABLED`（生产模式旧 cookie 也 401） |
 
-### 学生只看到公开状态
+### 三种角色三套输出（同一个订单视图，scope 不同）
+
+| 角色 | `status` 是什么 | `delivery` 里有什么 |
+|---|---|---|
+| 学生 | **公开状态**（`pending_payment` … `delivering` / `delivered`） | 没有这个字段 |
+| 商家 | **汇总状态**（待接单 / 制作中 / 待取 / 配送中 / 已送达） | 只有 `{ status, label }`，四个汇总值 |
+| 骑手 | 内部状态（`picked_up` / `at_station` / `seg2_assigned` …） | 段次、取送点、餐品位置、负责骑手、任务列表 |
+
+学生能看到的三处（列表、详情、支付查询）用的都是公开状态：
 
 | 内部状态 | 学生看到的 |
 |---|---|
@@ -486,8 +494,10 @@ ready ──接任务──> rider_assigned ──取餐──> picked_up ──
 | `picked_up` / `at_station` / `seg2_assigned` / `seg2_picked_up` | 配送中 |
 | `delivered` | 已送达 |
 
-`GET /api/orders/:no` 的学生视图没有 `delivery` 字段（骑手、站点、段次都不下发），
-只有 `publicStatus`、`statusLabel` 与六步 `timeline`。商家端与骑手端才带 `delivery` 汇总。
+学生订单对象里**没有** `delivery` 字段，`status` / `publicStatus` / `statusLabel`
+与支付查询的 `orderStatus` 全部落在公开枚举内；时间线只有标签与时间。
+商家看不到段次、中转站、骑手，也拿不到承载这些信息的任务列表。
+骑手端反过来：必须看得准才能送。
 
 ```bash
 # 骑手：建会话 → 看板 → 接任务 → 取餐 → 入站 → 送达
@@ -586,8 +596,8 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 演示控制台
-  tests/integration.test.ts     接口级（518 项，含三种模式、报价、订单、支付、商家接单与骑手履约）
-  tests/page.mjs                页面级（253 项，CDP 真点击，多浏览器上下文）
+  tests/integration.test.ts     接口级（560 项，含三种模式、报价、订单、支付、商家接单、骑手履约与角色可见范围）
+  tests/page.mjs                页面级（259 项，CDP 真点击，多浏览器上下文）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```
