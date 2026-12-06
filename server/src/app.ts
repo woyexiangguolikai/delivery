@@ -527,6 +527,127 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
   app.post('/api/rider/tasks/:id/deliver', riderMove('deliver', (d, r, req) =>
     repo.deliverTask(d, r, taskId(req))));
 
+  /* ---------------- 骑手薪酬 ----------------
+   * 两种身份各看各的：
+   *   骑手 → 只有自己那本账（riderId 来自会话，请求里带也不读）
+   *   站长 → 只有自己站点的人与账（站点来自会话）
+   * 期间统一按北京时间 YYYY-MM，默认当前月。
+   */
+
+  const MANAGER_COOKIE = 'dsh_mgr';
+
+  const findManager = async (req: Request) => {
+    if (!demoEnabled) return null;
+    const mid = readCookie(req, MANAGER_COOKIE);
+    return mid ? repo.managerSession(db, mid) : null;
+  };
+
+  const requireManager = async (req: Request) => {
+    const m = await findManager(req);
+    if (!m) {
+      throw new ApiError(401, 'MANAGER_SESSION_REQUIRED',
+        '没有可信站长身份：请先在已开启的本机测试模式下建立站长会话');
+    }
+    return m;
+  };
+
+  const managerOf = (m: repo.ManagerSessionInfo) => ({
+    managerId: m.id, managerName: m.name,
+    stationId: m.stationId, stationName: m.stationName,
+    siteId: m.siteId, siteName: m.siteName
+  });
+
+  /* 期间参数：不传就取当前北京时间所在月 */
+  const periodOf = (raw: unknown): string => {
+    if (raw === undefined || raw === null || raw === '') {
+      return repo.periodOf(new Date());
+    }
+    const p = need(raw, 'period');
+    if (!/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(p)) {
+      throw bad('BAD_PERIOD', `period 要写成 YYYY-MM，收到 ${p}`);
+    }
+    return p;
+  };
+
+  app.get('/api/manager/session', wrap(async (req, res) => {
+    const m = await findManager(req);
+    if (!m) {
+      res.status(401).json({
+        error: { code: 'MANAGER_SESSION_REQUIRED', message: '还没有建立站长会话' }
+      });
+      return;
+    }
+    res.json({ session: managerOf(m) });
+  }));
+
+  app.post('/api/manager/session', demoGate, wrap(async (req, res) => {
+    const managerId = need(req.body?.managerId, 'managerId');
+    const m = await repo.createManagerSession(db, managerId);
+    res.cookie(MANAGER_COOKIE, m.sessionId, {
+      httpOnly: true, sameSite: 'lax', path: '/', maxAge: 24 * 3600 * 1000
+    });
+    res.status(201).json({ session: managerOf(m) });
+  }));
+
+  app.delete('/api/manager/session', wrap(async (req, res) => {
+    const mid = readCookie(req, MANAGER_COOKIE);
+    if (mid && demoEnabled) await repo.dropManagerSession(db, mid);
+    res.clearCookie(MANAGER_COOKIE, { path: '/' });
+    res.status(204).end();
+  }));
+
+  /* 单价表：页面展示「当时生效的单价」用 */
+  app.get('/api/payroll/rates', wrap(async (_req, res) => {
+    res.json({ rates: await repo.listPayRates(db) });
+  }));
+
+  /* 骑手：自己的账。请求里带 riderId / staffId 都不参与身份判断。 */
+  app.get('/api/payroll/me', wrap(async (req, res) => {
+    const r = await requireRider(req);
+    const period = periodOf(req.query.period);
+    res.json({ payroll: await repo.payrollDetail(db, r.id, period) });
+  }));
+
+  /* 站长：本站点的薪资总览 */
+  app.get('/api/payroll/station', wrap(async (req, res) => {
+    const m = await requireManager(req);
+    const period = periodOf(req.query.period);
+    res.json({ payroll: await repo.stationPayroll(db, m, period) });
+  }));
+
+  /* 站长：某个骑手的明细 —— 必须是自己站点的人 */
+  app.get('/api/payroll/riders/:riderId', wrap(async (req, res) => {
+    const m = await requireManager(req);
+    const riderId = need(req.params.riderId, 'riderId');
+    const rider = (await db.query(`select station_id from riders where id = $1`, [riderId]))[0];
+    if (!rider) throw repo.notFoundRider(riderId);
+    if (rider.station_id !== m.stationId) {
+      throw forbidden('NOT_YOUR_STATION', '这位骑手不在你负责的站点',
+        { riderStationId: rider.station_id, managerStationId: m.stationId });
+    }
+    const period = periodOf(req.query.period);
+    res.json({ payroll: await repo.payrollDetail(db, riderId, period) });
+  }));
+
+  /* 站长：登记一笔线下实付 */
+  app.post('/api/payroll/payouts', wrap(async (req, res) => {
+    const m = await requireManager(req);
+    const amount = Number(req.body?.amountCents);
+    if (!Number.isFinite(amount)) throw bad('BAD_AMOUNT', '缺少 amountCents');
+    const r = await repo.registerPayout(db, m, {
+      riderId: need(req.body?.riderId, 'riderId'),
+      period: periodOf(req.body?.period),
+      amountCents: Math.round(amount),
+      voucherNo: need(req.body?.voucherNo, 'voucherNo'),
+      paidAt: typeof req.body?.paidAt === 'string' ? req.body.paidAt : undefined,
+      note: typeof req.body?.note === 'string' ? req.body.note : ''
+    });
+    res.status(r.changed ? 201 : 200).json({
+      payout: r.payout, changed: r.changed, duplicate: r.duplicate,
+      payroll: r.detail, by: managerOf(m)
+    });
+  }));
+
   /* ---------------- 演示接口（默认关闭） ---------------- */
 
   app.get('/api/demo/overview', demoGate, wrap(async (_req, res) => {
@@ -537,6 +658,22 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
      真实环境里员工身份由登录流程给出，不从这里读。 */
   app.get('/api/demo/merchant-staff', demoGate, wrap(async (_req, res) => {
     res.json({ staff: await repo.listMerchantStaff(db) });
+  }));
+
+  /* 本机测试用的站长清单：只在演示模式提供。 */
+  app.get('/api/demo/station-managers', demoGate, wrap(async (_req, res) => {
+    res.json({ managers: await repo.listStationManagers(db) });
+  }));
+
+  /* 演示：把某一段的完成时间挪到指定时刻（跨年归期验收用，不是产品功能） */
+  app.post('/api/demo/payroll/shift-completion', demoGate, wrap(async (req, res) => {
+    const orderNo = need(req.body?.orderNo, 'orderNo');
+    const segment = Number(req.body?.segment);
+    if (segment !== 1 && segment !== 2) throw bad('BAD_PARAM', 'segment 只能是 1 或 2');
+    const at = need(req.body?.at, 'at');
+    const when = new Date(at);
+    if (isNaN(when.getTime())) throw bad('BAD_PARAM', 'at 不是合法时间');
+    res.json(await repo.shiftSegmentCompletion(db, orderNo, segment as 1 | 2, when.toISOString()));
   }));
 
   /* 本机测试用的骑手清单：同样只在演示模式提供，用来建骑手会话。 */

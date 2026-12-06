@@ -1639,8 +1639,9 @@ try {
 
     /* ---- A. 身份与站点 ---- */
     const riders = await getAt(base6, '/api/demo/riders');
-    eq('32.1 本机测试骑手 4 人、站点 3 个',
-      { riders: 4, stations: 3 },
+    /* #26 的薪酬种子加了第二名兼职（直送单价要由兼职体现），所以是 5 人 */
+    eq('32.1 本机测试骑手 5 人、站点 3 个',
+      { riders: 5, stations: 3 },
       { riders: (riders.body.riders || []).length, stations: (riders.body.stations || []).length });
     eq('32.2 骑手带兼职/全职与所属站点',
       { emp: 'part_time', station: 'xh-z1' },
@@ -2182,6 +2183,463 @@ try {
     await new Promise<void>(r => srv7.close(() => r()));
     await db7.close();
     fs.rmSync(tmp7, { recursive: true, force: true });
+  }
+
+  /* ============ Issue #26：骑手薪酬与线下发薪 ============
+   *
+   * 独立临时库。单价按种子：一段 2 元、二段 3 元、直送 4 元、全职月薪 4,500 元。
+   * 完成时间用演示接口挪到指定月份，这样「按北京时间实际完成时间归期」
+   * 与「12 月 31 日 / 1 月 1 日」这类场景才是真的在库里发生的。
+   */
+
+  console.log('\n三十四、薪酬核算与线下发薪');
+
+  async function openManager(base: string, managerId: string): Promise<{
+    status: number; body: any; cookie: string; setCookie: string
+  }> {
+    const r = await fetch(base + '/api/manager/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ managerId })
+    });
+    const body = await r.json().catch(() => null);
+    const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+    const m = /dsh_mgr=([^;]+)/.exec(raw);
+    return { status: r.status, body, cookie: m ? `dsh_mgr=${m[1]}` : '', setCookie: raw };
+  }
+
+  {
+    const tmp8 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i26-'));
+    let db8 = await openDb({ dataDir: tmp8 });
+    await migrate(db8);
+    await seed(db8);
+
+    let srv8 = createApp(db8, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base8 = await baseOf(srv8);
+
+    const ck = (name: string, cond: boolean, detail = '') => check(name, cond, detail);
+
+    const stu8 = await openSession(base8, 'stu-a');
+    const stuC8 = cookieOf(stu8);
+    const mS8 = await openMerchant(base8, 'staff-xiang-1');
+    const mC8 = cookieOf(mS8);
+    const rA8 = cookieOf(await openRider(base8, 'rider-a'));
+    const rB8 = cookieOf(await openRider(base8, 'rider-b'));
+    const rE8 = cookieOf(await openRider(base8, 'rider-e'));
+    const mgr = await openManager(base8, 'mgr-z1');
+    const mgr2 = await openManager(base8, 'mgr-z1b');
+    const mgrZ2 = await openManager(base8, 'mgr-z2');
+    const MGR = cookieOf(mgr), MGR2 = cookieOf(mgr2), MGRZ2 = cookieOf(mgrZ2);
+
+    const pay8 = (no: string, token: string) =>
+      postAt(base8, `/api/orders/${no}/pay`, { clientToken: token }, stuC8);
+    const board8 = (cookie: any) => getAt(base8, '/api/rider/board', cookie);
+    const move8 = (id: number, action: string, cookie: any, body: any = {}) =>
+      postAt(base8, `/api/rider/tasks/${id}/${action}`, body, cookie);
+    const shift = (orderNo: string, segment: 1 | 2, at: string) =>
+      postAt(base8, '/api/demo/payroll/shift-completion', { orderNo, segment, at });
+    const payrollOf = (cookie: any, riderId: string, period: string) =>
+      getAt(base8, `/api/payroll/riders/${riderId}?period=${period}`, cookie);
+    const payout = (body: any, cookie: any = MGR) =>
+      postAt(base8, '/api/payroll/payouts', body, cookie);
+
+    async function readyOrder8(tag: string): Promise<string> {
+      const made = await postAt(base8, '/api/orders', orderBody('tok-34-' + tag), stuC8);
+      const no = made.body.order.no;
+      await pay8(no, 'pay-34-' + tag);
+      await postAt(base8, `/api/merchant/orders/${no}/accept`, {}, mC8);
+      await postAt(base8, `/api/merchant/orders/${no}/serve`, {}, mC8);
+      return no;
+    }
+    const taskFor = async (no: string, cookie: any, where: 'open' | 'mine' | 'done') =>
+      (await board8(cookie)).body[where].find((t: any) => t.order.no === no);
+
+    /* 接力单：一段的人送到东门站，二段由另一名骑手完成 */
+    async function relay(no: string, first: any, second: any) {
+      const t1 = await taskFor(no, first, 'open');
+      await move8(t1.id, 'claim', first);
+      await move8(t1.id, 'pickup', first);
+      await move8(t1.id, 'arrive', first, { stationId: 'xh-z1' });
+      const t2 = await taskFor(no, second, 'open');
+      await move8(t2.id, 'claim', second);
+      await move8(t2.id, 'pickup', second);
+      await move8(t2.id, 'deliver', second);
+    }
+    async function direct(no: string, who: any) {
+      const t = await taskFor(no, who, 'open');
+      await move8(t.id, 'claim', who);
+      await move8(t.id, 'pickup', who);
+      await move8(t.id, 'deliver', who);
+    }
+
+    /* ---- A. 两笔接力交换分工 + 一笔直送，全部归到 2026-11 ---- */
+    const NO1 = await readyOrder8('p1');
+    await relay(NO1, rA8, rB8);          // A 一段（2 元）· B 二段
+    const NO2 = await readyOrder8('p2');
+    await relay(NO2, rB8, rA8);          // B 一段 · A 二段（3 元）
+    const NO3 = await readyOrder8('p3');
+    await direct(NO3, rE8);              // 直送（4 元），由第二位兼职完成
+
+    const nov = '2026-11';
+    const NOV_SEG1 = '2026-11-10T18:00:00+08:00';
+    const NOV_SEG2 = '2026-11-10T19:00:00+08:00';
+    await shift(NO1, 1, NOV_SEG1);
+    await shift(NO1, 2, NOV_SEG2);
+    await shift(NO2, 1, '2026-11-11T18:00:00+08:00');
+    await shift(NO2, 2, '2026-11-11T19:00:00+08:00');
+    await shift(NO3, 1, '2026-11-12T12:00:00+08:00');
+
+    const aNov = (await payrollOf(MGR, 'rider-a', nov)).body.payroll;
+    eq('34.1 兼职 A 十一月两笔计件：一段 2 元 + 二段 3 元', 500, aNov.payableCents);
+    eq('34.2 A 的账拆成两行，按段各一行', ['seg1', 'seg2'], aNov.lines.map((l: any) => l.kind));
+    eq('34.3 每一行都能追到订单号、段次、完成时间与单价',
+      [
+        { no: NO1, seg: 1, unit: 200, amount: 200 },
+        { no: NO2, seg: 2, unit: 300, amount: 300 }
+      ],
+      aNov.lines.map((l: any) => ({ no: l.orderNo, seg: l.segment, unit: l.unitCents, amount: l.amountCents })));
+    ck('34.4 完成时间是北京时间落点', true,
+      aNov.lines.every((l: any) => l.completedAt.startsWith('2026-11-')));
+    ck('34.5 单价带着版本与生效日，能回溯',
+      aNov.lines.every((l: any) => l.rateId && l.rateEffectiveFrom === '2026-01-01'),
+      JSON.stringify(aNov.lines.map((l: any) => [l.rateId, l.rateEffectiveFrom])));
+
+    const bNov = (await payrollOf(MGR, 'rider-b', nov)).body.payroll;
+    eq('34.6 全职 B 十一月是一笔月薪 4,500 元', { lines: 1, amount: 450000 },
+      { lines: bNov.lines.length, amount: bNov.payableCents });
+    eq('34.7 B 的月薪行是 monthly、没有订单号', { kind: 'monthly', orderNo: null },
+      { kind: bNov.lines[0].kind, orderNo: bNov.lines[0].orderNo });
+    eq('34.8 同一份工作量记在旁边：一段 1、二段 1',
+      [1, 1, 0], [bNov.workload.seg1, bNov.workload.seg2, bNov.workload.direct]);
+
+    const eNov = (await payrollOf(MGR, 'rider-e', nov)).body.payroll;
+    eq('34.9 直送单独核对单价：4 元一笔', { kind: 'direct', unit: 400, amount: 400 },
+      { kind: eNov.lines[0].kind, unit: eNov.lines[0].unitCents, amount: eNov.lines[0].amountCents });
+
+    /* ---- B. 跨年：一段 12-31 完成、二段 1-1 完成 ---- */
+    const NO4 = await readyOrder8('ny');
+    await relay(NO4, rA8, rE8);
+    await shift(NO4, 1, '2026-12-31T22:30:00+08:00');
+    await shift(NO4, 2, '2027-01-01T00:30:00+08:00');
+
+    const aDec = (await payrollOf(MGR, 'rider-a', '2026-12')).body.payroll;
+    const eJan = (await payrollOf(MGR, 'rider-e', '2027-01')).body.payroll;
+    const eDec = (await payrollOf(MGR, 'rider-e', '2026-12')).body.payroll;
+    const aJan = (await payrollOf(MGR, 'rider-a', '2027-01')).body.payroll;
+
+    eq('34.10 一段落在十二月（北京时间 12-31 22:30）', { period: '2026-12', amount: 200 },
+      { period: aDec.lines[0]?.period, amount: aDec.payableCents });
+    eq('34.11 二段落在次年一月（北京时间 01-01 00:30）', { period: '2027-01', amount: 300 },
+      { period: eJan.lines[0]?.period, amount: eJan.payableCents });
+    eq('34.12 两段没有落到同一个月', { dec: 0, jan: 0 },
+      { dec: eDec.payableCents, jan: aJan.payableCents });
+
+    /* ---- C. 分次发薪、重复凭证、超额 ---- */
+    const pay1 = await payout({
+      riderId: 'rider-a', period: nov, amountCents: 200, voucherNo: 'PV-2026-11-001'
+    });
+    eq('34.13 先登记 2 元 → 201', 201, pay1.status);
+    eq('34.14 登记后仍欠 3 元', { paid: 200, balance: 300 },
+      { paid: pay1.body.payroll.paidCents, balance: pay1.body.payroll.balanceCents });
+    eq('34.15 实付记录带金额、付款时间、经办人与凭证号',
+      { amount: 200, handler: 'mgr-z1', voucher: 'PV-2026-11-001', station: 'xh-z1', hasAt: true },
+      {
+        amount: pay1.body.payout.amountCents, handler: pay1.body.payout.handlerId,
+        voucher: pay1.body.payout.voucherNo, station: pay1.body.payout.stationId,
+        hasAt: !isNaN(Date.parse(pay1.body.payout.paidAt))
+      });
+
+    const dupVoucher = await payout({
+      riderId: 'rider-a', period: nov, amountCents: 200, voucherNo: 'PV-2026-11-001'
+    });
+    eq('34.16 同一张凭证再提交 → 200、不新增', { status: 200, changed: false, duplicate: true },
+      { status: dupVoucher.status, changed: dupVoucher.body.changed, duplicate: dupVoucher.body.duplicate });
+    eq('34.17 重复凭证后仍欠 3 元', { paid: 200, balance: 300 },
+      { paid: dupVoucher.body.payroll.paidCents, balance: dupVoucher.body.payroll.balanceCents });
+    eq('34.18 库里仍只有一笔实付', 1, Number((await db8.query(
+      `select count(*)::int c from payroll_payouts where rider_id = 'rider-a' and period = $1`,
+      [nov]))[0].c));
+
+    const over = await payout({
+      riderId: 'rider-a', period: nov, amountCents: 400, voucherNo: 'PV-2026-11-002'
+    });
+    eq('34.19 超过待付余额 → 409', 409, over.status);
+    eq('34.20 错误码 PAYOUT_OVER_BALANCE', 'PAYOUT_OVER_BALANCE', over.body.error.code);
+    eq('34.21 超额不落库、余额不变', { count: 1, balance: 300 },
+      {
+        count: Number((await db8.query(
+          `select count(*)::int c from payroll_payouts where rider_id = 'rider-a' and period = $1`,
+          [nov]))[0].c),
+        balance: (await payrollOf(MGR, 'rider-a', nov)).body.payroll.balanceCents
+      });
+
+    const pay2 = await payout({
+      riderId: 'rider-a', period: nov, amountCents: 300, voucherNo: 'PV-2026-11-002'
+    });
+    eq('34.22 再登记 3 元后结清', { status: 201, balance: 0, paid: 500 },
+      { status: pay2.status, balance: pay2.body.payroll.balanceCents, paid: pay2.body.payroll.paidCents });
+
+    /* 全职月薪也分两次结清 */
+    const b1 = await payout({
+      riderId: 'rider-b', period: nov, amountCents: 200000, voucherNo: 'PV-2026-11-101'
+    });
+    const b2 = await payout({
+      riderId: 'rider-b', period: nov, amountCents: 250000, voucherNo: 'PV-2026-11-102'
+    });
+    eq('34.23 全职 4,500 元分两次结清', { b1: 201, b2: 201, balance: 0, paid: 450000 },
+      { b1: b1.status, b2: b2.status, balance: b2.body.payroll.balanceCents, paid: b2.body.payroll.paidCents });
+    eq('34.24 两次实付凭证都在', 2, b2.body.payroll.payouts.length);
+
+    eq('34.25 同一张凭证登记给另一位骑手 → 409', 409,
+      (await payout({ riderId: 'rider-e', period: nov, amountCents: 100, voucherNo: 'PV-2026-11-001' })).status);
+    eq('34.26 错误码 VOUCHER_USED', 'VOUCHER_USED',
+      (await payout({ riderId: 'rider-e', period: nov, amountCents: 100, voucherNo: 'PV-2026-11-001' })).body.error.code);
+
+    /* ---- D. 两名经办人同时登记：余额仍然准确 ---- */
+    /* A 十二月 200 元；两人同时各登记 100 → 都成功、余额归零 */
+    const [c1, c2] = await Promise.all([
+      payout({ riderId: 'rider-a', period: '2026-12', amountCents: 100, voucherNo: 'PV-2026-12-001' }, MGR),
+      payout({ riderId: 'rider-a', period: '2026-12', amountCents: 100, voucherNo: 'PV-2026-12-002' }, MGR2)
+    ]);
+    eq('34.27 两人同时登记各 100 元都成功', [201, 201], [c1.status, c2.status]);
+    const aDec2 = (await payrollOf(MGR, 'rider-a', '2026-12')).body.payroll;
+    eq('34.28 并发后待付余额为 0', { paid: 200, balance: 0 },
+      { paid: aDec2.paidCents, balance: aDec2.balanceCents });
+    eq('34.29 两笔实付都记在案', 2, aDec2.payouts.length);
+    ck('34.30 两笔分别记在两位经办人名下',
+      new Set(aDec2.payouts.map((p: any) => p.handlerId)).size === 2,
+      JSON.stringify(aDec2.payouts.map((p: any) => p.handlerId)));
+
+    /* 余额 0 之后再有人想登记 → 被拒，不会出现负余额 */
+    eq('34.31 结清后再登记 → 409', 409,
+      (await payout({ riderId: 'rider-a', period: '2026-12', amountCents: 1, voucherNo: 'PV-2026-12-003' }, MGR2)).status);
+    eq('34.32 余额没有变成负数', 0,
+      (await payrollOf(MGR, 'rider-a', '2026-12')).body.payroll.balanceCents);
+
+    /* 两个人同时抢最后 200 元余额：一个成功、一个超额 */
+    const NO5 = await readyOrder8('race');
+    await relay(NO5, rA8, rB8);
+    await shift(NO5, 1, '2027-02-05T12:00:00+08:00');
+    await shift(NO5, 2, '2027-02-05T13:00:00+08:00');
+    const [d1, d2] = await Promise.all([
+      payout({ riderId: 'rider-a', period: '2027-02', amountCents: 150, voucherNo: 'PV-2027-02-001' }, MGR),
+      payout({ riderId: 'rider-a', period: '2027-02', amountCents: 150, voucherNo: 'PV-2027-02-002' }, MGR2)
+    ]);
+    eq('34.33 两人同时抢同一个余额：一成一拒', [201, 409].sort(), [d1.status, d2.status].sort());
+    const feb = (await payrollOf(MGR, 'rider-a', '2027-02')).body.payroll;
+    eq('34.34 实付没有超过应付', { paid: 150, balance: 50, payable: 200 },
+      { paid: feb.paidCents, balance: feb.balanceCents, payable: feb.payableCents });
+
+    /* ---- E. 权限：站长只看本站、骑手只看自己 ---- */
+    eq('34.35 别的站长看本站骑手的明细 → 403', 403,
+      (await payrollOf(MGRZ2, 'rider-a', nov)).status);
+    eq('34.36 错误码 NOT_YOUR_STATION', 'NOT_YOUR_STATION',
+      (await payrollOf(MGRZ2, 'rider-a', nov)).body.error.code);
+    eq('34.37 别的站长给本站骑手登记实付 → 403', 403,
+      (await payout({ riderId: 'rider-a', period: nov, amountCents: 1, voucherNo: 'PV-X' }, MGRZ2)).status);
+
+    const st = await getAt(base8, `/api/payroll/station?period=${nov}`, MGR);
+    /* 排序是「兼职在前、再按 id」，所以顺序是 a / e / b */
+    eq('34.38 本站总览只列本站骑手', ['rider-a', 'rider-e', 'rider-b'],
+      (st.body.payroll.rows || []).map((r: any) => r.rider.id));
+    eq('34.39 总览合计与逐人一致', st.body.payroll.totals.payableCents,
+      (st.body.payroll.rows || []).reduce((a: number, r: any) => a + r.payableCents, 0));
+
+    const meA = await getAt(base8, `/api/payroll/me?period=${nov}`, rA8);
+    eq('34.40 骑手查到自己的账', 500, meA.body.payroll.payableCents);
+    eq('34.41 骑手带别人的 riderId 也只回自己', 'rider-a',
+      (await getAt(base8, `/api/payroll/me?period=${nov}&riderId=rider-b`, rA8)).body.payroll.rider.id);
+    eq('34.42 骑手不能看站点总览 → 401', 401,
+      (await getAt(base8, '/api/payroll/station', rA8)).status);
+    eq('34.43 学生会话查薪资 → 401', 401, (await getAt(base8, '/api/payroll/station', stuC8)).status);
+    eq('34.44 商家会话查薪资 → 401', 401, (await getAt(base8, '/api/payroll/station', mC8)).status);
+    eq('34.45 无会话登记实付 → 401', 401,
+      (await postAt(base8, '/api/payroll/payouts',
+        { riderId: 'rider-a', period: nov, amountCents: 1, voucherNo: 'PV-NONE' })).status);
+
+    eq('34.46 默认模式建站长会话 → 403', 403,
+      (await openManager(BASE_DEFAULT, 'mgr-z1')).status);
+    eq('34.47 生产模式即使误开开关也 403', 403,
+      (await openManager(BASE_PROD, 'mgr-z1')).status);
+    eq('34.48 生产模式不认早先的站长 cookie → 401', 401,
+      (await getAt(BASE_PROD, '/api/payroll/station', MGR)).status);
+
+    /* ---- F. 重启后应付、实付、余额与凭证都还在 ---- */
+    const beforeRestart = (await payrollOf(MGR, 'rider-a', nov)).body.payroll;
+    await new Promise<void>(r => srv8.close(() => r()));
+    await db8.close();
+    db8 = await openDb({ dataDir: tmp8 });
+    srv8 = createApp(db8, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base8 = await baseOf(srv8);
+
+    const afterRestart = (await payrollOf(MGR, 'rider-a', nov)).body.payroll;
+    eq('34.49 重启后应付、实付、余额不变',
+      { payable: 500, paid: 500, balance: 0 },
+      { payable: afterRestart.payableCents, paid: afterRestart.paidCents, balance: afterRestart.balanceCents });
+    eq('34.50 重启后两张原始凭证都在',
+      [{ v: 'PV-2026-11-001', a: 200 }, { v: 'PV-2026-11-002', a: 300 }],
+      afterRestart.payouts.map((p: any) => ({ v: p.voucherNo, a: p.amountCents })));
+    eq('34.51 重启后经办人与付款时间仍可读',
+      true, afterRestart.payouts.every((p: any) => p.handlerId && !isNaN(Date.parse(p.paidAt))));
+    eq('34.52 重启后同一张凭证仍然幂等', { status: 200, changed: false },
+      await (async () => {
+        const r = await payout({ riderId: 'rider-a', period: nov, amountCents: 200, voucherNo: 'PV-2026-11-001' });
+        return { status: r.status, changed: r.body.changed };
+      })());
+    eq('34.53 重启后余额仍为 0', 0,
+      (await payrollOf(MGR, 'rider-a', nov)).body.payroll.balanceCents);
+
+    /* ---- G. 单价版本：后加的单价不影响已经过去的月份 ---- */
+    const aNovBefore = (await payrollOf(MGR, 'rider-a', nov)).body.payroll.lines
+      .map((l: any) => [l.completedAt, l.rateId, l.unitCents]);
+    await db8.query(
+      `insert into pay_rates (id, kind, amount_cents, effective_from, note)
+       values ('rate-seg1-2026b', 'seg1', 250, '2026-12-15', '验收：调价从 12-15 起')`);
+    const aNovAfter = (await payrollOf(MGR, 'rider-a', nov)).body.payroll;
+    eq('34.54 新增单价后十一月的账一分不变', 500, aNovAfter.payableCents);
+    eq('34.55 十一月的每一行仍指向原来那版单价',
+      aNovBefore, aNovAfter.lines.map((l: any) => [l.completedAt, l.rateId, l.unitCents]));
+    eq('34.56 十二月 31 日完成的那一段改用新单价 2.5 元', { unit: 250, rate: 'rate-seg1-2026b' },
+      {
+        unit: (await payrollOf(MGR, 'rider-a', '2026-12')).body.payroll.lines[0].unitCents,
+        rate: (await payrollOf(MGR, 'rider-a', '2026-12')).body.payroll.lines[0].rateId
+      });
+
+    /* 重复核算：连算三次结果一致 */
+    const runs = [];
+    for (let i = 0; i < 3; i++) {
+      runs.push((await payrollOf(MGR, 'rider-a', nov)).body.payroll.payableCents);
+    }
+    eq('34.57 重复核算三次总额一致', [500, 500, 500], runs);
+
+    /* 参数与边界 */
+    eq('34.58 期间格式不对 → 400', 'BAD_PERIOD',
+      (await getAt(base8, '/api/payroll/riders/rider-a?period=2026-13', MGR)).body.error.code);
+    eq('34.59 实付金额为 0 → 400', 'BAD_AMOUNT',
+      (await payout({ riderId: 'rider-a', period: nov, amountCents: 0, voucherNo: 'PV-ZERO' })).body.error.code);
+    eq('34.60 缺凭证号 → 400', 'MISSING_PARAM',
+      (await payout({ riderId: 'rider-a', period: nov, amountCents: 1 })).body.error.code);
+    eq('34.61 不存在的骑手 → 404', 404,
+      (await payout({ riderId: 'nope', period: nov, amountCents: 1, voucherNo: 'PV-NOPE' })).status);
+
+    /* ================= 第三十五节 · 退回项：零单月薪、凭证授权与冲突 ================= */
+    console.log('\n三十五、全职零单月薪与凭证重试的授权/冲突');
+
+    /* 两名测试用全职：一个已离职（离职后的整月不出账），一个月中入职（折算规则未定） */
+    await db8.query(
+      `insert into riders (id, name, employment, station_id, active, hired_on, left_on) values
+         ('rider-x1', '已离职全职', 'full_time', 'yg-z1', true, '2026-01-01', '2027-03-31'),
+         ('rider-x2', '月中入职全职', 'full_time', 'xh-z2', true, '2027-06-15', null)`);
+    const MGRY = cookieOf(await openManager(base8, 'mgr-yg'));
+
+    const zeroMonth = '2027-06';
+    const bZero = (await payrollOf(MGR, 'rider-b', zeroMonth)).body.payroll;
+    eq('35.1 全职 B 整月在职、零单 → 应付 4,500 元', 450000, bZero.payableCents);
+    eq('35.2 工作量如实为 0', { seg1: 0, seg2: 0, direct: 0 },
+      { seg1: bZero.workload.seg1, seg2: bZero.workload.seg2, direct: bZero.workload.direct });
+    eq('35.3 基本工资行恰好一条、且没有订单号', { n: 1, kind: 'monthly', orderNo: null },
+      { n: bZero.lines.length, kind: bZero.lines[0]?.kind, orderNo: bZero.lines[0]?.orderNo });
+    eq('35.4 这个月判定为整月在职', 'covered', bZero.employment.monthStatus);
+
+    const stZero = (await getAt(base8, `/api/payroll/station?period=${zeroMonth}`, MGR)).body.payroll;
+    const bRowZero = stZero.rows.find((r: any) => r.rider.id === 'rider-b');
+    eq('35.5 站长总览里 B 同样是 4,500 元、待付 4,500',
+      { payable: 450000, balance: 450000 },
+      { payable: bRowZero.payableCents, balance: bRowZero.balanceCents });
+
+    const bSelf = (await getAt(base8, `/api/payroll/me?period=${zeroMonth}`, rB8)).body.payroll;
+    eq('35.6 B 本人看到同一结果（应付/工作量/笔数）',
+      { payable: 450000, w: 0, lines: 1 },
+      { payable: bSelf.payableCents, w: bSelf.workload.seg1 + bSelf.workload.seg2 + bSelf.workload.direct,
+        lines: bSelf.lines.length });
+
+    const aZero = (await payrollOf(MGR, 'rider-a', zeroMonth)).body.payroll;
+    eq('35.7 兼职零单仍是 0 元、没有应付行', { payable: 0, lines: 0 },
+      { payable: aZero.payableCents, lines: aZero.lines.length });
+
+    const beforeHire = (await payrollOf(MGR, 'rider-b', '2025-12')).body.payroll;
+    eq('35.8 入职前的整月不出工资', { payable: 0, status: 'outside' },
+      { payable: beforeHire.payableCents, status: beforeHire.employment.monthStatus });
+
+    const afterLeft = (await payrollOf(MGRY, 'rider-x1', '2027-04')).body.payroll;
+    eq('35.9 离职后的整月不出工资', { payable: 0, status: 'outside' },
+      { payable: afterLeft.payableCents, status: afterLeft.employment.monthStatus });
+    const lastMonth = (await payrollOf(MGRY, 'rider-x1', '2027-03')).body.payroll;
+    eq('35.10 离职当月（整月在职到 3-31）仍是 4,500 元', 450000, lastMonth.payableCents);
+
+    const partial = (await payrollOf(MGRZ2, 'rider-x2', zeroMonth)).body.payroll;
+    eq('35.11 月中入职的月份：不出账，并明确标注折算未定',
+      { payable: 0, status: 'partial', pending: true, days: 16, monthDays: 30 },
+      { payable: partial.payableCents, status: partial.employment.monthStatus,
+        pending: partial.employment.prorationPending,
+        days: partial.employment.coveredDays, monthDays: partial.employment.monthDays });
+    const nextMonth = (await payrollOf(MGRZ2, 'rider-x2', '2027-07')).body.payroll;
+    eq('35.12 次月整月在职：同样零单也给 4,500 元', 450000, nextMonth.payableCents);
+
+    /* ---- 分次登记并结清零单月薪 ---- */
+    const z1 = await payout({ riderId: 'rider-b', period: zeroMonth, amountCents: 200000, voucherNo: 'PV-Z6-001' });
+    eq('35.13 先登记 2,000 元 → 待付 2,500 元', { status: 201, balance: 250000 },
+      { status: z1.status, balance: z1.body.payroll.balanceCents });
+    const z2 = await payout({ riderId: 'rider-b', period: zeroMonth, amountCents: 250000, voucherNo: 'PV-Z6-002' });
+    eq('35.14 再登记 2,500 元 → 结清', { status: 201, balance: 0 },
+      { status: z2.status, balance: z2.body.payroll.balanceCents });
+    const bSelfAfter = (await getAt(base8, `/api/payroll/me?period=${zeroMonth}`, rB8)).body.payroll;
+    eq('35.15 B 本人看到已结清、两张凭证都在',
+      { paid: 450000, balance: 0, vouchers: 2 },
+      { paid: bSelfAfter.paidCents, balance: bSelfAfter.balanceCents, vouchers: bSelfAfter.payouts.length });
+
+    /* ---- 凭证重试：授权先于查凭证，业务事实不一致就明确冲突 ---- */
+    const PORT = '2027-09';       // B 整月在职、零单，余额 4,500 元
+    const OTHER = '2027-10';      // 另一个同样有余额的期间，用来验「同凭证改期间」
+    const vv = 'PV-Z9-AUTH';
+    const first = await payout({ riderId: 'rider-b', period: PORT, amountCents: 1000, voucherNo: vv });
+    eq('35.16 首次登记成功', 201, first.status);
+    const retryOk = await payout({ riderId: 'rider-b', period: PORT, amountCents: 1000, voucherNo: vv });
+    eq('35.17 合法重试：幂等返回原记录', { status: 200, duplicate: true },
+      { status: retryOk.status, duplicate: retryOk.body.duplicate });
+    eq('35.18 合法重试保留首次实际登记人',
+      first.body.payout.handlerId, retryOk.body.payout.handlerId);
+
+    const wrongAmount = await payout({ riderId: 'rider-b', period: PORT, amountCents: 2000, voucherNo: vv });
+    eq('35.19 同凭证改金额 → 409 明确冲突', { status: 409, code: 'VOUCHER_CONFLICT', field: 'amountCents' },
+      { status: wrongAmount.status, code: wrongAmount.body.error?.code, field: wrongAmount.body.error?.details?.field });
+    const wrongPeriod = await payout({ riderId: 'rider-b', period: OTHER, amountCents: 1000, voucherNo: vv });
+    eq('35.20 同凭证改期间 → 409 明确冲突', { status: 409, code: 'VOUCHER_CONFLICT', field: 'period' },
+      { status: wrongPeriod.status, code: wrongPeriod.body.error?.code, field: wrongPeriod.body.error?.details?.field });
+    eq('35.21 两次冲突都没有改动账目', { rows: 1, amount: 1000, balance: 449000 },
+      { rows: Number((await db8.query(
+        `select count(*)::int as n from payroll_payouts where voucher_no=$1`, [vv]))[0].n),
+        amount: Number((await db8.query(
+          `select amount_cents from payroll_payouts where voucher_no=$1`, [vv]))[0].amount_cents),
+        balance: (await payrollOf(MGR, 'rider-b', PORT)).body.payroll.balanceCents });
+
+    const wrongRider = await payout({ riderId: 'rider-a', period: PORT, amountCents: 1000, voucherNo: vv });
+    eq('35.22 同凭证改骑手 → 409', { status: 409, code: 'VOUCHER_USED' },
+      { status: wrongRider.status, code: wrongRider.body.error?.code });
+    check('35.23 冲突响应里不含原骑手信息',
+      !JSON.stringify(wrongRider.body).includes('rider-b'),
+      JSON.stringify(wrongRider.body));
+
+    /* 无权站长：即使凭证已存在，也拿不到明细、原实付或他站人员信息 */
+    const unauthorized = await payout(
+      { riderId: 'rider-b', period: PORT, amountCents: 1000, voucherNo: vv }, MGRZ2);
+    eq('35.24 无权处理该骑手的站长：凭证已存在也仍是 403', { status: 403, code: 'NOT_YOUR_STATION' },
+      { status: unauthorized.status, code: unauthorized.body.error?.code });
+    check('35.25 403 响应里没有工资明细、也没有原实付记录',
+      !('payroll' in (unauthorized.body || {})) && !('payout' in (unauthorized.body || {}))
+      && !JSON.stringify(unauthorized.body).includes(vv),
+      JSON.stringify(unauthorized.body));
+    const peek = await getAt(base8, `/api/payroll/riders/rider-b?period=${PORT}`, MGRZ2);
+    eq('35.26 无权站长查该骑手明细仍是 403、不给数据', { status: 403, hasPayroll: false },
+      { status: peek.status, hasPayroll: 'payroll' in (peek.body || {}) });
+
+    /* 撤一条能证明「改期间没落库」的对照：其它期间确实没有这张凭证 */
+    eq('35.27 另一期间没有新增这条凭证', 0, Number((await db8.query(
+      `select count(*)::int as n from payroll_payouts where voucher_no=$1 and period=$2`, [vv, OTHER]))[0].n));
+
+    await new Promise<void>(r => srv8.close(() => r()));
+    await db8.close();
+    fs.rmSync(tmp8, { recursive: true, force: true });
   }
 
   /* ---------------- 汇总 ---------------- */

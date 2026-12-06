@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx tests/integration.test.ts",
     "test:page": "node tests/page.mjs",
-    "test:startup": "tsx tests/startup.test.ts"
+    "test:startup": "tsx tests/startup.test.ts",
+    "test:concurrency": "tsx tests/concurrency.pg.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
@@ -20,9 +21,11 @@
     "pg": "^8.23.1"
   },
   "devDependencies": {
+    "@embedded-postgres/windows-x64": "^19.0.0-beta.20",
     "@types/express": "^4.17.25",
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
+    "embedded-postgres": "^19.0.0-beta.20",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }

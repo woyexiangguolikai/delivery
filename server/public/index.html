@@ -14,6 +14,10 @@
   <div class="appbar appbar--plain" id="bar">
     <h1>点餐</h1>
     <!-- 演示控制台的入口由服务端决定：/api/health 说演示模式开着才显示 -->
+    <button class="icon-btn" id="payroll-btn" style="display:none" onclick="location.href='/payroll.html'"
+            aria-label="骑手薪酬" title="骑手薪酬（明细与发薪）">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="19" height="13" rx="2.5"/><path d="M2.5 10.5h19"/><path d="M16 15h2"/></svg>
+    </button>
     <button class="icon-btn" id="rider-btn" style="display:none" onclick="location.href='/rider.html'"
             aria-label="骑手任务板" title="骑手任务板（取餐与送达）">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="17.5" r="3.5"/><circle cx="18.5" cy="17.5" r="3.5"/><path d="M15 6h4l1.5 4M5.5 17.5 9 8h4l3 5.5H2"/></svg>

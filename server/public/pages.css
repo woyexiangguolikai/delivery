@@ -341,3 +341,81 @@ body.console-body{margin:0;background:var(--page);color:var(--ink-1);font-size:1
 /* 送达是个「完成」信号：用青，不用品牌红。
    订单还没有完成时红色代表「正在发生」，完成后换成青，扫一眼就知道收尾了。 */
 .order-hero[data-public="delivered"] .st{color:var(--jade)}
+
+/* ---------- 骑手薪酬（Issue #26） ----------
+   三个数字（应付 / 已实付 / 待付）在最上面，明细与凭证依次往下。
+   待付为 0 时用青，代表结清；还有余额时用品牌红。 */
+.pr-period{display:flex;align-items:center;gap:8px;margin:2px 0 10px}
+.pr-step{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;
+  background:var(--inset);color:var(--ink-2);flex:none}
+.pr-step svg{width:16px;height:16px}
+.pr-step:first-child svg{transform:rotate(180deg)}
+.pr-now{flex:1;text-align:center;line-height:1.2}
+.pr-now b{display:block;font-family:var(--mono);font-size:16px;font-weight:600;letter-spacing:.01em}
+.pr-now span{display:block;font-size:11px;color:var(--ink-3);margin-top:2px}
+
+.pr-head{padding:2px 0 0}
+.pr-head h2{font-size:17px;font-weight:750;letter-spacing:-.01em}
+.pr-head h2 span{font-size:12px;font-weight:500;color:var(--ink-3);margin-left:6px}
+.pr-head .sub{font-size:11.5px;color:var(--ink-3);margin-top:4px}
+
+.pr-totals{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px}
+.pr-totals .it{background:var(--bg);border:1px solid var(--border);border-radius:12px;
+  padding:10px 12px;box-shadow:var(--shadow)}
+.pr-totals .it span{display:block;font-size:11px;color:var(--ink-3)}
+.pr-totals .it b{display:block;font-family:var(--mono);font-size:15px;font-weight:600;margin-top:3px}
+.pr-totals .it.due b{color:var(--accent-deep)}
+.pr-totals .it.clear b{color:var(--jade)}
+
+.pr-riders{margin-top:10px;border-radius:14px;overflow:hidden}
+.pr-rider{display:flex;align-items:center;gap:10px;width:100%;text-align:left;
+  padding:12px 14px;background:var(--bg);border:1px solid var(--border);border-radius:12px;
+  margin-bottom:8px;color:inherit;font:inherit}
+.pr-rider.on{border-color:rgba(184,55,24,.5);background:var(--accent-soft)}
+.pr-rider .nm{flex:1;min-width:0;font-size:14px;font-weight:650}
+.pr-rider .nm i{font-style:normal;font-size:11px;color:var(--ink-3);margin-left:6px;font-weight:500}
+.pr-rider .amt{text-align:right;flex:none}
+.pr-rider .amt b{display:block;font-family:var(--mono);font-size:13.5px;font-weight:600}
+.pr-rider .amt em{display:block;font-style:normal;font-size:11px;margin-top:2px;color:var(--ink-3)}
+.pr-rider .amt em.due{color:var(--accent-deep)}
+.pr-rider .amt em.clear{color:var(--jade)}
+
+.pr-detail{margin-top:14px}
+.pr-detail h3{font-size:15px;font-weight:700}
+.pr-detail h3 span{font-size:11.5px;font-weight:500;color:var(--ink-3);margin-left:6px}
+.pr-work{margin-top:6px;font-size:11.5px;color:var(--ink-3)}
+
+/* 任职期间说明：整月在职 / 月中入离职 / 不在职，三句话决定月薪出不出账 */
+.pr-emp{margin-top:6px;font-size:11.5px;color:var(--ink-3);line-height:1.6}
+.pr-emp--warn{color:var(--accent-deep);background:var(--accent-soft,#fdf3e7);
+  border-radius:8px;padding:7px 9px;margin-top:8px}
+.pr-rider .nm i.warn{color:var(--accent-deep);border-color:currentColor}
+
+.pr-lines,.pr-payouts{margin-top:2px}
+.pr-lines .ln,.pr-payouts .po{background:var(--bg);border:1px solid var(--border);border-radius:11px;
+  padding:10px 12px;margin-bottom:8px}
+.pr-lines .l{display:flex;align-items:baseline;gap:8px;font-size:13.5px}
+.pr-lines .l b{font-weight:650;flex:none}
+.pr-lines .l span{font-size:11.5px;color:var(--ink-3);min-width:0;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.pr-lines .l em{margin-left:auto;font-style:normal;font-family:var(--mono);font-weight:600;flex:none}
+.pr-lines .s,.pr-payouts .s{font-size:11px;color:var(--ink-3);margin-top:4px;line-height:1.5}
+.pr-payouts .l{display:flex;align-items:baseline;gap:8px}
+.pr-payouts .l b{font-family:var(--mono);font-size:14px;font-weight:600}
+.pr-payouts .l span{margin-left:auto;font-size:11px;color:var(--ink-3)}
+
+.pr-form{margin-top:12px;padding:14px 16px;border-radius:14px;background:var(--bg);
+  border:1px solid var(--border);box-shadow:var(--shadow)}
+.pr-form .hd{font-size:13px;font-weight:700;margin-bottom:10px}
+.pr-form label{display:block;font-size:11px;color:var(--ink-3);margin:8px 0 5px}
+.pr-form input{width:100%;height:38px;border:1px solid var(--border-2);border-radius:9px;
+  background:var(--bg);padding:0 10px;font:inherit;font-size:13px}
+.pr-form .btn{margin-top:12px}
+.pr-form p{margin-top:8px}
+
+.pr-clear{margin-top:12px;padding:12px 14px;border-radius:12px;background:var(--jade-soft);
+  border:1px solid rgba(44,107,74,.22);color:var(--jade);font-size:12.5px;font-weight:650}
+
+.pr-picks{width:100%;display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.pr-picks .t{font-size:11px;color:var(--ink-3);letter-spacing:.02em}
+.pr-picks .btn{width:100%}
