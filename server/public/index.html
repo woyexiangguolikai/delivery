@@ -14,6 +14,10 @@
   <div class="appbar appbar--plain" id="bar">
     <h1>点餐</h1>
     <!-- 演示控制台的入口由服务端决定：/api/health 说演示模式开着才显示 -->
+    <button class="icon-btn" id="merchant-btn" style="display:none" onclick="location.href='/merchant.html'"
+            aria-label="商家接单台" title="商家接单台（本店订单）">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l1.5-4.5h15L21 9"/><path d="M4 9v10a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V9"/><path d="M9 20v-6h6v6"/></svg>
+    </button>
     <button class="icon-btn" id="console-btn" style="display:none" onclick="location.href='/console.html'"
             aria-label="演示数据控制台" title="演示数据控制台">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M14 17H5M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>

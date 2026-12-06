@@ -125,7 +125,10 @@ try {
   eq('1.1 首次迁移执行全部迁移文件', MIGRATION_COUNT, mig1.applied.length);
   eq('1.2 再次迁移全部跳过（幂等）', { applied: 0, skipped: MIGRATION_COUNT },
     { applied: mig2.applied.length, skipped: mig2.skipped.length });
-  eq('1.3 演示数据 3 份', 3, s1.length);
+  /* 种子份数现算：加一份种子不该让断言静默过期 */
+  const SEED_COUNT = fs.readdirSync(path.join(SERVER_DIR, 'seed'))
+    .filter((f: string) => f.endsWith('.sql')).length;
+  eq(`1.3 演示数据 ${SEED_COUNT} 份`, SEED_COUNT, s1.length);
 
   const health = await get('/api/health');
   check('1.4 健康检查可用', health.status === 200 && health.body.ok === true);
@@ -1105,6 +1108,462 @@ try {
     await new Promise<void>(r => srv3.close(() => r()));
     await db3.close();
     fs.rmSync(tmp3, { recursive: true, force: true });
+  }
+
+  /* ============ Issue #18 修复：确认中不得重复发起 ============ */
+
+  const attemptRows = async (orderNo: string) =>
+    (await db.query(
+      `select client_token, status, gateway_calls, gateway_queries, reused_count
+         from payment_attempts where order_no = $1 order by id`, [orderNo])) as any[];
+  const activeCount = async (orderNo: string) =>
+    Number((await db.query(
+      `select count(*)::int c from payment_attempts
+        where order_no = $1 and status = 'processing'`, [orderNo]))[0].c);
+
+  console.log('\n三十、确认中的订单不会被第二次发起');
+
+  /* 30.A 串行：A 待定后换请求号 B */
+  const pa = await postAt(BASE, '/api/orders', orderBody('tok-30-a'), cookieOf(sessA));
+  const NOA = pa.body.order.no;
+  const aPending = await pay(NOA, { clientToken: 'pay-30-a-0001', simulate: 'pending' }, cookieOf(sessA));
+  eq('30.1 A 发起后进入确认中', 'pending', aPending.body.outcome);
+  eq('30.2 A 只扣款一次', 1, aPending.body.payment.attempts[0].gatewayCalls);
+  eq('30.3 A 没有查询过渠道', 0, aPending.body.payment.attempts[0].gatewayQueries);
+
+  const bWhilePending = await pay(NOA, { clientToken: 'pay-30-b-0002' }, cookieOf(sessA));
+  eq('30.4 串行提交 B 被指回 A（pending）', 'pending', bWhilePending.body.outcome);
+  eq('30.5 响应标记为复用原尝试', true, bWhilePending.body.reused);
+  eq('30.6 仍然只有一条尝试', 1, (await attemptRows(NOA)).length);
+  eq('30.7 渠道扣款次数仍为 1', 1, (await attemptRows(NOA))[0].gateway_calls);
+  eq('30.8 A 上记了一次复用', 1, (await attemptRows(NOA))[0].reused_count);
+  eq('30.9 没有第二条活跃尝试', 1, await activeCount(NOA));
+
+  /* 查原尝试可以多次，且不改变扣款次数 */
+  for (let i = 0; i < 3; i++) {
+    await getAt(BASE, `/api/orders/${NOA}/payments`, cookieOf(sessA));
+  }
+  eq('30.10 反复查询不改变扣款次数', 1, (await attemptRows(NOA))[0].gateway_calls);
+  eq('30.11 反复查询也不新增尝试', 1, (await attemptRows(NOA)).length);
+
+  /* A 后来确认成功：只一条流水 */
+  const aResolved = await pay(NOA, { clientToken: 'pay-30-a-0001' }, cookieOf(sessA));
+  eq('30.12 A 重新提交后确认成功', 'succeeded', aResolved.body.outcome);
+  eq('30.13 仍是一条尝试', 1, (await attemptRows(NOA)).length);
+  eq('30.14 扣款仍然只有一次', 1, (await attemptRows(NOA))[0].gateway_calls);
+  check('30.15 查询渠道至少一次（A 的重新提交）', (await attemptRows(NOA))[0].gateway_queries >= 1);
+  eq('30.16 只产生一条有效流水', 1, await txnCount(NOA));
+  eq('30.17 订单进入待商家接单', 'pending_acceptance',
+    (await getAt(BASE, `/api/orders/${NOA}`, cookieOf(sessA))).body.order.status);
+
+  const bAfterPaid = await pay(NOA, { clientToken: 'pay-30-b-0002' }, cookieOf(sessA));
+  eq('30.18 支付完成后 B 再提交 → already-paid', 'already-paid', bAfterPaid.body.outcome);
+  eq('30.19 B 没有生成第二条尝试', 1, (await attemptRows(NOA)).length);
+
+  /* 30.B 两个不同请求号同时首次提交 */
+  const pb = await postAt(BASE, '/api/orders', orderBody('tok-30-b'), cookieOf(sessA));
+  const NOB = pb.body.order.no;
+  const [x1, x2] = await Promise.all([
+    pay(NOB, { clientToken: 'pay-30-x-0001' }, cookieOf(sessA)),
+    pay(NOB, { clientToken: 'pay-30-y-0002' }, cookieOf(sessA))
+  ]);
+  eq('30.20 两笔并发都正常返回（无 500）', [200, 200], [x1.status, x2.status]);
+  eq('30.21 并发下仍只有一条尝试', 1, (await attemptRows(NOB)).length);
+  eq('30.22 并发下只扣款一次', 1, (await attemptRows(NOB))[0].gateway_calls);
+  eq('30.23 并发下只有一条有效流水', 1, await txnCount(NOB));
+  eq('30.24 订单只推进一次', 'pending_acceptance',
+    (await getAt(BASE, `/api/orders/${NOB}`, cookieOf(sessA))).body.order.status);
+
+  /* 30.C 服务重启后换请求号重试 */
+  {
+    const tmp4 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i18f-'));
+    let db4 = await openDb({ dataDir: tmp4 });
+    await migrate(db4);
+    await seed(db4);
+
+    let srv4 = createApp(db4, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base4 = await baseOf(srv4);
+    const sess4 = await openSession(base4, 'stu-a');
+    const made = await postAt(base4, '/api/orders', orderBody('tok-30-c'), cookieOf(sess4));
+    const no = made.body.order.no;
+    await postAt(base4, `/api/orders/${no}/pay`,
+      { clientToken: 'pay-30-c-0001', simulate: 'pending' }, cookieOf(sess4));
+
+    await new Promise<void>(r => srv4.close(() => r()));
+    await db4.close();
+
+    db4 = await openDb({ dataDir: tmp4 });          // 重启
+    srv4 = createApp(db4, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base4 = await baseOf(srv4);
+
+    /* 重启后用另一个请求号再发起 */
+    const afterRestart = await postAt(base4, `/api/orders/${no}/pay`,
+      { clientToken: 'pay-30-d-0002' }, cookieOf(sess4));
+    eq('30.25 重启后换号重试仍是确认中', 'pending', afterRestart.body.outcome);
+    eq('30.26 重启后也没有新建尝试',
+      1, Number((await db4.query(
+        `select count(*)::int c from payment_attempts where order_no = $1`, [no]))[0].c));
+    eq('30.27 重启后扣款次数仍是 1',
+      1, Number((await db4.query(
+        `select gateway_calls from payment_attempts where order_no = $1`, [no]))[0].gateway_calls));
+
+    /* 原尝试再查询一次就能确认成功 */
+    const confirm = await postAt(base4, `/api/orders/${no}/pay`,
+      { clientToken: 'pay-30-c-0001' }, cookieOf(sess4));
+    eq('30.28 重启后查询原尝试即可确认成功', 'succeeded', confirm.body.outcome);
+    eq('30.29 重启后仍只有一条流水',
+      1, Number((await db4.query(
+        `select count(*)::int c from payment_transactions where order_no = $1`, [no]))[0].c));
+
+    await new Promise<void>(r => srv4.close(() => r()));
+    await db4.close();
+    fs.rmSync(tmp4, { recursive: true, force: true });
+  }
+
+  /* 30.D A 明确失败之后才允许新尝试 */
+  const pd = await postAt(BASE, '/api/orders', orderBody('tok-30-d'), cookieOf(sessA));
+  const NOD = pd.body.order.no;
+  await pay(NOD, { clientToken: 'pay-30-e-0001', simulate: 'pending' }, cookieOf(sessA));
+  eq('30.30 先进入确认中', 1, await activeCount(NOD));
+
+  const aFailed = await pay(NOD, { clientToken: 'pay-30-e-0001', simulate: 'failure' }, cookieOf(sessA));
+  eq('30.31 查询后明确失败', 'failed', aFailed.body.outcome);
+  eq('30.32 失败记录保留', 'failed', (await attemptRows(NOD))[0].status);
+  check('30.33 失败带原因码', !!(await db.query(
+    `select failure_code from payment_attempts where order_no = $1`, [NOD]))[0].failure_code);
+  eq('30.34 A 失败后没有活跃尝试', 0, await activeCount(NOD));
+
+  const bAfterFail = await pay(NOD, { clientToken: 'pay-30-f-0002' }, cookieOf(sessA));
+  eq('30.35 A 失败后 B 可以成功', 'succeeded', bAfterFail.body.outcome);
+  eq('30.36 两条尝试都在', 2, (await attemptRows(NOD)).length);
+  eq('30.37 各扣款一次，共两次', [1, 1],
+    (await attemptRows(NOD)).map((r: any) => r.gateway_calls));
+  eq('30.38 成功流水仍只有一笔', 1, await txnCount(NOD));
+
+  /* 30.E 数据库层面兜底：订单已有确认中尝试时，再插一条必须被拒 */
+  {
+    const pe = await postAt(BASE, '/api/orders', orderBody('tok-30-e'), cookieOf(sessA));
+    const NOE = pe.body.order.no;
+    await pay(NOE, { clientToken: 'pay-30-g-0001', simulate: 'pending' }, cookieOf(sessA));
+
+    let rejected = false;
+    let code = '';
+    try {
+      await db.query(
+        `insert into payment_attempts (order_no, student_id, client_token, status, amount_cents)
+         values ($1, 'stu-a', 'pay-30-direct-dup', 'processing', 2500)`, [NOE]);
+    } catch (e: any) { rejected = true; code = String(e?.code || ''); }
+    check('30.39 确认中时再插一条被唯一索引拒绝', rejected, '没被拒绝');
+    eq('30.40 是唯一约束（23505）', '23505', code);
+  }
+
+  /* ============ Issue #21：商家接单与出餐 ============
+   *
+   * 这一节用自己的临时库：队列计数从 0 开始，才说得清「推进一次」到底变了几行。
+   * 主库里有 #18 留下的若干待接单订单，用它们做断言会得出「刚好差一」这种脆结论。
+   */
+
+  console.log('\n三十一、商家接单与出餐：同一笔单在两端的状态');
+
+  async function openMerchant(base: string, staffId: string): Promise<{
+    status: number; body: any; cookie: string; setCookie: string
+  }> {
+    const r = await fetch(base + '/api/merchant/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ staffId })
+    });
+    const body = await r.json().catch(() => null);
+    const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+    const m = /dsh_mid=([^;]+)/.exec(raw);
+    return { status: r.status, body, cookie: m ? `dsh_mid=${m[1]}` : '', setCookie: raw };
+  }
+
+  {
+    const tmp5 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i21-'));
+    let db5 = await openDb({ dataDir: tmp5 });
+    await migrate(db5);
+    await seed(db5);
+
+    let srv5 = createApp(db5, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base5 = await baseOf(srv5);
+
+    const csrf = { 'Content-Type': 'application/json' };
+    const pay5 = (no: string, body: any, cookie: any) =>
+      postAt(base5, `/api/orders/${no}/pay`, body, cookie);
+    const q5 = (cookie: any, extra = '') =>
+      getAt(base5, '/api/merchant/queue' + extra, cookie);
+    const move5 = (no: string, what: 'accept' | 'serve', cookie: any) =>
+      postAt(base5, `/api/merchant/orders/${no}/${what}`, {}, cookie);
+
+    /* ---- A. 身份与门店：门店只由会话推出 ---- */
+    const staffList = await getAt(base5, '/api/demo/merchant-staff');
+    eq('31.1 本机测试员工 3 人、覆盖两家店',
+      { n: 3, shops: ['xh-mai', 'xh-xiang'] },
+      {
+        n: (staffList.body.staff || []).length,
+        shops: [...new Set((staffList.body.staff || []).map((s: any) => s.shopId))].sort()
+      });
+
+    const m1 = await openMerchant(base5, 'staff-xiang-1');
+    eq('31.2 建商家会话 → 201', 201, m1.status);
+    eq('31.3 会话属于湘里小炒', 'xh-xiang', m1.body.session.shopId);
+    check('31.4 商家会话 cookie 是 HttpOnly',
+      /dsh_mid=/.test(m1.setCookie) && /HttpOnly/i.test(m1.setCookie), m1.setCookie);
+
+    const whoami = await getAt(base5, '/api/merchant/session', cookieOf(m1));
+    eq('31.5 会话识别出员工与门店',
+      { staffId: 'staff-xiang-1', shopId: 'xh-xiang' },
+      { staffId: whoami.body.session.staffId, shopId: whoami.body.session.shopId });
+
+    /* 客户端自报门店一律不看：查询串带 shopId=xh-mai */
+    const spoof = await q5(cookieOf(m1), '?shopId=xh-mai');
+    eq('31.6 查询串塞 shopId 改不了门店', 'xh-xiang', spoof.body.shop.id);
+
+    /* ---- B. 一笔 25 元单走完接单与出餐 ---- */
+    const sessS = await openSession(base5, 'stu-a');
+    const note = '少放辣，米饭多一点';
+    const made = await postAt(base5, '/api/orders', {
+      ...orderBody('tok-31-1'), note
+    }, cookieOf(sessS));
+    eq('31.7 学生建单 → 201', 201, made.status);
+    const NO = made.body.order.no;
+    eq('31.8 25 元的单', 2500, made.body.order.amounts.totalCents);
+    eq('31.9 备注存进订单快照', note, made.body.order.note);
+
+    /* 未支付：不进队列，也不能接单 */
+    const beforePay = await q5(cookieOf(m1));
+    eq('31.10 未支付的单不在本店队列', 0, beforePay.body.counts.pending_acceptance);
+    const acceptUnpaid = await move5(NO, 'accept', cookieOf(m1));
+    eq('31.11 未支付不能接单 → 409', 409, acceptUnpaid.status);
+    eq('31.12 错误码 ORDER_NOT_PAID', 'ORDER_NOT_PAID', acceptUnpaid.body.error.code);
+    const serveUnpaid = await move5(NO, 'serve', cookieOf(m1));
+    eq('31.13 未支付也不能出餐 → 409', 409, serveUnpaid.status);
+
+    const paid = await pay5(NO, { clientToken: 'pay-31-1' }, cookieOf(sessS));
+    eq('31.14 模拟支付成功', 'succeeded', paid.body.outcome);
+    eq('31.15 订单进入待商家接单', 'pending_acceptance', paid.body.order.status);
+
+    const waitQueue = await q5(cookieOf(m1));
+    const sameNo = (waitQueue.body.buckets.pending_acceptance || [])
+      .filter((o: any) => o.no === NO);
+    eq('31.16 待接单里能找到同一订单号', 1, sameNo.length);
+    eq('31.17 菜品、规格、数量都对得上',
+      { name: '小炒黄牛肉', spec: '标准份', qty: 1 },
+      {
+        name: sameNo[0]?.items[0]?.name,
+        spec: sameNo[0]?.items[0]?.spec,
+        qty: sameNo[0]?.items[0]?.qty
+      });
+    eq('31.18 商家看得见学生备注', note, sameNo[0]?.note);
+    eq('31.19 队列只含本店订单', true,
+      (waitQueue.body.buckets.pending_acceptance || [])
+        .every((o: any) => o.shopId === 'xh-xiang'));
+
+    const acc = await move5(NO, 'accept', cookieOf(m1));
+    eq('31.20 接单 → 200', 200, acc.status);
+    eq('31.21 状态推进到制作中', 'preparing', acc.body.order.status);
+    eq('31.22 本次确实推进了', true, acc.body.changed);
+
+    const studentSees = await getAt(base5, '/api/orders/' + NO, cookieOf(sessS));
+    eq('31.23 学生刷新看到制作中', 'preparing', studentSees.body.order.status);
+    eq('31.24 学生看到一条接单事件', ['accepted'],
+      (studentSees.body.order.events || []).map((e: any) => e.event));
+    eq('31.25 事件记了订单号、操作人、时间',
+      { no: NO, actor: 'staff-xiang-1', name: '周师傅', hasAt: true },
+      {
+        no: studentSees.body.order.no,
+        actor: studentSees.body.order.events[0]?.actorId,
+        name: studentSees.body.order.events[0]?.actorName,
+        hasAt: !isNaN(Date.parse(studentSees.body.order.events[0]?.at || ''))
+      });
+
+    const cookQueue = await q5(cookieOf(m1));
+    eq('31.26 接单后：待接单 0、制作中 1、已出餐 0',
+      { w: 0, c: 1, r: 0 },
+      {
+        w: cookQueue.body.counts.pending_acceptance,
+        c: cookQueue.body.counts.preparing,
+        r: cookQueue.body.counts.ready
+      });
+
+    const srv = await move5(NO, 'serve', cookieOf(m1));
+    eq('31.27 出餐 → 已出餐待取', 'ready', srv.body.order.status);
+    eq('31.28 本次确实推进了', true, srv.body.changed);
+
+    const studentSees2 = await getAt(base5, '/api/orders/' + NO, cookieOf(sessS));
+    eq('31.29 学生刷新看到已出餐待取', 'ready', studentSees2.body.order.status);
+    eq('31.30 两条事件按顺序都在', ['accepted', 'served'],
+      (studentSees2.body.order.events || []).map((e: any) => e.event));
+    eq('31.31 还没有骑手取餐时，状态里没有「配送中」', false,
+      /配送中/.test(JSON.stringify(studentSees2.body.order)));
+
+    /* ---- C. 履约推进不动钱 ---- */
+    const txn5 = async (no: string) => Number((await db5.query(
+      `select count(*)::int c from payment_transactions where order_no = $1`, [no]))[0].c);
+    const txnRow = async (no: string) => (await db5.query(
+      `select txn_no, amount_cents, gateway, created_at
+         from payment_transactions where order_no = $1`, [no]))[0];
+
+    eq('31.32 有效流水仍只有一笔', 1, await txn5(NO));
+    eq('31.33 流水金额仍是 25 元', 2500, Number((await txnRow(NO)).amount_cents));
+    eq('31.34 订单实付金额不变', 2500,
+      (await getAt(base5, '/api/orders/' + NO, cookieOf(sessS))).body.order.amounts.totalCents);
+
+    const txnBefore = await txnRow(NO);
+    const repay = await pay5(NO, { clientToken: 'pay-31-again' }, cookieOf(sessS));
+    eq('31.35 已出餐后再发起支付 → already-paid', 'already-paid', repay.body.outcome);
+    eq('31.36 不会因此多一笔流水', 1, await txn5(NO));
+    const txnAfter = await txnRow(NO);
+    eq('31.37 原流水号、金额、渠道一字不差',
+      [txnBefore.txn_no, Number(txnBefore.amount_cents), txnBefore.gateway, String(txnBefore.created_at)],
+      [txnAfter.txn_no, Number(txnAfter.amount_cents), txnAfter.gateway, String(txnAfter.created_at)]);
+    eq('31.38 订单仍停在已出餐', 'ready',
+      (await getAt(base5, '/api/orders/' + NO, cookieOf(sessS))).body.order.status);
+
+    /* ---- D. 两名员工同时接、重复点出餐 ---- */
+    const m2 = await openMerchant(base5, 'staff-xiang-2');
+    eq('31.39 同店第二名员工也能建会话', 201, m2.status);
+
+    const made2 = await postAt(base5, '/api/orders', orderBody('tok-31-2'), cookieOf(sessS));
+    const NO2 = made2.body.order.no;
+    await pay5(NO2, { clientToken: 'pay-31-2' }, cookieOf(sessS));
+
+    const [a1, a2] = await Promise.all([
+      move5(NO2, 'accept', cookieOf(m1)),
+      move5(NO2, 'accept', cookieOf(m2))
+    ]);
+    eq('31.40 两名员工同时接单都正常返回', [200, 200], [a1.status, a2.status]);
+    eq('31.41 只有一次真的推进', 1, [a1, a2].filter(x => x.body.changed).length);
+    const accEvents = await db5.query(
+      `select actor_id, actor_name from order_events where order_no = $1 and event = 'accepted'`, [NO2]);
+    eq('31.42 接单事件只有一条', 1, accEvents.length);
+    eq('31.43 记账的是真正抢到的那位员工',
+      accEvents[0].actor_id,
+      [a1, a2].find(x => x.body.changed)!.body.by.staffId);
+
+    /* 重复点出餐三次 */
+    const s1 = await move5(NO2, 'serve', cookieOf(m1));
+    eq('31.44 第一次出餐推进', true, s1.body.changed);
+    const repeats = [];
+    for (let i = 0; i < 3; i++) repeats.push(await move5(NO2, 'serve', cookieOf(m2)));
+    eq('31.45 重复出餐都返回 200', [200, 200, 200], repeats.map(r => r.status));
+    eq('31.46 重复出餐都没有再推进', [false, false, false], repeats.map(r => r.body.changed));
+    eq('31.47 订单停在已出餐', 'ready', repeats[2].body.order.status);
+    const servedEvents = await db5.query(
+      `select count(*)::int c from order_events where order_no = $1 and event = 'served'`, [NO2]);
+    eq('31.48 出餐事件仍然只有一条', 1, servedEvents[0].c);
+    const allEvents = await db5.query(
+      `select count(*)::int c from order_events where order_no = $1`, [NO2]);
+    eq('31.49 这一单总共两条事件', 2, allEvents[0].c);
+
+    /* 数据库兜底：同一订单同一事件插第二条必须被拒 */
+    {
+      let rejected = false; let code = '';
+      try {
+        await db5.query(
+          `insert into order_events
+             (order_no, event, from_status, to_status, actor_type, actor_id, actor_name, shop_id)
+           values ($1, 'served', 'preparing', 'ready', 'merchant', 'staff-xiang-1', '周师傅', 'xh-xiang')`,
+          [NO2]);
+      } catch (e: any) { rejected = true; code = String(e?.code || ''); }
+      check('31.50 重复事件被唯一索引拒绝', rejected, '没被拒绝');
+      eq('31.51 是唯一约束（23505）', '23505', code);
+    }
+
+    /* ---- E. 权限：别家商户、学生、无会话 ---- */
+    const mai = await openMerchant(base5, 'staff-mai-1');
+    eq('31.52 另一家商户也能建会话', 201, mai.status);
+    eq('31.53 它的门店是麦香面馆', 'xh-mai', mai.body.session.shopId);
+
+    const maiQueue = await q5(cookieOf(mai));
+    eq('31.54 别家队列里没有这单',
+      0, (maiQueue.body.buckets.ready || []).filter((o: any) => o.no === NO2).length);
+    eq('31.55 别家队列里的单全属于它自己', true,
+      (maiQueue.body.buckets.ready || []).every((o: any) => o.shopId === 'xh-mai'));
+
+    const maiAccept = await move5(NO, 'accept', cookieOf(mai));
+    eq('31.56 别家商户接这单 → 404', 404, maiAccept.status);
+    eq('31.57 错误码 ORDER_NOT_FOUND（不泄露存在性）', 'ORDER_NOT_FOUND', maiAccept.body.error.code);
+    const maiServe = await move5(NO, 'serve', cookieOf(mai));
+    eq('31.58 别家商户也出不了这单 → 404', 404, maiServe.status);
+
+    eq('31.59 学生会话读商家队列 → 401',
+      401, (await q5(cookieOf(sessS))).status);
+    const stuMove = await move5(NO, 'accept', cookieOf(sessS));
+    eq('31.60 学生会话替商家接单 → 401', 401, stuMove.status);
+    eq('31.61 错误码 MERCHANT_SESSION_REQUIRED', 'MERCHANT_SESSION_REQUIRED', stuMove.body.error.code);
+
+    eq('31.62 没有商家会话读队列 → 401', 401, (await getAt(base5, '/api/merchant/queue')).status);
+    /* 学生 cookie 不能当商家 cookie 用：两条 cookie 名字不同、表也不同 */
+    eq('31.63 拿学生 cookie 冒充商家 → 401',
+      401, (await getAt(base5, '/api/merchant/queue',
+        { Cookie: sessS.cookie.replace('dsh_sid=', 'dsh_mid=') })).status);
+
+    /* 未接单不能直接出餐：新单只支付不接单 */
+    const made3 = await postAt(base5, '/api/orders', orderBody('tok-31-3'), cookieOf(sessS));
+    const NO3 = made3.body.order.no;
+    await pay5(NO3, { clientToken: 'pay-31-3' }, cookieOf(sessS));
+    const skipAccept = await move5(NO3, 'serve', cookieOf(m1));
+    eq('31.64 未接单直接出餐 → 409', 409, skipAccept.status);
+    eq('31.65 错误码 ORDER_NOT_ACCEPTED', 'ORDER_NOT_ACCEPTED', skipAccept.body.error.code);
+    eq('31.66 拒绝后订单仍在待接单', 'pending_acceptance',
+      (await getAt(base5, '/api/orders/' + NO3, cookieOf(sessS))).body.order.status);
+
+    /* 默认 / 生产模式：测试商家身份不可颁发 */
+    const dMerchant = await openMerchant(BASE_DEFAULT, 'staff-xiang-1');
+    eq('31.67 默认模式建商家会话 → 403', 403, dMerchant.status);
+    eq('31.68 错误码 DEMO_DISABLED', 'DEMO_DISABLED', dMerchant.body.error.code);
+    eq('31.69 默认模式商家队列 → 401', 401,
+      (await getAt(BASE_DEFAULT, '/api/merchant/queue', cookieOf(m1))).status);
+    eq('31.70 默认模式也不给员工清单', 403,
+      (await getAt(BASE_DEFAULT, '/api/demo/merchant-staff')).status);
+
+    const pMerchant = await openMerchant(BASE_PROD, 'staff-xiang-1');
+    eq('31.71 生产模式即使误开开关也不能建商家会话', 403, pMerchant.status);
+    eq('31.72 生产模式不认早先建好的商家 cookie', 401,
+      (await getAt(BASE_PROD, '/api/merchant/queue', cookieOf(m1))).status);
+
+    /* ---- F. 重启后状态、事件、流水都还在 ---- */
+    await new Promise<void>(r => srv5.close(() => r()));
+    await db5.close();
+
+    db5 = await openDb({ dataDir: tmp5 });      // 模拟服务重启
+    srv5 = createApp(db5, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base5 = await baseOf(srv5);
+
+    const afterRestart = await getAt(base5, '/api/merchant/queue', cookieOf(m1));
+    eq('31.73 重启后仍能读到已出餐那一单', 'ready',
+      (afterRestart.body.buckets.ready || []).find((o: any) => o.no === NO)?.status);
+    const ev5 = await db5.query(
+      `select event, actor_id, actor_name, created_at
+         from order_events where order_no = $1 order by id`, [NO]);
+    eq('31.74 重启后事件仍是两条', ['accepted', 'served'], ev5.map((e: any) => e.event));
+    eq('31.75 操作人仍在',
+      ['staff-xiang-1', 'staff-xiang-1'], ev5.map((e: any) => e.actor_id));
+    check('31.76 时间戳仍可读', ev5.every(e => !isNaN(Date.parse(String(e.created_at)))));
+    eq('31.77 重启后流水仍是一笔 25 元', { c: 1, amt: 2500 },
+      { c: await txn5(NO), amt: Number((await txnRow(NO)).amount_cents) });
+
+    const restartRepeat = await move5(NO, 'serve', cookieOf(m1));
+    eq('31.78 重启后再点出餐也不推进', false, restartRepeat.body.changed);
+    eq('31.79 事件数没有因此变化', 2,
+      Number((await db5.query(
+        `select count(*)::int c from order_events where order_no = $1`, [NO]))[0].c));
+
+    /* ---- G. 备注边界 ---- */
+    const longNote = await postAt(base5, '/api/orders', {
+      ...orderBody('tok-31-note1'), note: '辣'.repeat(101)
+    }, cookieOf(sessS));
+    eq('31.80 备注超 100 字 → 400', 'BAD_PARAM', longNote.body.error.code);
+    const badNote = await postAt(base5, '/api/orders', {
+      ...orderBody('tok-31-note2'), note: 123
+    }, cookieOf(sessS));
+    eq('31.81 备注不是字符串 → 400', 'BAD_PARAM', badNote.body.error.code);
+
+    await new Promise<void>(r => srv5.close(() => r()));
+    await db5.close();
+    fs.rmSync(tmp5, { recursive: true, force: true });
   }
 
   /* ---------------- 汇总 ---------------- */
