@@ -40,7 +40,6 @@ npm start
 | http://127.0.0.1:5178/shop.html?site=xh&building=xh-b7&shop=xh-xiang | 门店菜单 | 同左 |
 | http://127.0.0.1:5178/checkout.html?site=xh&building=xh-b7&shop=xh-xiang | 确认订单（服务端报价 → 创建待支付订单） | 同左 |
 | http://127.0.0.1:5178/order.html?no=SO20261204-1001&stu=stu-a | 订单详情（只读，待支付） | 同左 |
-| http://127.0.0.1:5178/merchant.html | 商家接单台：没有可信商家会话时只显示「没有身份」 | 可选本机测试店员进入，本店待接单 / 制作中 / 已出餐待取 |
 | http://127.0.0.1:5178/console.html | **404，不对外提供** | 演示数据控制台：改营业状态、改菜价 |
 | http://127.0.0.1:5178/prototype/index.html | **原型的独立回归入口**（纯静态，不经过服务端） | 同左 |
 
@@ -118,8 +117,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（424 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（221 项；真实浏览器点击，含会话隔离、模拟支付与商家接单）
+npm test                       # 接口级集成测试（303 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（162 项；真实浏览器点击，含会话隔离与模拟支付）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -149,16 +148,10 @@ dishes           菜品（id / shop_id / name / price_cents / sold_out / stock�
 promotions       优惠规则（id / shop_id 或 site_id / kind=threshold_off / threshold_cents / off_cents / active）
 students         本地测试学生（id / name），订单归属靠它
 sessions         本地测试会话（id / student_id / 时间戳），身份的唯一来源
-payment_attempts 支付尝试（每次发起一行，含失败；order_no + client_token 唯一；
-                 同一订单同时最多一条 processing —— 部分唯一索引）
+payment_attempts 支付尝试（每次发起一行，含失败；order_no + client_token 唯一）
 payment_transactions 有效成功流水（order_no 唯一 → 一个订单最多一笔）
-orders           订单（no / student_id / client_token / 状态 / 归属快照 / 四项金额 / 优惠规则 / note / quote_snapshot）
-                 状态：pending_payment → pending_acceptance → preparing → ready
+orders           待支付订单（no / student_id / client_token / 状态 / 归属快照 / 四项金额 / 优惠规则 / quote_snapshot）
 order_items      订单明细快照（菜名 / 规格 / 数量 / 成交单价 / 行小计）
-merchant_staff   商家员工（id / shop_id / name / role）  ← 员工属于哪家店，只存在这里
-merchant_sessions 商家会话（id / staff_id / 时间戳），商家身份的唯一来源
-order_events     操作台账（order_no / event=accepted|served / from_status / to_status / 操作人 / 时间）
-                 (order_no, event) 唯一 → 同一订单同一事件最多一条
 ```
 
 三条设计约束：
@@ -189,24 +182,17 @@ order_events     操作台账（order_no / event=accepted|served / from_status /
 | GET | `/api/orders/:no` | 我的某一笔订单（需会话，别人的单返回 404） |
 | POST | `/api/orders/:no/pay` | **本地模拟支付**（仅本机演示模式 + 会话）：按订单快照金额支付 |
 | GET | `/api/orders/:no/payments` | 我的支付尝试与有效流水（需会话） |
-| GET | `/api/merchant/session` | 当前商家会话（没有就 401 `MERCHANT_SESSION_REQUIRED`） |
-| POST | `/api/merchant/session` | 建立本机测试商家会话（**仅本机测试模式**，否则 403） |
-| DELETE | `/api/merchant/session` | 退出商家会话（只清自己那条） |
-| GET | `/api/merchant/queue` | **本店接单台**：按会话推出的门店取三段队列（需商家会话） |
-| POST | `/api/merchant/orders/:no/accept` | **接单**：`pending_acceptance → preparing`（需商家会话） |
-| POST | `/api/merchant/orders/:no/serve` | **出餐**：`preparing → ready`（需商家会话） |
 
 **演示接口（默认关闭，`DEMO_OPS=1` 且非生产模式才可用）**
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/demo/overview` | 演示数据全量（控制台用） |
-| GET | `/api/demo/merchant-staff` | 本机测试商家员工清单（用来建商家会话） |
 | POST | `/api/demo/shops/:shopId/status` | 改营业状态（`open` / `paused` / `closed`） |
 | POST | `/api/demo/dishes/:dishId/price` | 改菜价（`{ "priceCents": 2800 }`） |
 | POST | `/api/demo/dishes/:dishId/sold-out` | 置售罄 / 恢复在售（`{ "soldOut": true }`） |
 
-关闭时这些接口一律返回 `403 DEMO_DISABLED`，**并且不会碰数据库**。
+关闭时这四个接口一律返回 `403 DEMO_DISABLED`，**并且不会碰数据库**。
 
 ## 报价接口（POST /api/quote）
 
@@ -341,94 +327,12 @@ curl -b /tmp/dsh.txt -X POST http://127.0.0.1:5178/api/orders/SO20261205-1001/pa
 
 1. 一个订单最多一条有效成功流水 —— `payment_transactions.order_no` 唯一约束兜底；
 2. 流水、订单状态推进、尝试标记在**同一个事务**里落库；
-3. 同一订单**同时最多一条「确认中」尝试**（部分唯一索引兜底）：确认中时换请求号再发起，
-   会被指回原尝试（`reused: true`），不新建、不再扣款；
-4. 同一 `clientToken` 重复提交（双击、超时重试）只产生一条尝试，返回同一结果；
-5. 已支付的订单再请求支付，返回 `already-paid` 与原来那笔流水，不再扣款；
-6. 判断与建尝试在**锁住订单行**的同一个事务里完成，并发下也不会各自建一条；
-7. `gateway_calls` / `gateway_queries` / `reused_count` 三个计数可从接口读到，
-   验收时直接数「渠道到底被扣了几次」。
+3. 同一 `clientToken` 重复提交（双击、超时重试）只产生一条尝试，返回同一结果；
+4. 已支付的订单再请求支付，返回 `already-paid` 与原来那笔流水，不再扣款；
+5. 并发不同 token 同时支付，数据库只放一笔成功，另一条尝试记为 `DUPLICATE_SUCCESS`（未重复扣款）。
 
 页面上的四种状态：待支付 → 确认中 → 失败可重试 → 已支付 · 待商家接单。
 「确认中」可以用 `GET /api/orders/:no/payments` 查回原尝试，不会另开一笔。
-
-## 商家接单与出餐
-
-待商家接单的订单会出现在**本店接单台**（`/merchant.html`）。接单与出餐都是真实的服务端状态推进，
-不在页面里切换状态：刷新、换浏览器、重启服务，看到的都是同一份数据库状态。
-
-### 门店只由会话推出
-
-```
-浏览器持有 dsh_mid（HttpOnly） → merchant_sessions.staff_id → merchant_staff.shop_id → 本店
-```
-
-- 接口**从不读取客户端传来的 `shopId`**：查询串带 `shopId=xh-mai`、请求体带门店编号都没有用，
-  服务端只按会话查员工、再按员工查门店。
-- 另一家商户用自己的会话访问这家的单：`404 ORDER_NOT_FOUND`，和「订单号不存在」同一个回应，
-  不泄露这单是否存在。
-- 学生会话（`dsh_sid`）不能当商家会话用：两条 cookie 名字不同、查的表也不同，
-  商家接口一律 `401 MERCHANT_SESSION_REQUIRED`。
-- 商家会话只在「显式开启的本机测试模式」里颁发；默认模式与生产模式既没有
-  `POST /api/merchant/session` 入口（403 `DEMO_DISABLED`），也不认早先建好的 cookie（401）。
-  员工清单 `/api/demo/merchant-staff` 同样挂在演示闸门后面。
-
-```bash
-# 1. 建商家会话（服务端把 dsh_mid 写进 cookie）
-curl -c /tmp/dsh-m.txt -X POST http://127.0.0.1:5178/api/merchant/session \
-  -H 'Content-Type: application/json' -d '{"staffId":"staff-xiang-1"}'
-
-# 2. 本店队列
-curl -b /tmp/dsh-m.txt http://127.0.0.1:5178/api/merchant/queue
-
-# 3. 接单 / 出餐
-curl -b /tmp/dsh-m.txt -X POST http://127.0.0.1:5178/api/merchant/orders/SO20261206-1001/accept
-curl -b /tmp/dsh-m.txt -X POST http://127.0.0.1:5178/api/merchant/orders/SO20261206-1001/serve
-```
-
-### 状态机
-
-```
-pending_payment ──支付成功──> pending_acceptance ──接单──> preparing ──出餐──> ready
-                              （待商家接单）        （制作中）        （已出餐待取）
-```
-
-- **未支付不能接单**：`409 ORDER_NOT_PAID`；未支付的单也不会出现在队列里。
-- **未接单不能直接出餐**：`409 ORDER_NOT_ACCEPTED`（不是静默补一步）。
-- **重复请求不重复推进**：已经在目标状态、或已经走到更后面，返回 `200` + `changed: false`，
-  页面提示「这一单已经推进过了」，而不是报错让人以为失败。
-- **尚无骑手取餐**：`ready` 就是终点，学生端不出现「配送中」；拒单退款、打印机、骑手派单不在本轮。
-
-### 并发与重复：两层数据库兜底
-
-1. **条件更新**：`update orders set status = 目标 where no = $1 and status = 期望旧值`。
-   两个请求同时点接单，只有一个能把行从 `pending_acceptance` 推到 `preparing`；
-   另一个影响 0 行，因此不写事件、返回 `changed: false`。
-2. **唯一索引**：`order_events (order_no, event)` 唯一 —— 即使应用层判断被绕过，
-   同一订单的「接单」或「出餐」事件也插不进第二条。
-
-判断与推进在**锁住订单行的同一个事务**里完成（`select … for update`），
-所以「A 刚推进成功、B 读到旧状态再推一次」这个窗口不存在。
-
-### 每次有效变更都留痕
-
-`order_events` 一行 = 一次真实推进：订单号、事件、前后状态、操作人（员工 id + 姓名）、时间。
-学生端与商家端都会读到这份流水（`events` 字段），页面上的进度时间就来自它，不是页面自己编的。
-
-### 支付不受履约影响
-
-推进到制作中、已出餐，都不触碰 `payment_transactions` 与 `orders.total_cents`：
-流水号、金额、渠道、时间一字不差。已支付的订单再发起支付一律 `already-paid`，不会产生新流水，
-学生端也不再提供付款入口 —— `pending_acceptance` / `preparing` / `ready` 都算「钱已经收下」。
-
-| code | HTTP | 触发 |
-|---|---|---|
-| `MERCHANT_SESSION_REQUIRED` | 401 | 没有商家会话（或当前环境不认测试商家会话） |
-| `MERCHANT_UNKNOWN` | 401 | 建立商家会话时选了不在名单里的员工 |
-| `ORDER_NOT_PAID` | 409 | 未支付就想接单 / 出餐 |
-| `ORDER_NOT_ACCEPTED` | 409 | 未接单就想出餐 |
-| `ORDER_STATE_CONFLICT` | 409 | 其它状态不允许这个操作（例如已取消） |
-| `ORDER_NOT_FOUND` | 404 | 订单不存在，**或不属于本店**（不泄露存在性） |
 
 ## 错误响应
 
@@ -446,8 +350,6 @@ pending_payment ──支付成功──> pending_acceptance ──接单──>
 | `SITE_NOT_FOUND` / `BUILDING_NOT_FOUND` / `SHOP_NOT_FOUND` / `DISH_NOT_FOUND` | 404 | id 不存在 |
 | `NOT_FOUND` | 404 | 没有这个接口 |
 | `DEMO_DISABLED` | 403 | 演示模式未开启，写接口不对外 |
-| `MERCHANT_SESSION_REQUIRED` / `MERCHANT_UNKNOWN` | 401 | 没有可信商家身份 / 员工不存在 |
-| `ORDER_NOT_PAID` / `ORDER_NOT_ACCEPTED` / `ORDER_STATE_CONFLICT` | 409 | 未支付不能接单、未接单不能出餐、状态不允许该操作 |
 | `ORIGIN_NOT_ALLOWED` | 403 | 跨域来源不在允许列表 |
 | `BUILDING_SITE_MISMATCH` | 409 | 楼栋不属于该校区 |
 | `SHOP_SITE_MISMATCH` | 409 | 门店不属于该校区 |
@@ -486,12 +388,9 @@ server/
   migrations/003_orders.sql     订单与订单明细（含幂等唯一约束与金额校验）
   migrations/004_sessions.sql   本地测试会话（身份的唯一来源）
   migrations/005_payments.sql   支付尝试与有效成功流水
-  migrations/006_single_active_attempt.sql 同一订单最多一条「确认中」尝试
-  migrations/007_merchant_queue.sql 商家员工、商家会话、preparing/ready、订单备注与操作台账
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
   seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   seed/003_students.sql         两个本地测试学生
-  seed/004_merchant_staff.sql   两店三名本地测试店员
   src/config.ts                 环境变量与路径
   src/mode.ts                   运行模式的唯一判定处（默认 / 演示 / 生产）
   src/db.ts                     PGlite / pg 双驱动的同一条接口
@@ -500,9 +399,9 @@ server/
   src/preflight.ts              启动前检查（连接 + 迁移版本，只读）
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
-  public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 演示控制台
-  tests/integration.test.ts     接口级（424 项，含三种模式、报价、会话、订单、支付与商家接单）
-  tests/page.mjs                页面级（221 项，CDP 真点击，多浏览器上下文）
+  public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 演示控制台
+  tests/integration.test.ts     接口级（303 项，含三种模式、报价、会话、订单与支付）
+  tests/page.mjs                页面级（162 项，CDP 真点击，多浏览器上下文）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```

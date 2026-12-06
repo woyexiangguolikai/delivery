@@ -298,19 +298,17 @@
       '&shop=' + encodeURIComponent(id);
   }
 
-  /* 演示控制台与商家接单台的入口，只在服务端说「演示模式开着」时才露出来。
+  /* 演示控制台的入口只在服务端说「演示模式开着」时才露出来。
      藏起来只是少个点不开的按钮；接口能不能用由服务端判定，不靠这里。 */
-  async function syncDemoEntries() {
-    var consoleBtn = $('#console-btn');
-    var merchantBtn = $('#merchant-btn');
-    if (!consoleBtn && !merchantBtn) return;
-    var on = false;
+  async function syncConsoleEntry() {
+    var btn = $('#console-btn');
+    if (!btn) return;
     try {
       var h = await Api.call('/api/health');
-      on = !!(h && h.mode && h.mode.demoEnabled);
-    } catch (e) { on = false; }
-    if (consoleBtn) consoleBtn.style.display = on ? 'inline-grid' : 'none';
-    if (merchantBtn) merchantBtn.style.display = on ? 'inline-grid' : 'none';
+      btn.style.display = h && h.mode && h.mode.demoEnabled ? 'inline-grid' : 'none';
+    } catch (e) {
+      btn.style.display = 'none';
+    }
   }
 
   /* ---------------- 启动 ---------------- */
@@ -320,6 +318,6 @@
   g.retry = retry; g.onSearch = onSearch; g.clearQ = clearQ;
   g.setCat = setCat; g.toggleSort = toggleSort; g.openShop = openShop;
 
-  syncDemoEntries();
+  syncConsoleEntry();
   boot();
 })(window);

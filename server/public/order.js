@@ -40,11 +40,12 @@
       var r = await Api.call('/api/orders/' + encodeURIComponent(no));
       S.order = r.order; S.error = null; S.phase = 'ready';
       S.payments = null;
-      /* 支付记录总是取一次：已支付的单也要显示流水号与支付时间，
-         进度里「支付成功」这一步靠它才说得清是什么时候。 */
-      S.payments = await Api.call('/api/orders/' + encodeURIComponent(no) + '/payments')
-        .then(function (x) { return x.payment; })
-        .catch(function () { return null; });
+      if (r.order.status === 'pending_payment') {
+        /* 支付记录单独取：页面靠它区分「待支付 / 确认中 / 失败可重试 / 已支付」 */
+        S.payments = await Api.call('/api/orders/' + encodeURIComponent(no) + '/payments')
+          .then(function (x) { return x.payment; })
+          .catch(function () { return null; });
+      }
     } catch (e) {
       S.order = null; S.error = e;
       S.phase = (e.status === 401) ? 'no-session' : 'error';
@@ -57,47 +58,9 @@
     return ({
       pending_payment: '待支付',
       pending_acceptance: '已支付 · 待商家接单',
-      preparing: '商家制作中',
-      ready: '已出餐 · 待取',
       paid: '已支付',
       cancelled: '已取消'
     })[s] || s;
-  }
-
-  /* 已支付（含之后的履约状态）：钱已经收下，页面不再提供付款入口 */
-  var PAID = { pending_acceptance: 1, preparing: 1, ready: 1, paid: 1 };
-
-  /* 履约进度：下单 → 支付 → 商家接单 → 已出餐待取。
-     每一步的时间只来自服务端（订单创建时间、支付流水时间、事件时间），
-     页面不自己编时间。 */
-  function stepsHTML(o) {
-    var paidAt = S.payments && S.payments.transaction ? S.payments.transaction.createdAt : null;
-    var ev = o.events || [];
-    var acc = ev.filter(function (e) { return e.event === 'accepted'; })[0];
-    var srv = ev.filter(function (e) { return e.event === 'served'; })[0];
-
-    var steps = [
-      { k: 'created', t: '下单', at: o.createdAt, done: true },
-      { k: 'paid', t: '支付成功', at: paidAt, done: !!paidAt || !!PAID[o.status] || !!acc },
-      { k: 'accepted', t: '商家接单', at: acc && acc.at, done: !!acc,
-        by: acc && acc.actorName },
-      { k: 'served', t: '已出餐待取', at: srv && srv.at, done: !!srv,
-        by: srv && srv.actorName }
-    ];
-    var lastDone = -1;
-    steps.forEach(function (s, i) { if (s.done) lastDone = i; });
-
-    return '<div class="steps" id="order-steps" data-current="' +
-        (steps[lastDone] ? steps[lastDone].k : 'created') + '">' +
-      steps.map(function (s, i) {
-        var cur = i === lastDone;
-        var extra = s.by ? esc(s.by) + ' · ' : '';
-        return '<div class="step' + (s.done ? ' done' : '') + (cur ? ' cur' : '') +
-            '" data-step="' + s.k + '">' +
-          '<i></i><b>' + s.t + '</b>' +
-          '<span>' + (s.done ? extra + esc(clock(s.at)) : '等待中') + '</span></div>';
-      }).join('') +
-      '</div>';
   }
 
   /* ---------------- 模拟支付 ----------------
@@ -229,22 +192,18 @@
     }
 
     var o = S.order;
-
-    var heroCopy = {
-      pending_payment: '订单已创建，金额按下单快照锁定。',
-      pending_acceptance: '支付已完成，等待商家接单。',
-      preparing: '商家已接单，正在制作。',
-      ready: '已出餐，等待取餐。'
-    }[o.status] || ('订单状态：' + statusText(o.status));
+    var pending = o.status === 'pending_payment';
 
     return '<div class="order-hero" id="order-hero" data-status="' + esc(o.status) + '">' +
         '<div class="st">' + esc(statusText(o.status)) + '</div>' +
-        '<p>' + esc(heroCopy) + '</p>' +
+        '<p>' + (pending
+          ? '订单已创建，金额按下单快照锁定。'
+          : (o.status === 'pending_acceptance'
+            ? '支付已完成，等待商家接单。'
+            : '订单状态：' + esc(statusText(o.status)))) + '</p>' +
         '<div class="no mono" id="order-no">' + esc(o.no) + '</div>' +
         '<div class="at">' + esc(clock(o.createdAt)) + ' 下单</div>' +
       '</div>' +
-
-      stepsHTML(o) +
 
       '<div class="card" style="margin-top:12px">' +
         '<div class="row" style="padding:12px 16px"><div class="grow">' +
@@ -258,10 +217,6 @@
               '<div class="sp">' + esc(it.spec || '') + ' · ' + money(it.unitPriceCents) + ' × ' + it.qty + '</div></div>' +
             '<span class="lt">' + money(it.lineTotalCents) + '</span></div>';
         }).join('') + '</div>' +
-        (o.note
-          ? '<div class="hr"></div><div class="row" id="order-note"><div class="grow">' +
-            '<div class="s">备注：' + esc(o.note) + '</div></div></div>'
-          : '') +
       '</div>' +
 
       '<div class="card" style="margin-top:12px" id="order-amounts">' +
@@ -284,26 +239,18 @@
         '（换一个会话打开这个订单号会被服务端拒绝）。</p>';
   }
 
-  /* 支付模块：四种可见状态 —— 待支付 / 确认中 / 失败可重试 / 已支付。
-     已支付之后商家把单推进到制作中、已出餐，这里仍然是「已支付」：
-     金额与流水不变，也不再提供任何付款入口。 */
+  /* 支付模块：四种可见状态 —— 待支付 / 确认中 / 失败可重试 / 已支付 */
   function payBoxHTML(o) {
-    var paid = !!PAID[o.status];
+    var paid = o.status === 'pending_acceptance' || o.status === 'paid';
     var p = S.payments || { attempts: [], transaction: null };
     var last = p.attempts.length ? p.attempts[p.attempts.length - 1] : null;
 
     if (paid) {
-      var stage = {
-        pending_acceptance: '待商家接单',
-        preparing: '商家制作中',
-        ready: '已出餐待取',
-        paid: '已支付'
-      }[o.status] || '已支付';
-      return '<div class="paybox paid" id="pay-box" data-state="paid" data-stage="' + esc(o.status) + '">' +
-        '<b>已支付 · ' + esc(stage) + '</b>' +
+      return '<div class="paybox paid" id="pay-box" data-state="paid">' +
+        '<b>已支付 · 待商家接单</b>' +
         '<p>实付 ' + money(o.amounts.totalCents) + '（下单快照金额）' +
           (p.transaction ? '，流水 ' + esc(p.transaction.txnNo) : '') + '</p>' +
-        '<p class="small muted">商家推进履约不改金额、不重开付款；拒单退款、分账与骑手工资不在本轮范围。</p>' +
+        '<p class="small muted">商家接单、分账、退款与骑手工资不在本轮范围。</p>' +
         '</div>';
     }
 
