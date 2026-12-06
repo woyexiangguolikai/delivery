@@ -28,6 +28,7 @@
     change: null,         // 商家改价：{ items:[...], totalFrom, totalTo, ... }
     quoteChanged: null,   // 确认时服务端发现报价变了：{ changes:[...], expected, actual }
     submitting: false,
+    note: '',             // 备注：随这一单提交一次，不参与报价
     session: null,        // 服务端会话里的学生，没有就是 null
     demoEnabled: false,   // 本机测试模式下才给「选测试身份」的入口
     sites: [],
@@ -58,6 +59,15 @@
     return Object.keys(cart.items)
       .filter(function (id) { return cart.items[id] > 0; })
       .map(function (id) { return { dishId: id, qty: cart.items[id] }; });
+  }
+
+  /* 备注只改 state，不触发重渲染：正在输入的框不该被整页重绘抢焦点。
+     提交时以输入框里的实际内容为准 —— 事件没触发也不会漏字。 */
+  function setNote(v) { state.note = String(v == null ? '' : v).slice(0, 100); }
+  function currentNote() {
+    var el = document.querySelector('#order-note');
+    var v = el ? el.value : (state.note || '');
+    return String(v || '').trim().slice(0, 100);
   }
   function qtyOf(id) { return cart.items[id] || 0; }
   function totalQty() {
@@ -251,7 +261,10 @@
       shopId: S.shopId,
       buildingId: S.buildingId,
       items: cartItems().slice().sort(function (a, b) { return a.dishId < b.dishId ? -1 : 1; }),
-      total: q.amounts.totalCents
+      total: q.amounts.totalCents,
+      /* 备注算进「这一次提交」：改了备注再点，就是另一次提交，
+         不该被当成同一笔把旧备注原样还回来 */
+      note: currentNote()
     });
   }
 
@@ -295,6 +308,7 @@
         shopId: S.shopId,
         items: cartItems(),
         clientToken: ensureClientToken(orderSignature(q)),
+        note: currentNote(),
         /* 学生对过的价：服务端会拿它和自己重算的比 */
         expected: {
           totalCents: q.amounts.totalCents,
@@ -433,6 +447,7 @@
         itemsHTML() + '</div>';
     }
     if (q) html += amountCard();
+    if (q) html += noteCard();
 
     if (q && q.rules) {
       html += '<div class="sec-t"><h2>这笔钱怎么算的</h2><span>服务端规则</span></div>' +
@@ -643,6 +658,19 @@
     '</div>';
   }
 
+  /* 备注：只随这一单存一次，不参与计价。
+     输入框在重新渲染后从 state.note 还原，避免改楼栋时把学生写了一半的字冲掉。 */
+  function noteCard() {
+    return '<div class="card" style="margin-top:12px;padding:12px 16px" id="note-card">' +
+      '<label class="small muted" for="order-note" style="display:block;margin-bottom:6px">' +
+        '备注（给商家看，最长 100 字）</label>' +
+      '<input id="order-note" maxlength="100" placeholder="例如：少放辣、不要香菜" ' +
+        'value="' + esc(state.note || '') + '" oninput="setNote(this.value)" ' +
+        'style="width:100%;height:38px;border:1px solid var(--border-2);border-radius:9px;' +
+        'background:var(--bg);padding:0 10px;font:inherit;font-size:13px">' +
+    '</div>';
+  }
+
   function renderBottom() {
     var box = $('#bottom');
     if (!box) return;
@@ -688,6 +716,7 @@
 
   $('#status').innerHTML = UI.statusHTML();
   g.inc = inc; g.dec = dec; g.openBldg = openBldg; g.closeBldg = closeBldg; g.pick = pick;
+  g.setNote = setNote;
   g.confirmQuote = confirmQuote; g.backToShop = backToShop; g.retry = retry; g.goHome = goHome;
   g.pickIdentity = pickIdentity;
 

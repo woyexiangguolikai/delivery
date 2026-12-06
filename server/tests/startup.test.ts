@@ -101,11 +101,25 @@ async function httpStatus(url: string): Promise<number> {
   }
 }
 
-/** 只用 001–003 的迁移目录，造一个「只迁移到 003」的库 */
+const SEED = path.join(SERVER_ROOT, 'seed');
+
+/**
+ * 只用 001–003 的迁移目录，造一个「只迁移到 003」的库。
+ * 种子也只能用 003 那个年代的那几份 —— 后面几份（例如商家员工表）在 003 的库里根本不存在，
+ * 拿它去 seed 会在「建库」这一步就撞上 relation does not exist，测的就不是启动检查了。
+ */
 function legacyMigrationDir(): string {
   const dir = tmp('dsh-i14-mig-');
   for (const f of ['001_schema.sql', '002_quote_rules.sql', '003_orders.sql']) {
     fs.copyFileSync(path.join(MIGRATIONS, f), path.join(dir, f));
+  }
+  return dir;
+}
+
+function legacySeedDir(): string {
+  const dir = tmp('dsh-i14-seed-');
+  for (const f of ['001_demo.sql', '002_quote_rules.sql', '003_students.sql']) {
+    fs.copyFileSync(path.join(SEED, f), path.join(dir, f));
   }
   return dir;
 }
@@ -121,12 +135,13 @@ try {
 
   const dir1 = tmp('dsh-i14-003-');
   const migDir = legacyMigrationDir();
-  work.push(dir1, migDir);
+  const seedDir = legacySeedDir();
+  work.push(dir1, migDir, seedDir);
 
   {
     const db = await openDb({ dataDir: dir1 });
     const m = await migrate(db, migDir);
-    await seed(db);                      // 有数据，才能验证「补迁移后保留」
+    await seed(db, seedDir);             // 有数据，才能验证「补迁移后保留」
     await db.close();
     eq('1.0 造出一个只到 003 的库', 3, m.applied.length);
   }
