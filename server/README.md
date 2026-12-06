@@ -119,8 +119,9 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（621 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（298 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm test                       # 接口级集成测试（648 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（311 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm run test:concurrency       # 真并发（21 项；临时起独立 PostgreSQL 19，两条连接同时登记实付）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -134,6 +135,11 @@ node tests/payroll-fixes.mjs   # 25 项
 
 `npm test` 与 `npm run test:page` 都在系统临时目录里新建数据库，不读也不改 `server/data/pg`，
 所以本机既有的演示数据不会被测试污染；两个脚本跑完都会清掉临时目录。
+
+`npm run test:concurrency` 用 `@embedded-postgres/windows-x64`（PostgreSQL 19 二进制，devDependency）
+在临时目录里 initdb 起一台独立实例，跑完删掉。**它不能用 PGlite 代替**：PGlite 只有一条连接，
+库内串行，撞不出唯一键冲突与事务 aborted 这类真并发问题。二进制缺失时脚本退出码 2 并打印
+`BLOCKED`，不会假装通过。
 
 `npm test` 会同时起三个实例（默认 / 本机演示 / 生产+误开演示），共用同一份数据库，
 分别验证「公开查询可用」「受限写入不落库」「显式演示能改价」。
@@ -162,7 +168,8 @@ merchant_sessions 商家会话（id / staff_id / 时间戳），商家身份的�
 order_events     操作台账（order_no / event=accepted|served / from_status / to_status / 操作人 / 时间）
                  (order_no, event) 唯一 → 同一订单同一事件最多一条
 stations         中转站（id / site_id / name）
-riders           骑手（id / name / employment=part_time|full_time / station_id）  ← 站点再决定校区
+riders           骑手（id / name / employment=part_time|full_time / station_id / active /
+                 hired_on / left_on）  ← 站点再决定校区；任职期间决定月薪算在哪几个月
 rider_sessions   骑手会话（id / rider_id），骑手身份的唯一来源
 delivery_tasks   配送任务，一单最多两段：order_no / segment / mode=direct|relay / status
                  rider_id / station_id / 取送点 / claimed_at / picked_up_at / completed_at
@@ -544,12 +551,25 @@ delivery_tasks.status = 'completed'
 ```
 
 这样重复核算、重复送达都不会多出一笔；调价也不会把已经发过的历史账改写。
-反过来说：**没有履约就没有账** —— 这个月没有完成任何一段，就没有这个月的行（全职也不会凭空生成月薪）。
+反过来说：**兼职没有履约就没有账**（零单就是 0 元）；专职不是这样 —— 只要整月在职，
+零单也照发月薪，这正是月薪与计件的区别。
 
 | 用工类型 | 金额怎么来 | 工作量 |
 |---|---|---|
 | 兼职 `part_time` | 每完成一段一行：直送 / 一段 / 二段，各按当天生效单价，逐笔累加 | 就是行数 |
-| 全职 `full_time` | 每人每月**一笔**月薪（取该月 1 号生效的那一版） | 同月完成的段数，记在旁边**不参与金额** |
+| 全职 `full_time` | **整月在职**就一笔月薪（取该月 1 号生效的那一版），与跑没跑单无关 | 同月完成的段数，记在旁边**不参与金额** |
+
+全职的月薪按**任职期间**判断，不按完成单数：整月在职、一单没跑的月份照样是 4,500 元，
+工作量那一行如实写 0。三种月份：
+
+| 月份 | 判定 | 结果 |
+|---|---|---|
+| `covered` 整月在职 | `hired_on <= 月初` 且未离职或 `left_on >= 月末` | 出这一笔月薪 |
+| `partial` 月中入职 / 离职 | 有交集但不覆盖整月 | **不出账**，`employment.prorationPending = true` 并给覆盖天数 |
+| `outside` 入职前 / 离职后 | 无交集 | 不出账 |
+
+**月中折算（按天 / 按 21.75 / 按出勤）是经营政策，代码不替业务方定**，所以既不猜也不四舍五入：
+只把「这个月只覆盖了一部分」标出来，规则定下来再补这一支。
 
 ### 归期按北京时间，且只实现一次
 
@@ -580,15 +600,18 @@ delivery_tasks.status = 'completed'
 
 | 规则 | 实现 |
 |---|---|
+| 授权先于查凭证 | 先锁骑手行 + 比对站长站点，再去看凭证。无权的站长即使报出一张已存在的凭证，也拿不到明细、原实付或他站人员信息 |
 | 分次登记 | 一次可以只发一部分，余额 = 应付 − 已登记之和 |
-| 凭证幂等 | `voucher_no` 唯一。重复提交同一张凭证 → `changed:false, duplicate:true`，回原来那一笔，余额不变 |
-| 凭证不能挪用 | 同一张凭证登记给另一位骑手 → `409 VOUCHER_USED` |
-| 超额拒绝 | 金额 > 待付余额 → `409 PAYOUT_OVER_BALANCE`，`details` 给出四个数，不写库 |
-| 并发 | 事务里先 `select … for update` 锁**骑手行**再算余额；撞唯一索引（`23505`）时读回已存在那一笔当幂等 |
+| 凭证幂等 | 只有**同一骑手、同一期间、同一金额**才按重复登记返回原记录（保留首次实际登记人） |
+| 同凭证改金额 / 改期间 | 409 `VOUCHER_CONFLICT`，`details.field` 指明是哪一项不一致，账目不动 |
+| 凭证不能挪用 | 同一张凭证登记给另一位骑手 → 409 `VOUCHER_USED`，响应里不含那位骑手的任何信息 |
+| 超额拒绝 | 金额 > 待付余额 → 409 `PAYOUT_OVER_BALANCE`，`details` 给出四个数，不写库 |
+| 并发 | 事务内先 `select … for update` 锁**骑手行**再算余额；插入用 `on conflict (voucher_no) do nothing`，撞凭证不报错、读回即可 |
 | 结清 | 余额为 0 时页面不再显示登记表单（服务端仍会拒绝再登记） |
 
-两个人同时给同一位骑手登记，第二个人读到的是**已经算进第一笔**的余额：
-金额加起来不会超过应付，也不会因为各算一遍而重复扣减。
+两个人同时给同一位骑手登记，第二个人读到的是**已经算进第一笔**的余额。
+同一张凭证同时提交两次时，第一条语句会等对方提交再返回空行，这里读回并返回幂等结果 ——
+不会出现「唯一键冲突把事务打成 aborted，随后那句 select 报 25P02」的结果。
 
 ### 授权
 
@@ -650,7 +673,8 @@ curl -b /tmp/dsh-r.txt 'http://127.0.0.1:5178/api/payroll/me?period=2027-05'
 | `NOT_YOUR_TASK` / `NOT_YOUR_STATION` / `NOT_YOUR_SITE` | 403 | 任务、中转站、校区都不属于当前骑手 |
 | `MANAGER_SESSION_REQUIRED` / `MANAGER_UNKNOWN` | 401 | 没有可信站长身份 / 站长不存在 |
 | `BAD_PERIOD` / `BAD_AMOUNT` / `BAD_VOUCHER` | 400 | 期间格式、实付金额、凭证号不合法 |
-| `VOUCHER_USED` / `PAYOUT_OVER_BALANCE` / `RATE_MISSING` | 409 | 凭证已登记给别人、超额登记、当天没有生效单价 |
+| `VOUCHER_USED` / `VOUCHER_CONFLICT` | 409 | 凭证已登记给别的骑手 / 同凭证金额或期间与本次不一致 |
+| `PAYOUT_OVER_BALANCE` / `RATE_MISSING` | 409 | 超额登记 / 当天没有生效单价 |
 | `ORIGIN_NOT_ALLOWED` | 403 | 跨域来源不在允许列表 |
 | `BUILDING_SITE_MISMATCH` | 409 | 楼栋不属于该校区 |
 | `SHOP_SITE_MISMATCH` | 409 | 门店不属于该校区 |
@@ -693,6 +717,7 @@ server/
   migrations/007_merchant_queue.sql 商家员工、商家会话、preparing/ready、订单备注与操作台账
   migrations/008_rider_delivery.sql 站点 / 骑手 / 骑手会话 / 配送任务 / 履约事件
   migrations/009_payroll.sql    单价表 / 站长与站长会话 / 线下实付登记（凭证唯一）
+  migrations/010_rider_employment.sql 骑手任职起止（全职月薪按在职期间出账）
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
   seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   seed/003_students.sql         两个本地测试学生
@@ -708,8 +733,9 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（621 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（298 项，CDP 真点击，多浏览器上下文）
+  tests/integration.test.ts     接口级（648 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（311 项，CDP 真点击，多浏览器上下文）
+  tests/concurrency.pg.test.ts  真并发（21 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```

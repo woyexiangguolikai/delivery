@@ -1407,6 +1407,10 @@ try {
     }
     await clickIn(sidA, '#confirm-btn');
     await waitIn(sidA, "location.pathname === '/order.html'", 10000);
+    /* 跳过来以后 order.js 还要拉一次详情，订单号不是立刻就在 DOM 里：
+       不等就读会拿到空串，后面的 #acc-${no} 自然找不到元素。 */
+    await waitIn(sidA,
+      "((document.querySelector('#order-no')||{}).innerText||'').trim().length > 0", 10000);
     const no = String(await evalIn(sidA,
       "(document.querySelector('#order-no')||{}).innerText || ''")).trim();
     await evalIn(sidA, "(()=>{var b=document.querySelector('#pay-btn');if(b)b.click();return 1})()");
@@ -1938,7 +1942,60 @@ try {
   check('16.38 东门站的人不在他的名单里',
     await evalIn(sidPayZ2, "!document.querySelector('#pay-rider-rider-a') && !document.querySelector('#pay-rider-rider-b')"));
 
-  check('16.39 第十六节跑完后无未捕获的页面异常',
+  /* ---- 零单月薪：整月在职、一单没跑的月份仍要发 4,500 元 ---- */
+  /* 这一段专门验退回项 1：月薪按任职期间出账，不按完成单数。 */
+  const ZERO = '2027-06';
+  check('16.39 站长能切到零单的 2027-06', await payPeriodShift(ZERO));
+  await clickIn(sidPay, '#pay-rider-rider-b');
+  await waitIn(sidPay, `document.querySelector('#pay-detail').dataset.period === '2027-06'`);
+  eq('16.40 零单全职应付仍是 ¥4,500.00', '¥4,500.00',
+    await evalIn(sidPay, "(document.querySelector('#pay-payable')||{}).innerText || ''"));
+  check('16.41 工作量如实写 0',
+    (await evalIn(sidPay, "(document.querySelector('#pay-workload')||{}).innerText || ''"))
+      === '工作量：一段 0 · 二段 0 · 直送 0',
+    await evalIn(sidPay, "(document.querySelector('#pay-workload')||{}).innerText || ''"));
+  check('16.42 基本工资行恰好一条',
+    (await evalIn(sidPay, "(document.querySelector('#pay-lines')||{children:[]}).children.length")) === 1,
+    await evalIn(sidPay, "(document.querySelector('#pay-lines')||{}).innerText || ''"));
+  check('16.43 明细写明月薪行', (await evalIn(sidPay,
+    "(document.querySelector('#pay-lines')||{}).innerText || ''")).includes('月薪') &&
+    (await evalIn(sidPay,
+      "!!document.querySelector('#pay-lines .ln[data-kind=\"monthly\"]')")));
+  eq('16.44 任职说明写「本月整月在职」', 'covered',
+    await evalIn(sidPay, "(document.querySelector('#pay-employment')||{}).dataset.month || ''"));
+
+  /* 分次登记并结清 */
+  await typeInto('#pay-amount', '2000');
+  await typeInto('#pay-voucher', 'PV-Z6-101');
+  await clickIn(sidPay, '#pay-submit');
+  check('16.45 先发 2,000 元，待付 2,500 元',
+    await waitIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText === '¥2,500.00'"),
+    await evalIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText || ''"));
+  await typeInto('#pay-amount', '2500');
+  await typeInto('#pay-voucher', 'PV-Z6-102');
+  await clickIn(sidPay, '#pay-submit');
+  check('16.46 再发 2,500 元结清零单月薪',
+    await waitIn(sidPay, "!!document.querySelector('#pay-cleared')"),
+    await evalIn(sidPay, "(document.querySelector('#pay-balance')||{}).innerText || ''"));
+
+  /* 骑手本人看到同一结果 */
+  await riderSessionIn(sidPayRider, 'rider-b');
+  await gotoIn(sidPayRider, WEB + '/payroll.html');
+  await waitIn(sidPayRider, "!!document.querySelector('#pay-detail')", 10000);
+  check('16.47 骑手 B 也能切到 2027-06', await payPeriodShift(ZERO, sidPayRider));
+  eq('16.48 骑手 B 看到同一应付', '¥4,500.00',
+    await evalIn(sidPayRider, "(document.querySelector('#pay-payable')||{}).innerText || ''"));
+  /* 骑手视图不渲染站长专用的「已结清」徽标，同一结果要按数字判：待付 0 */
+  check('16.49 骑手 B 也看到待付 0',
+    await waitIn(sidPayRider, "(document.querySelector('#pay-balance')||{}).innerText === '¥0.00'"),
+    await evalIn(sidPayRider, "(document.querySelector('#pay-balance')||{}).innerText || ''"));
+  eq('16.50 骑手 B 看到两张凭证', 2,
+    await evalIn(sidPayRider, "(document.querySelector('#pay-payouts')||{}).children.length"));
+  check('16.51 骑手 B 仍然没有登记入口',
+    await evalIn(sidPayRider, "!document.querySelector('#pay-form')"));
+  await shotIn(sidPayRider, '46-payroll-zero-month.png');
+
+  check('16.52 第十六节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */

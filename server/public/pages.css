@@ -385,6 +385,12 @@ body.console-body{margin:0;background:var(--page);color:var(--ink-1);font-size:1
 .pr-detail h3 span{font-size:11.5px;font-weight:500;color:var(--ink-3);margin-left:6px}
 .pr-work{margin-top:6px;font-size:11.5px;color:var(--ink-3)}
 
+/* 任职期间说明：整月在职 / 月中入离职 / 不在职，三句话决定月薪出不出账 */
+.pr-emp{margin-top:6px;font-size:11.5px;color:var(--ink-3);line-height:1.6}
+.pr-emp--warn{color:var(--accent-deep);background:var(--accent-soft,#fdf3e7);
+  border-radius:8px;padding:7px 9px;margin-top:8px}
+.pr-rider .nm i.warn{color:var(--accent-deep);border-color:currentColor}
+
 .pr-lines,.pr-payouts{margin-top:2px}
 .pr-lines .ln,.pr-payouts .po{background:var(--bg);border:1px solid var(--border);border-radius:11px;
   padding:10px 12px;margin-bottom:8px}

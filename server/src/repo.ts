@@ -1434,25 +1434,73 @@ function beijingDay(at: string | Date): string {
   return new Date(d.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
 }
 
+/* ---------------- 任职期间 ----------------
+ *
+ * 月薪不是计件的附属品：整月在职就有，跑没跑单都一样。
+ * 所以判断依据必须是任职期间，不能是「这个月有没有完成的段」。
+ *
+ *   covered  整月在职        → 出月薪
+ *   partial  月中入职 / 离职 → 折算规则未定，不出账，只在明细里标注
+ *   outside  入职前 / 离职后 → 不出账
+ */
+
+export type EmploymentMonth = 'covered' | 'partial' | 'outside';
+
+const DAY_MS = 24 * 3600 * 1000;
+
+/** 这个月的第一天与最后一天（北京时间日期串） */
+export function monthBounds(period: PayrollPeriod): { start: string; end: string } {
+  const [y, m] = period.split('-').map(Number);
+  const start = `${period}-01`;
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();   // 下个月的第 0 天 = 本月最后一天
+  const end = `${period}-${String(lastDay).padStart(2, '0')}`;
+  return { start, end };
+}
+
+export function employmentMonthOf(
+  hiredOn: string, leftOn: string | null, period: PayrollPeriod
+): EmploymentMonth {
+  const { start, end } = monthBounds(period);
+  const hired = hiredOn.slice(0, 10);
+  const left = leftOn ? leftOn.slice(0, 10) : null;
+
+  /* 整段覆盖：入职不晚于月初、且（未离职或离职不早于月末） */
+  if (hired <= start && (left === null || left >= end)) return 'covered';
+
+  /* 完全不相交：还没入职，或者已经离职（离职日早于月初） */
+  if (hired > end) return 'outside';
+  if (left !== null && left < start) return 'outside';
+
+  /* 有交集但不覆盖整月：月中入职或月中离职 */
+  return 'partial';
+}
+
+/** 两位日期之间差多少天（用于说明部分覆盖有多长，不做金额折算） */
+function daysBetween(a: string, b: string): number {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / DAY_MS);
+}
+
 export type PayRateKind = 'direct' | 'seg1' | 'seg2' | 'monthly';
 
 export interface PayRate {
   id: string; kind: PayRateKind; amountCents: number; effectiveFrom: string; note: string;
 }
 
+/** date 列在 PGlite 与 pg 两种驱动下回来的是 Date 或 'YYYY-MM-DD' 字符串，
+ *  统一成北京时间口径的日期字符串。别让 String(Date) 变成 'Fri Jan 01 …'。 */
+export function asDay(v: any): string | null {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Date) return new Date(v.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  return String(v).slice(0, 10);
+}
+
 export async function listPayRates(db: Db | Tx): Promise<PayRate[]> {
   const rows = await db.query(
     `select id, kind, amount_cents, effective_from, note
        from pay_rates order by kind, effective_from`);
-  /* date 列在 PGlite 与 pg 两种驱动下回来的是 Date 或 'YYYY-MM-DD' 字符串，
-     统一成北京口径的日期字符串，别让 String(Date) 变成 'Fri Jan 01 …'。 */
-  const asDay = (v: any): string => {
-    if (v instanceof Date) return new Date(v.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
-    return String(v).slice(0, 10);
-  };
   return rows.map((r: any) => ({
     id: r.id, kind: r.kind, amountCents: Number(r.amount_cents),
-    effectiveFrom: asDay(r.effective_from), note: r.note
+    effectiveFrom: asDay(r.effective_from)!, note: r.note
   }));
 }
 
@@ -1499,9 +1547,22 @@ export interface PayrollPayout {
   note: string;
 }
 
+/** 这个月的任职情况：月薪出不出账由它决定，不由「有没有跑单」决定 */
+export interface PayrollEmployment {
+  hiredOn: string;
+  leftOn: string | null;
+  monthStatus: EmploymentMonth;
+  /** 月中入职/离职：折算规则未定，本月不出基本工资，只标注 */
+  prorationPending: boolean;
+  /** 这个月被任职期间覆盖的天数（partial 时有值，不参与金额） */
+  coveredDays: number | null;
+  monthDays: number;
+}
+
 export interface PayrollDetail {
   rider: { id: string; name: string; employment: Employment; stationId: string; stationName: string };
   period: PayrollPeriod;
+  employment: PayrollEmployment;
   lines: PayrollLine[];
   workload: PayrollWorkload;
   payableCents: number;
@@ -1528,7 +1589,8 @@ export function notFoundRider(riderId: string): ApiError {
 
 async function riderRow(db: Db | Tx, riderId: string) {
   const rows = await db.query(
-    `select r.id, r.name, r.employment, r.station_id, st.name as station_name
+    `select r.id, r.name, r.employment, r.station_id, r.hired_on, r.left_on,
+            st.name as station_name
        from riders r join stations st on st.id = r.station_id
       where r.id = $1`, [riderId]);
   if (!rows[0]) throw notFound('RIDER_NOT_FOUND', `没有这个骑手：${riderId}`);
@@ -1579,11 +1641,14 @@ function pieceLines(
 /**
  * 某个骑手某个月的账。
  *
- * 兼职：每完成一段一行，按段计件。
- * 全职：每人每月一笔月薪（单价取该月 1 号生效的那一版），
+ * 兼职：每完成一段一行，按段计件；零单就是 0 元。
+ * 全职：整月在职就一笔月薪（单价取该月 1 号生效的那一版），
  *       同月的段数作为工作量记在旁边，不参与金额。
- * 只有「这个月有完成的段」才会生成月薪那一行 —— 没有履约就没有账，
- * 避免凭空给不存在的月份造钱。
+ *
+ * 月薪出不出账只看任职期间，不看有没有跑单 —— 整月在职、一单没跑的月份
+ * 依然是 4,500 元。入职前与离职后的整月不出账。
+ * 月中入职/离职的折算规则未定，这里不猜：既不出账，也不四舍五入，
+ * 只在 employment 里标 prorationPending，由业务方定规则后再补。
  */
 export async function payrollDetail(
   db: Db | Tx, riderId: string, period: PayrollPeriod
@@ -1595,6 +1660,19 @@ export async function payrollDetail(
     `select * from payroll_payouts where rider_id = $1 and period = $2 order by paid_at, id`,
     [riderId, period])).map(toPayout);
 
+  const hiredOn = asDay(rider.hired_on) || '2026-01-01';
+  const leftOn = asDay(rider.left_on);
+  const monthStatus = employmentMonthOf(hiredOn, leftOn, period);
+  const { start, end } = monthBounds(period);
+  const monthDays = daysBetween(start, end) + 1;
+
+  let coveredDays: number | null = null;
+  if (monthStatus === 'partial') {
+    const from = hiredOn > start ? hiredOn : start;
+    const to = leftOn !== null && leftOn < end ? leftOn : end;
+    coveredDays = Math.max(0, daysBetween(from, to) + 1);
+  }
+
   let lines: PayrollLine[] = [];
   let workload: PayrollWorkload = { direct: 0, seg1: 0, seg2: 0 };
 
@@ -1605,7 +1683,7 @@ export async function payrollDetail(
       const segment = Number(s.segment) === 2 ? 2 : 1;
       workload[segment === 2 ? 'seg2' : (s.mode === 'direct' ? 'direct' : 'seg1')] += 1;
     }
-    if (segs.length) {
+    if (monthStatus === 'covered') {
       const rate = rateAt(rates, 'monthly', `${period}-01`);
       if (!rate) {
         throw conflict('RATE_MISSING', `这个月没有生效的全职月薪单价`, { period });
@@ -1628,7 +1706,13 @@ export async function payrollDetail(
       id: rider.id, name: rider.name, employment: rider.employment,
       stationId: rider.station_id, stationName: rider.station_name
     },
-    period, lines, workload,
+    period,
+    employment: {
+      hiredOn, leftOn, monthStatus,
+      prorationPending: monthStatus === 'partial',
+      coveredDays, monthDays
+    },
+    lines, workload,
     payableCents, paidCents, balanceCents: payableCents - paidCents,
     payouts
   };
@@ -1725,6 +1809,7 @@ export async function shiftSegmentCompletion(
 
 export interface StationPayrollRow {
   rider: { id: string; name: string; employment: Employment };
+  employment: PayrollEmployment;
   workload: PayrollWorkload;
   payableCents: number;
   paidCents: number;
@@ -1752,6 +1837,7 @@ export async function stationPayroll(
     const d = await payrollDetail(db, r.id, period);
     rows.push({
       rider: { id: r.id, name: r.name, employment: r.employment },
+      employment: d.employment,
       workload: d.workload,
       payableCents: d.payableCents, paidCents: d.paidCents, balanceCents: d.balanceCents
     });
@@ -1794,10 +1880,19 @@ export interface PayoutResult {
 /**
  * 登记一笔线下实付。
  *
- * 三条规则都在事务里完成：
- *   1. 凭证号全局唯一 —— 重复提交同一张凭证只回原来那一笔（duplicate=true）；
- *   2. 先锁骑手行再算余额 —— 两名经办人同时登记，第二个人读到的是已经算进第一笔的余额；
- *   3. 金额不能超过待付余额 —— 超额直接 409，不写库。
+ * 顺序是这套规则的关键（退回项 2）：
+ *   1. 先按**目标骑手**做站点授权 —— 新建和凭证重试走同一道门。
+ *      无权的站长即使报出一张已存在的凭证，也拿不到明细、原实付或他站人员信息。
+ *   2. 再看凭证。已存在时分三种情况：同一骑手同期间同金额 → 幂等返回原记录
+ *      （保留首次实际登记人）；同凭证改金额/改期间 → 409 明确冲突，账目不动；
+ *      同一张凭证登记给另一位骑手 → 409，且不返回那位骑手的任何信息。
+ *   3. 锁骑手行再算余额：同一骑手的并发登记在这里排队，余额不会两个人各算一遍。
+ *   4. 插入用 `on conflict (voucher_no) do nothing`。原来靠捕获 23505 再读回，
+ *      但在 PostgreSQL 里一条语句失败就把整个事务置为 aborted，后面那句 select
+ *      直接 25P02 —— 真并发下「同一张凭证」的重试会变成 500。
+ *      改成 do nothing 就不会有错误状态，并发那一笔提交后直接读回即可。
+ *
+ * 幂等只对「业务事实完全一致」成立：骑手、期间、金额任一不同都不是重试。
  */
 export async function registerPayout(
   db: Db, manager: ManagerSessionInfo, input: PayoutInput
@@ -1814,30 +1909,50 @@ export async function registerPayout(
     throw bad('BAD_VOUCHER', '凭证编号必填，最长 64 个字符');
   }
 
-  return db.withTransaction(async (tx) => {
-    /* 先看凭证：已经登记过就原样返回，不再锁、不再算 */
-    const dup = (await tx.query(
-      `select * from payroll_payouts where voucher_no = $1`, [voucher]))[0];
-    if (dup) {
-      if (dup.rider_id !== input.riderId) {
-        throw conflict('VOUCHER_USED', '这张凭证已经登记给另一位骑手',
-          { voucherNo: voucher, riderId: dup.rider_id });
-      }
-      return {
-        payout: toPayout(dup), changed: false, duplicate: true,
-        detail: await payrollDetail(tx, input.riderId, period)
-      };
+  /** 已经存在同一张凭证时怎么办：一致就幂等，不一致就明确冲突 */
+  const settleExisting = async (
+    tx: Tx, existing: any
+  ): Promise<PayoutResult> => {
+    /* 别人的凭证：连那位骑手的 id 都不给 —— 否则无权站长能靠试凭证号
+       推出他站有哪些骑手、谁在什么时候领了多少钱。 */
+    if (existing.rider_id !== input.riderId) {
+      throw conflict('VOUCHER_USED', '这张凭证已经登记给另一位骑手', { voucherNo: voucher });
     }
+    if (existing.period !== period) {
+      throw conflict('VOUCHER_CONFLICT', '这张凭证登记过，但工资期间与本次不一致', {
+        voucherNo: voucher, field: 'period',
+        existing: existing.period, incoming: period
+      });
+    }
+    if (Number(existing.amount_cents) !== input.amountCents) {
+      throw conflict('VOUCHER_CONFLICT', '这张凭证登记过，但金额与本次不一致', {
+        voucherNo: voucher, field: 'amountCents',
+        existing: Number(existing.amount_cents), incoming: input.amountCents
+      });
+    }
+    return {
+      payout: toPayout(existing), changed: false, duplicate: true,
+      detail: await payrollDetail(tx, input.riderId, period)
+    };
+  };
 
-    /* 锁骑手行：同一骑手的并发登记在这里排队，余额不会两个人各算一遍 */
+  return db.withTransaction(async (tx) => {
+
+    /* 1. 先授权：锁骑手行 + 比对站长站点。凭证重试也要走这一步。 */
     const rider = (await tx.query(
       `select id, station_id from riders where id = $1 for update`, [input.riderId]))[0];
-    if (!rider) throw notFound('RIDER_NOT_FOUND', `没有这个骑手：${input.riderId}`);
+    if (!rider) throw notFoundRider(input.riderId);
     if (rider.station_id !== manager.stationId) {
       throw forbidden('NOT_YOUR_STATION', '这位骑手不在你负责的站点',
         { riderStationId: rider.station_id, managerStationId: manager.stationId });
     }
 
+    /* 2. 锁内看凭证：前一笔已提交在这里就能读到 */
+    const existing = (await tx.query(
+      `select * from payroll_payouts where voucher_no = $1`, [voucher]))[0];
+    if (existing) return settleExisting(tx, existing);
+
+    /* 3. 余额 */
     const before = await payrollDetail(tx, input.riderId, period);
     if (input.amountCents > before.balanceCents) {
       throw conflict('PAYOUT_OVER_BALANCE', '实付金额超过了待付余额', {
@@ -1851,32 +1966,25 @@ export async function registerPayout(
     const paidAt = input.paidAt ? new Date(input.paidAt) : new Date();
     if (isNaN(paidAt.getTime())) throw bad('BAD_PARAM', 'paidAt 不是合法时间');
 
-    let inserted: any;
-    try {
-      inserted = (await tx.query(
-        `insert into payroll_payouts
-           (rider_id, period, amount_cents, paid_at, handler_id, handler_name, station_id, voucher_no, note)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-         returning *`,
-        [input.riderId, period, input.amountCents, paidAt.toISOString(),
-          manager.id, manager.name, manager.stationId, voucher, (input.note || '').trim()]))[0];
-    } catch (e) {
-      /* 并发下同一张凭证撞唯一索引：读回已存在的那一笔，当作幂等 */
-      if ((e as any)?.code === '23505') {
-        const winner = (await tx.query(
-          `select * from payroll_payouts where voucher_no = $1`, [voucher]))[0];
-        if (winner && winner.rider_id !== input.riderId) {
-          throw conflict('VOUCHER_USED', '这张凭证已经登记给另一位骑手',
-            { voucherNo: voucher, riderId: winner.rider_id });
-        }
-        if (winner) {
-          return {
-            payout: toPayout(winner), changed: false, duplicate: true,
-            detail: await payrollDetail(tx, input.riderId, period)
-          };
-        }
+    /* 4. 插入：撞凭证不报错，交给下面读回 */
+    const inserted = (await tx.query(
+      `insert into payroll_payouts
+         (rider_id, period, amount_cents, paid_at, handler_id, handler_name, station_id, voucher_no, note)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       on conflict (voucher_no) do nothing
+       returning *`,
+      [input.riderId, period, input.amountCents, paidAt.toISOString(),
+        manager.id, manager.name, manager.stationId, voucher, (input.note || '').trim()]))[0];
+
+    if (!inserted) {
+      /* 另一条连接先提交了同一张凭证：这条语句会等它提交再返回空行，
+         所以这里读得到它。读不到就是数据库层面出了别的事，不能假装成功。 */
+      const winner = (await tx.query(
+        `select * from payroll_payouts where voucher_no = $1`, [voucher]))[0];
+      if (!winner) {
+        throw conflict('VOUCHER_CONFLICT', '凭证号已被占用，但读不到原记录', { voucherNo: voucher });
       }
-      throw e;
+      return settleExisting(tx, winner);
     }
 
     return {

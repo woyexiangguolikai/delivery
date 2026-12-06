@@ -219,11 +219,54 @@
         var on = S.detail && S.detail.rider.id === r.rider.id;
         return '<button class="pr-rider' + (on ? ' on' : '') + '" id="pay-rider-' + esc(r.rider.id) + '"' +
           ' data-rider="' + esc(r.rider.id) + '" onclick="openRider(\'' + esc(r.rider.id) + '\')">' +
-          '<span class="nm">' + esc(r.rider.name) + '<i>' + EMP[r.rider.employment] + '</i></span>' +
+          '<span class="nm">' + esc(r.rider.name) + '<i>' + EMP[r.rider.employment] + '</i>' +
+            (r.employment && r.employment.prorationPending ? '<i class="warn">折算未定</i>' : '') + '</span>' +
           '<span class="amt"><b>' + money(r.payableCents) + '</b>' +
             '<em class="' + (r.balanceCents > 0 ? 'due' : 'clear') + '">待付 ' + money(r.balanceCents) + '</em></span>' +
           '</button>';
       }).join('') + '</div>';
+  }
+
+  /* 任职期间说明：月薪出不出账由它决定，所以必须写在明细上，
+     否则「整月在职零单」和「月中入职」在看页面上分不出来。 */
+  function employmentHTML(d) {
+    var e = d.employment;
+    if (!e) return '';
+    var day = function (s) { return s ? s.slice(5) : ''; };
+    var text, cls = 'pr-emp';
+    if (e.monthStatus === 'covered') {
+      text = '本月整月在职（入职 ' + day(e.hiredOn) + (e.leftOn ? ' · 离职 ' + day(e.leftOn) : '') + '）';
+    } else if (e.monthStatus === 'partial') {
+      cls += ' pr-emp--warn';
+      text = '本月只在职 ' + e.coveredDays + '/' + e.monthDays + ' 天：' +
+        '月中入职或离职的折算规则未定，本月暂不出基本工资';
+    } else {
+      text = '本月不在职（入职 ' + e.hiredOn + (e.leftOn ? ' · 离职 ' + e.leftOn : '') + '）';
+    }
+    return '<div class="' + cls + '" id="pay-employment" data-month="' + e.monthStatus + '">' +
+      text + '</div>';
+  }
+
+  /* 明细为空时说清楚是哪种空：兼职零单 / 不在职 / 折算未定，处理方式完全不同 */
+  function emptyLinesHTML(d) {
+    var e = d.employment || {};
+    var t, p;
+    if (d.rider.employment === 'part_time') {
+      t = '这个月没有完成的段';
+      p = '兼职按完成段计件，没有段就没有应付。';
+    } else if (e.monthStatus === 'outside') {
+      t = '这个月不在职';
+      p = '入职前与离职后的整月不出工资。';
+    } else if (e.monthStatus === 'partial') {
+      t = '月中入职或离职，折算规则未定';
+      p = '本月覆盖 ' + e.coveredDays + '/' + e.monthDays + ' 天，按天折算还是按月发放还没有业务规则，' +
+        '所以这里不出账。';
+    } else {
+      t = '这个月没有应付';
+      p = '';
+    }
+    return '<div class="empty" id="pay-no-lines"><b>' + t + '</b>' +
+      (p ? '<p>' + p + '</p>' : '') + '</div>';
   }
 
   function detailHTML() {
@@ -238,6 +281,7 @@
         ' data-period="' + esc(d.period) + '">' +
       '<h3>' + esc(d.rider.name) + '<span>' + EMP[d.rider.employment] + ' · ' +
         esc(d.rider.stationName) + '</span></h3>' +
+      employmentHTML(d) +
       (d.rider.employment === 'full_time'
         ? '<div class="pr-work" id="pay-workload">工作量：一段 ' + (w.seg1 || 0) +
           ' · 二段 ' + (w.seg2 || 0) + ' · 直送 ' + (w.direct || 0) + '</div>'
@@ -257,8 +301,7 @@
                 '<span class="muted"> · 单价版本 ' + esc(l.rateEffectiveFrom) + '</span>' +
               '</div></div>';
           }).join('') + '</div>'
-        : '<div class="empty" id="pay-no-lines"><b>这个月没有完成的段</b>' +
-          '<p>兼职按完成段计件；全职按月计发，没有履约就不出账。</p></div>') +
+        : emptyLinesHTML(d)) +
 
       '<div class="sec-t"><h2>线下实付</h2><span>' + d.payouts.length + ' 笔</span></div>' +
       (d.payouts.length

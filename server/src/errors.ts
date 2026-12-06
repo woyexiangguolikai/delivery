@@ -40,6 +40,7 @@ export type ErrorCode =
   | 'BAD_AMOUNT'
   | 'BAD_VOUCHER'
   | 'VOUCHER_USED'
+  | 'VOUCHER_CONFLICT'
   | 'PAYOUT_OVER_BALANCE'
   | 'RATE_MISSING'
   | 'TASK_NOT_COMPLETED'

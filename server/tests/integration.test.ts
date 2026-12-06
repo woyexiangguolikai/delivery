@@ -2522,6 +2522,121 @@ try {
     eq('34.61 不存在的骑手 → 404', 404,
       (await payout({ riderId: 'nope', period: nov, amountCents: 1, voucherNo: 'PV-NOPE' })).status);
 
+    /* ================= 第三十五节 · 退回项：零单月薪、凭证授权与冲突 ================= */
+    console.log('\n三十五、全职零单月薪与凭证重试的授权/冲突');
+
+    /* 两名测试用全职：一个已离职（离职后的整月不出账），一个月中入职（折算规则未定） */
+    await db8.query(
+      `insert into riders (id, name, employment, station_id, active, hired_on, left_on) values
+         ('rider-x1', '已离职全职', 'full_time', 'yg-z1', true, '2026-01-01', '2027-03-31'),
+         ('rider-x2', '月中入职全职', 'full_time', 'xh-z2', true, '2027-06-15', null)`);
+    const MGRY = cookieOf(await openManager(base8, 'mgr-yg'));
+
+    const zeroMonth = '2027-06';
+    const bZero = (await payrollOf(MGR, 'rider-b', zeroMonth)).body.payroll;
+    eq('35.1 全职 B 整月在职、零单 → 应付 4,500 元', 450000, bZero.payableCents);
+    eq('35.2 工作量如实为 0', { seg1: 0, seg2: 0, direct: 0 },
+      { seg1: bZero.workload.seg1, seg2: bZero.workload.seg2, direct: bZero.workload.direct });
+    eq('35.3 基本工资行恰好一条、且没有订单号', { n: 1, kind: 'monthly', orderNo: null },
+      { n: bZero.lines.length, kind: bZero.lines[0]?.kind, orderNo: bZero.lines[0]?.orderNo });
+    eq('35.4 这个月判定为整月在职', 'covered', bZero.employment.monthStatus);
+
+    const stZero = (await getAt(base8, `/api/payroll/station?period=${zeroMonth}`, MGR)).body.payroll;
+    const bRowZero = stZero.rows.find((r: any) => r.rider.id === 'rider-b');
+    eq('35.5 站长总览里 B 同样是 4,500 元、待付 4,500',
+      { payable: 450000, balance: 450000 },
+      { payable: bRowZero.payableCents, balance: bRowZero.balanceCents });
+
+    const bSelf = (await getAt(base8, `/api/payroll/me?period=${zeroMonth}`, rB8)).body.payroll;
+    eq('35.6 B 本人看到同一结果（应付/工作量/笔数）',
+      { payable: 450000, w: 0, lines: 1 },
+      { payable: bSelf.payableCents, w: bSelf.workload.seg1 + bSelf.workload.seg2 + bSelf.workload.direct,
+        lines: bSelf.lines.length });
+
+    const aZero = (await payrollOf(MGR, 'rider-a', zeroMonth)).body.payroll;
+    eq('35.7 兼职零单仍是 0 元、没有应付行', { payable: 0, lines: 0 },
+      { payable: aZero.payableCents, lines: aZero.lines.length });
+
+    const beforeHire = (await payrollOf(MGR, 'rider-b', '2025-12')).body.payroll;
+    eq('35.8 入职前的整月不出工资', { payable: 0, status: 'outside' },
+      { payable: beforeHire.payableCents, status: beforeHire.employment.monthStatus });
+
+    const afterLeft = (await payrollOf(MGRY, 'rider-x1', '2027-04')).body.payroll;
+    eq('35.9 离职后的整月不出工资', { payable: 0, status: 'outside' },
+      { payable: afterLeft.payableCents, status: afterLeft.employment.monthStatus });
+    const lastMonth = (await payrollOf(MGRY, 'rider-x1', '2027-03')).body.payroll;
+    eq('35.10 离职当月（整月在职到 3-31）仍是 4,500 元', 450000, lastMonth.payableCents);
+
+    const partial = (await payrollOf(MGRZ2, 'rider-x2', zeroMonth)).body.payroll;
+    eq('35.11 月中入职的月份：不出账，并明确标注折算未定',
+      { payable: 0, status: 'partial', pending: true, days: 16, monthDays: 30 },
+      { payable: partial.payableCents, status: partial.employment.monthStatus,
+        pending: partial.employment.prorationPending,
+        days: partial.employment.coveredDays, monthDays: partial.employment.monthDays });
+    const nextMonth = (await payrollOf(MGRZ2, 'rider-x2', '2027-07')).body.payroll;
+    eq('35.12 次月整月在职：同样零单也给 4,500 元', 450000, nextMonth.payableCents);
+
+    /* ---- 分次登记并结清零单月薪 ---- */
+    const z1 = await payout({ riderId: 'rider-b', period: zeroMonth, amountCents: 200000, voucherNo: 'PV-Z6-001' });
+    eq('35.13 先登记 2,000 元 → 待付 2,500 元', { status: 201, balance: 250000 },
+      { status: z1.status, balance: z1.body.payroll.balanceCents });
+    const z2 = await payout({ riderId: 'rider-b', period: zeroMonth, amountCents: 250000, voucherNo: 'PV-Z6-002' });
+    eq('35.14 再登记 2,500 元 → 结清', { status: 201, balance: 0 },
+      { status: z2.status, balance: z2.body.payroll.balanceCents });
+    const bSelfAfter = (await getAt(base8, `/api/payroll/me?period=${zeroMonth}`, rB8)).body.payroll;
+    eq('35.15 B 本人看到已结清、两张凭证都在',
+      { paid: 450000, balance: 0, vouchers: 2 },
+      { paid: bSelfAfter.paidCents, balance: bSelfAfter.balanceCents, vouchers: bSelfAfter.payouts.length });
+
+    /* ---- 凭证重试：授权先于查凭证，业务事实不一致就明确冲突 ---- */
+    const PORT = '2027-09';       // B 整月在职、零单，余额 4,500 元
+    const OTHER = '2027-10';      // 另一个同样有余额的期间，用来验「同凭证改期间」
+    const vv = 'PV-Z9-AUTH';
+    const first = await payout({ riderId: 'rider-b', period: PORT, amountCents: 1000, voucherNo: vv });
+    eq('35.16 首次登记成功', 201, first.status);
+    const retryOk = await payout({ riderId: 'rider-b', period: PORT, amountCents: 1000, voucherNo: vv });
+    eq('35.17 合法重试：幂等返回原记录', { status: 200, duplicate: true },
+      { status: retryOk.status, duplicate: retryOk.body.duplicate });
+    eq('35.18 合法重试保留首次实际登记人',
+      first.body.payout.handlerId, retryOk.body.payout.handlerId);
+
+    const wrongAmount = await payout({ riderId: 'rider-b', period: PORT, amountCents: 2000, voucherNo: vv });
+    eq('35.19 同凭证改金额 → 409 明确冲突', { status: 409, code: 'VOUCHER_CONFLICT', field: 'amountCents' },
+      { status: wrongAmount.status, code: wrongAmount.body.error?.code, field: wrongAmount.body.error?.details?.field });
+    const wrongPeriod = await payout({ riderId: 'rider-b', period: OTHER, amountCents: 1000, voucherNo: vv });
+    eq('35.20 同凭证改期间 → 409 明确冲突', { status: 409, code: 'VOUCHER_CONFLICT', field: 'period' },
+      { status: wrongPeriod.status, code: wrongPeriod.body.error?.code, field: wrongPeriod.body.error?.details?.field });
+    eq('35.21 两次冲突都没有改动账目', { rows: 1, amount: 1000, balance: 449000 },
+      { rows: Number((await db8.query(
+        `select count(*)::int as n from payroll_payouts where voucher_no=$1`, [vv]))[0].n),
+        amount: Number((await db8.query(
+          `select amount_cents from payroll_payouts where voucher_no=$1`, [vv]))[0].amount_cents),
+        balance: (await payrollOf(MGR, 'rider-b', PORT)).body.payroll.balanceCents });
+
+    const wrongRider = await payout({ riderId: 'rider-a', period: PORT, amountCents: 1000, voucherNo: vv });
+    eq('35.22 同凭证改骑手 → 409', { status: 409, code: 'VOUCHER_USED' },
+      { status: wrongRider.status, code: wrongRider.body.error?.code });
+    check('35.23 冲突响应里不含原骑手信息',
+      !JSON.stringify(wrongRider.body).includes('rider-b'),
+      JSON.stringify(wrongRider.body));
+
+    /* 无权站长：即使凭证已存在，也拿不到明细、原实付或他站人员信息 */
+    const unauthorized = await payout(
+      { riderId: 'rider-b', period: PORT, amountCents: 1000, voucherNo: vv }, MGRZ2);
+    eq('35.24 无权处理该骑手的站长：凭证已存在也仍是 403', { status: 403, code: 'NOT_YOUR_STATION' },
+      { status: unauthorized.status, code: unauthorized.body.error?.code });
+    check('35.25 403 响应里没有工资明细、也没有原实付记录',
+      !('payroll' in (unauthorized.body || {})) && !('payout' in (unauthorized.body || {}))
+      && !JSON.stringify(unauthorized.body).includes(vv),
+      JSON.stringify(unauthorized.body));
+    const peek = await getAt(base8, `/api/payroll/riders/rider-b?period=${PORT}`, MGRZ2);
+    eq('35.26 无权站长查该骑手明细仍是 403、不给数据', { status: 403, hasPayroll: false },
+      { status: peek.status, hasPayroll: 'payroll' in (peek.body || {}) });
+
+    /* 撤一条能证明「改期间没落库」的对照：其它期间确实没有这张凭证 */
+    eq('35.27 另一期间没有新增这条凭证', 0, Number((await db8.query(
+      `select count(*)::int as n from payroll_payouts where voucher_no=$1 and period=$2`, [vv, OTHER]))[0].n));
+
     await new Promise<void>(r => srv8.close(() => r()));
     await db8.close();
     fs.rmSync(tmp8, { recursive: true, force: true });
