@@ -1,3 +1,7 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DATA_DIR } from './config.ts';
+
 /* 支付渠道边界（薄薄一层）。
  *
  * 这一轮只实现本地模拟渠道：不联网、不用任何商户凭据、不做分账与退款。
@@ -68,5 +72,264 @@ export const localMockGateway: PaymentGateway = {
       return { kind: 'pending', gatewayRef: ref };
     }
     return { kind: 'succeeded', gatewayRef: ref };
+  }
+};
+
+/* ---------------- 退款通道边界 ----------------
+ *
+ * 与支付同一层薄边界：只负责「问渠道要一个结果」，不碰订单表、不碰流水表。
+ * refund 才可能真的退钱，queryRefund 只问既有那笔的结论 ——
+ * 「结果未知」的退款再被提交时只能查，不能再发起第二笔退款。
+ *
+ * 本地模拟渠道必须像个真渠道：**按退款号留受理记录，并且跨重启还在**。
+ * 早期版本没有这层记录，查询一律返回成功 —— 于是「业务侧已提交退款请求、
+ * 还没来得及调用渠道就重启」这种中断会被下一次查询判成「已退款」，
+ * 而渠道其实从没收到过这笔。现在：
+ *   refund      先落受理记录，再按 simulate 给结论；同一退款号只受理一次
+ *   queryRefund 没有受理记录 → not_accepted（绝不当成功）
+ * 受理记录落在 MOCK_REFUND_STORE 指定的 JSON 文件里，默认在数据目录下。
+ */
+
+export interface RefundIntent {
+  orderNo: string;
+  /** 原成功支付流水的金额：学生实际付了多少就退多少 */
+  amountCents: number;
+  /** 幂等键：一条退款只有一个 token，重复提交不会派生新 token */
+  refundToken: string;
+  /** 原成功支付流水号，方便渠道侧对账 */
+  originTxnNo: string;
+  /** 仅本地模拟渠道使用：让演示能稳定复现「失败」与「结果未知」 */
+  simulate?: MockOutcome;
+}
+
+export type RefundResult =
+  | { kind: 'succeeded'; gatewayRef: string; replayed: boolean; channelCalls?: number }
+  | { kind: 'failed'; code: string; message: string; replayed: boolean; channelCalls?: number }
+  | { kind: 'pending'; gatewayRef: string; replayed: boolean; channelCalls?: number }
+  /* 渠道根本没有这笔退款请求。绝不能当成成功，也不能当成失败。 */
+  | { kind: 'not_accepted' }
+  /* 渠道证据暂时不可用（台账读不出 / 记录不完整或对不上）：
+     既不能说没收到，也不能说退成功 —— 业务必须保持处理中。 */
+  | { kind: 'unavailable'; reason: string };
+
+export interface RefundGateway {
+  readonly name: string;
+  refund(intent: RefundIntent): Promise<RefundResult>;
+  queryRefund(intent: RefundIntent): Promise<RefundResult>;
+}
+
+/* ---------------- 本地模拟渠道的受理台账（跨重启） ---------------- */
+
+export interface MockRefundRecord {
+  refundToken: string;
+  orderNo: string;
+  amountCents: number;
+  originTxnNo: string;
+  /** 渠道侧状态：受理后 pending / succeeded / failed */
+  status: 'pending' | 'succeeded' | 'failed';
+  gatewayRef: string;
+  /** 这个退款号被「发起退款」调用的次数（渠道收到过几次请求） */
+  requests: number;
+  failureCode: string | null;
+  failureMessage: string | null;
+  acceptedAt: string;
+  updatedAt: string;
+}
+
+interface StoreShape { records: Record<string, MockRefundRecord> }
+
+/** 台账文件路径：测试与演示用 MOCK_REFUND_STORE 指到临时文件，避免跨库串号 */
+export function mockRefundStorePath(): string {
+  const override = (process.env.MOCK_REFUND_STORE || '').trim();
+  if (override) return override;
+  return path.join(DATA_DIR, 'mock-refunds.json');
+}
+
+/* 台账读取必须分三种情况，不能用「读失败就当空」糊过去：
+ *   absent      文件不存在 —— 首次启动的正常状态，等于「确实一笔都没有」
+ *   ok          解析成功且结构合法 —— 可信台账
+ *   unreadable  文件在但读不出/解析不了 —— 证据暂时不可用，既不能说「没有」，也不能说「成功」
+ * 第三种如果被当成空台账，就会把「渠道受理过但这会儿读不出来」误判成未受理，
+ * 进而用原退款号补发 —— 那正是上一轮被退回的缺陷。
+ */
+export type LedgerRead =
+  | { state: 'absent' }
+  | { state: 'ok'; store: StoreShape }
+  | { state: 'unreadable'; reason: string };
+
+export function readLedger(): LedgerRead {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(mockRefundStorePath(), 'utf8');
+  } catch (e: any) {
+    if (e && e.code === 'ENOENT') return { state: 'absent' };
+    return { state: 'unreadable', reason: 'READ_FAILED:' + ((e && e.code) || 'UNKNOWN') };
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { state: 'unreadable', reason: 'PARSE_FAILED' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+      || !parsed.records || typeof parsed.records !== 'object' || Array.isArray(parsed.records)) {
+    return { state: 'unreadable', reason: 'SHAPE_INVALID' };
+  }
+  return { state: 'ok', store: parsed as StoreShape };
+}
+
+function saveStore(store: StoreShape) {
+  const file = mockRefundStorePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  /* 先写临时文件再改名：中途崩溃不会留下半个 JSON */
+  const tmp = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+/* 同一进程内的串行化：两个请求同时查/写台账时不会互相覆盖 */
+let storeChain: Promise<unknown> = Promise.resolve();
+function withStoreLock<T>(fn: () => T): Promise<T> {
+  const run = storeChain.then(fn, fn);
+  storeChain = run.then(() => undefined, () => undefined);
+  return run as Promise<T>;
+}
+
+/** 读全部受理记录（仅演示与验收用）；台账不可读时返回空数组，同时用 mockRefundLedgerState 报状态 */
+export function mockRefundRecords(): MockRefundRecord[] {
+  const read = readLedger();
+  if (read.state !== 'ok') return [];
+  const all = read.store.records;
+  return Object.keys(all).sort().map(k => all[k]);
+}
+
+export function mockRefundLedgerState(): { state: LedgerRead['state']; reason?: string } {
+  const read = readLedger();
+  return read.state === 'unreadable' ? { state: 'unreadable', reason: read.reason } : { state: read.state };
+}
+
+/**
+ * 一条记录要能当「成功凭据」，必须同时满足：
+ *   状态是明确的 succeeded、渠道流水号非空、
+ *   退款号 / 订单号 / 原支付流水号 / 金额与本次请求逐项一致。
+ * 少一样都只能算「证据不可用」，不能算成功。
+ */
+export type RecordCheck = { ok: true } | { ok: false; reason: string };
+
+export function checkRefundRecord(rec: any, intent: RefundIntent): RecordCheck {
+  if (!rec || typeof rec !== 'object') return { ok: false, reason: 'RECORD_MISSING' };
+  if (rec.refundToken !== intent.refundToken) return { ok: false, reason: 'TOKEN_MISMATCH' };
+  if (rec.orderNo !== intent.orderNo) return { ok: false, reason: 'ORDER_MISMATCH' };
+  if (!Number.isSafeInteger(rec.amountCents) || rec.amountCents !== intent.amountCents) return { ok: false, reason: 'AMOUNT_MISMATCH' };
+  if (typeof rec.originTxnNo !== 'string' || !rec.originTxnNo
+      || rec.originTxnNo !== intent.originTxnNo) {
+    return { ok: false, reason: 'TXN_MISMATCH' };
+  }
+  if (!['pending', 'succeeded', 'failed'].includes(rec.status)) {
+    return { ok: false, reason: 'STATUS_UNKNOWN' };
+  }
+  if (!Number.isSafeInteger(rec.requests) || rec.requests < 1) {
+    return { ok: false, reason: 'REQUESTS_INVALID' };
+  }
+  if (typeof rec.gatewayRef !== 'string' || !rec.gatewayRef.trim()) {
+    return { ok: false, reason: 'REF_MISSING' };
+  }
+  return { ok: true };
+}
+
+const unavailable = (reason: string): RefundResult => ({ kind: 'unavailable', reason });
+
+const toResult = (r: MockRefundRecord, replayed: boolean): RefundResult => {
+  const channelCalls = r.requests;
+  if (r.status === 'failed') {
+    return {
+      kind: 'failed', replayed, channelCalls,
+      code: r.failureCode || 'MOCK_REFUND_DECLINED',
+      message: r.failureMessage || '模拟退款失败（演示用，未产生真实退款）'
+    };
+  }
+  if (r.status === 'pending') {
+    return { kind: 'pending', replayed, channelCalls, gatewayRef: r.gatewayRef };
+  }
+  return { kind: 'succeeded', replayed, channelCalls, gatewayRef: r.gatewayRef };
+};
+
+export const localMockRefundGateway: RefundGateway = {
+  name: 'local-mock',
+
+  /* 发起退款：同一退款号只受理一次。
+     台账不可读、或已有记录对不上/不完整时，一律回 unavailable 并且**不写文件** ——
+     覆盖原台账就等于毁掉唯一能证明「渠道到底收没收到」的证据。 */
+  async refund(intent) {
+    return withStoreLock(() => {
+      const read = readLedger();
+      if (read.state === 'unreadable') return unavailable(read.reason);
+
+      const now = new Date().toISOString();
+
+      if (read.state === 'ok') {
+        const existing = read.store.records[intent.refundToken];
+        if (Object.prototype.hasOwnProperty.call(read.store.records, intent.refundToken)) {
+          const chk = checkRefundRecord(existing, intent);
+          if (!chk.ok) return unavailable(chk.reason);
+          existing.requests += 1;
+          existing.updatedAt = now;
+          saveStore(read.store);
+          return toResult(existing, true);
+        }
+      }
+
+      const mode: MockOutcome = intent.simulate || 'success';
+      const ref = 'mrefund-' + intent.refundToken.replace(/[^a-z0-9]/gi, '').slice(0, 16);
+      const record: MockRefundRecord = {
+        refundToken: intent.refundToken,
+        orderNo: intent.orderNo,
+        amountCents: intent.amountCents,
+        originTxnNo: intent.originTxnNo,
+        status: mode === 'failure' ? 'failed' : mode === 'pending' ? 'pending' : 'succeeded',
+        gatewayRef: ref,
+        requests: 1,
+        failureCode: mode === 'failure' ? 'MOCK_REFUND_DECLINED' : null,
+        failureMessage: mode === 'failure'
+          ? '模拟退款失败（演示用，未产生真实退款）' : null,
+        acceptedAt: now,
+        updatedAt: now
+      };
+      const store = read.state === 'ok' ? read.store : { records: {} as Record<string, MockRefundRecord> };
+      store.records[intent.refundToken] = record;
+      saveStore(store);
+      return toResult(record, false);
+    });
+  },
+
+  /* 查询：只有「可信台账里确实没有这个号」才是 not_accepted。
+     台账读不出来 → unavailable（不补发）；记录不完整/对不上 → unavailable（不报成功）。 */
+  async queryRefund(intent) {
+    return withStoreLock(() => {
+      const read = readLedger();
+      if (read.state === 'unreadable') return unavailable(read.reason);
+      if (read.state === 'absent') return { kind: 'not_accepted' } as RefundResult;
+
+      const record = read.store.records[intent.refundToken];
+      if (!Object.prototype.hasOwnProperty.call(read.store.records, intent.refundToken)) return { kind: 'not_accepted' } as RefundResult;
+
+      const chk = checkRefundRecord(record, intent);
+      if (!chk.ok) return unavailable(chk.reason);
+
+      if (record.status === 'pending') {
+        const mode: MockOutcome = intent.simulate || 'success';
+        if (mode === 'failure') {
+          record.status = 'failed';
+          record.failureCode = 'MOCK_REFUND_NOT_DONE';
+          record.failureMessage = '模拟渠道确认：这笔退款没有成功（演示用）';
+        } else if (mode !== 'pending') {
+          record.status = 'succeeded';
+        }
+        record.updatedAt = new Date().toISOString();
+        saveStore(read.store);
+      }
+      return toResult(record, false);
+    });
   }
 };

@@ -18,6 +18,10 @@
     staff: [],            // 本机测试员工清单（仅演示模式下发）
     demoEnabled: false,
     busy: false,
+    /* 拒单面板：目标订单号与已填的原因 */
+    rejectNo: null,
+    rejectReason: '',
+    rejectBusy: false,
     error: null
   };
 
@@ -137,6 +141,72 @@
     }
   }
 
+  /* ---------------- 拒单 + 全额退款 ----------------
+   * 原因必填：拒单要留下为什么，学生和后台都要能查到。
+   * 拒单与退款由服务端在同一个事务里落库，页面只负责把结果如实显示出来：
+   * 处理中就写「退款处理中」，确认成功才写「已退款」。
+   */
+
+  function openReject(no) {
+    S.rejectNo = no;
+    S.rejectReason = '';
+    S.rejectBusy = false;
+    render();
+    var el = document.querySelector('#rj-reason');
+    if (el) el.focus();
+  }
+
+  function closeReject() {
+    S.rejectNo = null;
+    S.rejectReason = '';
+    S.rejectBusy = false;
+    render();
+  }
+
+  function onReasonInput(v) { S.rejectReason = v; }
+
+  async function submitReject() {
+    if (!S.rejectNo || S.rejectBusy) return;
+    var reason = String(S.rejectReason || '').trim();
+    if (!reason) { UI.toast('先写一句拒单原因'); return; }
+    S.rejectBusy = true;
+    render();
+    try {
+      var r = await Api.post('/api/merchant/orders/' + encodeURIComponent(S.rejectNo) + '/reject', { reason: reason });
+      var rf = r.refund || {};
+      if (rf.evidenceIssue || r.evidenceIssue) {
+        UI.toast('已拒单；渠道记录暂时读不出来，退款待核实');
+      } else {
+        UI.toast(r.changed
+          ? '已拒单，' + (rf.statusLabel || '退款已发起')
+          : '这一单已经拒过了，' + (rf.statusLabel || '退款处理中'));
+      }
+      S.rejectNo = null;
+      S.rejectReason = '';
+      S.seg = 'pending_acceptance';
+    } catch (e) {
+      UI.toast(e.message || '拒单没有完成');
+    } finally {
+      S.rejectBusy = false;
+      await load();
+    }
+  }
+
+  function rejectSheetHTML() {
+    return '<div class="grab"></div>' +
+      '<h3>拒绝这一单？</h3>' +
+      '<p class="lead">订单 ' + esc(S.rejectNo || '') + ' · 拒单后这一单不再制作、不会派给骑手，' +
+        '并按学生实付金额发起全额退款。</p>' +
+      '<label class="rj-lb" for="rj-reason">拒单原因（必填，最多 100 字）</label>' +
+      '<input class="rj-in" id="rj-reason" maxlength="100" placeholder="例如：备料不足，无法出餐" ' +
+        'oninput="onRejectReason(this.value)" value="' + esc(S.rejectReason) + '">' +
+      '<div class="rj-row">' +
+        '<button class="btn btn--ghost" id="rj-cancel" onclick="closeReject()">再想想</button>' +
+        '<button class="btn btn--signal" id="rj-confirm"' + (S.rejectBusy ? ' disabled' : '') +
+          ' onclick="submitReject()">' + (S.rejectBusy ? '处理中…' : '确认拒单并退款') + '</button>' +
+      '</div>';
+  }
+
   /* ---------------- 渲染 ---------------- */
 
   function appbarHTML() {
@@ -208,8 +278,12 @@
       '<div class="cut"></div>' +
       '<div class="ft"><div class="sum">' + qty + ' 件 · 实付<b>' + money(o.amounts.totalCents) + '</b></div>' +
         (o.status === 'pending_acceptance'
-          ? '<button class="btn btn--sm btn--signal" id="acc-' + esc(o.no) + '"' +
-            (S.busy ? ' disabled' : '') + ' onclick="doMove(\'' + esc(o.no) + '\',\'accept\')">接单</button>'
+          ? '<div class="acts">' +
+              '<button class="btn btn--sm btn--signal" id="acc-' + esc(o.no) + '"' +
+                (S.busy ? ' disabled' : '') + ' onclick="doMove(\'' + esc(o.no) + '\',\'accept\')">接单</button>' +
+              '<button class="btn btn--sm btn--ghost" id="rej-' + esc(o.no) + '"' +
+                (S.busy ? ' disabled' : '') + ' onclick="openReject(\'' + esc(o.no) + '\')">拒单</button>' +
+            '</div>'
           : o.status === 'preparing'
             ? '<button class="btn btn--sm btn--ink" id="serve-' + esc(o.no) + '"' +
               (S.busy ? ' disabled' : '') + ' onclick="doMove(\'' + esc(o.no) + '\',\'serve\')">已出餐</button>'
@@ -221,6 +295,73 @@
         ? '<div class="evt" id="evt-' + esc(o.no) + '">' + eventLabel + '</div>'
         : '') +
       '</article>';
+  }
+
+  /* 已拒单的单：不进四个在办分段，单列在下面。
+     卡片上只写履约结果与退款结果两件事 —— 两者是独立的，
+     不能因为「已拒单」就写成「已退款」。 */
+  var REFUND_TAG = {
+    processing: { label: '退款处理中', cls: 'tag--warn' },
+    succeeded: { label: '已退款', cls: 'tag--jade' },
+    failed: { label: '退款失败', cls: 'tag--signal' }
+  };
+
+  /* 退款卡住的单：给一个显式的「查询退款」入口。
+     服务如果在发起渠道前后中断，这一单的退款会停在「处理中」——
+     点这里会先查渠道，渠道从没收到才用原退款号补发，绝不退第二次。 */
+  async function retryRefund(no) {
+    if (S.busy) return;
+    S.busy = true;
+    render();
+    try {
+      var r = await Api.post('/api/merchant/orders/' + encodeURIComponent(no) + '/refund/retry', {});
+      var rf = r.refund || {};
+      UI.toast(rf.evidenceIssue
+        ? '渠道记录待核实：' + (rf.statusLabel || '退款处理中')
+        : '退款状态：' + (rf.statusLabel || '未知'));
+    } catch (e) {
+      UI.toast(e.message || '查询退款没有完成');
+    } finally {
+      S.busy = false;
+      await load();
+    }
+  }
+
+  function rejectedCardHTML(o) {
+    var rj = (o.events || []).filter(function (e) { return e.event === 'rejected'; })[0];
+    var rf = o.refund || {};
+    var tag = REFUND_TAG[rf.status] || { label: '未发起退款', cls: '' };
+    return '<article class="mq mq--rejected" id="mq-' + esc(o.no) + '" data-no="' + esc(o.no) +
+        '" data-status="' + esc(o.status) + '">' +
+      '<div class="top"><span class="no">' + esc(o.no) + '</span>' +
+        '<span class="tag">已拒单</span>' +
+        '<span class="at">' + esc(dayClock(o.createdAt)) + ' 下单</span></div>' +
+      (rj ? '<div class="note" id="rjwhy-' + esc(o.no) + '"><b>原因</b>' + esc(rj.reason || '') +
+        (rj.actorName ? ' · ' + esc(rj.actorName) + ' ' + esc(clock(rj.at)) : '') + '</div>' : '') +
+      '<div class="ft"><div class="sum">实付<b>' + money(o.amounts.totalCents) + '</b></div>' +
+        (rf.evidenceIssue
+          ? '<span class="tag tag--warn" id="rfe-' + esc(o.no) + '">渠道记录待核实</span>'
+          : '') +
+        (rf.status === 'succeeded'
+          ? '<span class="tag ' + tag.cls + '" id="rfd-' + esc(o.no) + '" data-refund="' + esc(rf.status || '') + '">' +
+              esc(tag.label) + (rf.amountCents ? ' ' + money(rf.amountCents) : '') + '</span>'
+          : '<button class="btn btn--sm btn--ghost" id="rrf-' + esc(o.no) + '"' +
+              (S.busy ? ' disabled' : '') + ' onclick="retryRefund(\'' + esc(o.no) + '\')">' +
+              (rf.status === 'failed' ? '重试退款' : '查询退款') + '</button>' +
+            '<span class="tag ' + tag.cls + '" id="rfd-' + esc(o.no) + '" data-refund="' + esc(rf.status || '') + '">' +
+              esc(tag.label) + (rf.amountCents ? ' ' + money(rf.amountCents) : '') + '</span>') +
+      '</div>' +
+      (rf.status === 'failed' && rf.failureMessage
+        ? '<div class="evt">' + esc(rf.failureMessage) + '</div>' : '') +
+      '</article>';
+  }
+
+  function rejectedHTML() {
+    var q = S.queue || {};
+    var list = q.rejected || [];
+    if (!list.length) return '';
+    return '<div class="sec-t" id="mq-rejected-head"><h2>已拒单</h2><span>' + list.length + ' 单</span></div>' +
+      list.map(rejectedCardHTML).join('');
   }
 
   function bodyHTML() {
@@ -271,7 +412,10 @@
             : S.seg === 'preparing' ? '接单后进入这一段。' : '出餐后进入这一段，等待取餐。') + '</p></div>') +
       '<p class="small muted" style="margin:16px 2px;line-height:1.7">' +
         '这里的每一单都属于本店（按会话确定，不看页面自报的门店）。' +
-        '本轮不做拒单退款、打印机与骑手派单。</p>';
+        '拒单只对「已支付 · 待接单」的单开放：拒单后不再制作、不派骑手，' +
+        '并按学生实付金额发起全额退款，退款结果单独显示。' +
+        '本轮不做部分退款、真实汇付与商户分账。</p>' +
+      rejectedHTML();
   }
 
   function render() {
@@ -280,6 +424,14 @@
     var page = $('#page');
     page.className = 'page page--nobar';
     page.innerHTML = bodyHTML();
+
+    /* 拒单面板放在 #page 外面：重新渲染列表不会把用户正在填的原因冲掉 */
+    var slot = $('#rj-sheet-slot');
+    if (slot) {
+      slot.innerHTML = S.rejectNo ? rejectSheetHTML() : '';
+      if (S.rejectNo) UI.openSheet('rj-sheet-slot');
+      else UI.closeSheet();
+    }
   }
 
   function refreshQueue() { load(); }
@@ -288,6 +440,11 @@
   g.pickStaff = pick;
   g.leaveShop = leave;
   g.doMove = move;
+  g.openReject = openReject;
+  g.closeReject = closeReject;
+  g.onRejectReason = onReasonInput;
+  g.submitReject = submitReject;
+  g.retryRefund = retryRefund;
   g.refreshQueue = refreshQueue;
 
   /* 切回标签页时刷新一次：手机上没有轮询，也不能靠一直开着的定时器 */

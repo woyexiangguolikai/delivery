@@ -119,9 +119,9 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（648 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（311 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
-npm run test:concurrency       # 真并发（21 项；临时起独立 PostgreSQL 19，两条连接同时登记实付）
+npm test                       # 接口级集成测试（738 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（344 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm run test:concurrency       # 真并发（59 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记与拒单退款）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -162,10 +162,12 @@ payment_transactions 有效成功流水（order_no 唯一 → 一个订单最多
 orders           订单（no / student_id / client_token / 状态 / 归属快照 / 四项金额 / 优惠规则 / note / quote_snapshot）
                  状态：pending_payment → pending_acceptance → preparing → ready
                        → rider_assigned → picked_up →（at_station → seg2_assigned → seg2_picked_up）→ delivered
+                       或 pending_acceptance → rejected（商家拒单，走全额退款）
 order_items      订单明细快照（菜名 / 规格 / 数量 / 成交单价 / 行小计）
 merchant_staff   商家员工（id / shop_id / name / role）  ← 员工属于哪家店，只存在这里
 merchant_sessions 商家会话（id / staff_id / 时间戳），商家身份的唯一来源
-order_events     操作台账（order_no / event=accepted|served / from_status / to_status / 操作人 / 时间）
+order_events     操作台账（order_no / event=accepted|served|rejected / from_status / to_status /
+                 操作人 / 时间 / reason 拒单原因）
                  (order_no, event) 唯一 → 同一订单同一事件最多一条
 stations         中转站（id / site_id / name）
 riders           骑手（id / name / employment=part_time|full_time / station_id / active /
@@ -184,6 +186,9 @@ manager_sessions 站长会话（id / manager_id / 时间戳），站长身份的
 payroll_payouts  线下实付登记（rider_id / period / amount_cents / paid_at /
                  handler_id / handler_name / station_id / voucher_no / note）
                  voucher_no 唯一 → 同一张凭证只能登记一次
+refunds          退款（refund_no / order_no / txn_id / amount_cents / status /
+                 gateway / gateway_calls / gateway_queries / requested_by）
+                 order_no 唯一 → 一个订单最多一条退款；金额取原成功流水
 ```
 
 三条设计约束：
@@ -650,6 +655,132 @@ curl -b /tmp/dsh-r.txt 'http://127.0.0.1:5178/api/payroll/me?period=2027-05'
 | `PAYOUT_OVER_BALANCE` | 409 | 实付超过了待付余额 |
 | `RATE_MISSING` | 409 | 这一天 / 这个月没有生效的单价 |
 
+## 商家拒单与本地模拟全额退款
+
+拒单只对**「已支付 · 待商家接单」**开放：钱已经收了，餐还没做。所以拒单必须连带一笔全额退款，
+否则就是「收了钱、不发货、也没退」。
+
+```
+pending_acceptance ──接单──> preparing ──出餐──> ready → …
+        └────────拒单────────> rejected（订单到此为止，另起一条退款）
+```
+
+### 拒单与接单互斥
+
+两者都走同一条条件更新 `where status = 'pending_acceptance'`，并先锁订单行。
+两人同时点「接单」和「拒单」，只有一个能改到行；另一个拿到 409 `ORDER_STATE_CONFLICT`
+（接单后再拒单同理）。**拒单成功后**：不出餐、不生成骑手任务、这一单不产生计件工资。
+
+每次拒单都留痕：`order_events` 里一行 `rejected`，带操作人、时间与原因（必填，最多 100 字）。
+
+### 拒单事件与退款请求同一事务
+
+事务里做三件事：把订单推到 `rejected`、写拒单事件、插一条 `refunds`（状态 `processing`）。
+所以不会出现「订单已拒，但没有退款记录」。渠道调用在事务外 —— 数据库事务里不能调外部资金接口。
+
+| 退款金额的唯一来源 | 原成功支付流水 `payment_transactions.amount_cents`（学生实付） |
+|---|---|
+| 不做什么 | 不用菜单标价重算、不改写原收款记录、不重复收款 |
+| 一个订单几条退款 | 最多一条（`refunds.order_no` 唯一） |
+
+### 三种退款状态，页面口径不同
+
+| status | 含义 | 学生/商家看到 |
+|---|---|---|
+| `processing` | 已发起，渠道还没给结论 | 退款处理中 |
+| `succeeded` | 渠道确认成功 | 已退款 |
+| `failed` | 渠道明确失败 | 退款失败（净收不变、剩余可退不变） |
+
+**确认成功之前不许写「已退款」**：订单状态（已拒单）与退款结果（处理中/已退/失败）是两个字段，
+页面把「商家已拒单」和「退款进度」分开显示。合成一个值，就必然出现「已拒单但没人知道钱退没退」。
+
+### 结果未知时只查原尝试
+
+`refunds.gateway_calls` 记真正发起退款的次数，`gateway_queries` 记查询次数。
+「处理中」的退款再被提交（丢响应重试、另一名员工再点一次）时**只查不退**：
+`queryRefund` 拿原 `refund_no` 去问渠道，绝不发起第二笔。
+
+### 渠道受理台账：查不到就是「未受理」
+
+本地模拟渠道按**退款号**留受理记录，落在 `MOCK_REFUND_STORE` 指定的 JSON 文件里
+（默认数据目录下的 `mock-refunds.json`），**跨重启还在**。规则：
+
+| 渠道调用 | 渠道台账有记录 | 结果 |
+|---|---|---|
+| `refund` | 无 | 受理并落记录，按 `simulate` 给结论 |
+| `refund` | 有 | 不再受理第二笔，`requests+1` 后原样回既有结论（`replayed=true`） |
+| `queryRefund` | 无 | **`not_accepted`** —— 绝不返回成功 |
+| `queryRefund` | 有 | 回既有结论（`pending` 时按 `simulate` 收敛） |
+
+这一层是为了修掉一个真实的中断隐患：**业务提交了退款请求、服务在调用渠道前就停了**。
+没有台账时，下一次查询会返回成功，于是「一分钱没退」被记成「已退款」。
+
+**「查不到」必须分三种，不能都用一句「没有」打发：**
+
+| 情形 | 判定 | 业务动作 |
+|---|---|---|
+| 台账文件不存在（新装/首次启动） | `absent`，等于确实一笔都没有 | 按 `not_accepted` 处理，可以用原退款号补发 |
+| 文件在但读不出 / JSON 解析不了 / 结构不对 | `unreadable` | **不补发、不覆盖文件**，退款留在 `processing`，标「待核实」 |
+| 有该号但记录缺字段、状态未知、金额/订单/原流水对不上 | `unavailable` + 原因代号 | 同上：既不判成功也不判未受理 |
+
+只有第一种才允许补发。把读取异常一律当成空台账，正是上一版被退回的缺陷：
+渠道明明受理过，只因这一刻读不出来就被判成「没收到」，然后用原号又发一次。
+
+**成功凭据的校验**：状态必须是明确的 `succeeded`、`gatewayRef` 非空、且
+退款号 / 订单号 / 原支付流水号 / 金额与本次请求逐项一致。缺一项都只能算
+「证据不可用」，业务保持处理中，页面显示「渠道记录待核实」，学生已退金额仍为 0。
+
+`refunds.evidence_issue` 保存最近一次的证据问题代号（`PARSE_FAILED` / `REF_MISSING` /
+`AMOUNT_MISMATCH` …），刷新页面也能看到；拿到可信结论后清空。
+
+`POST /api/merchant/orders/:no/refund/retry` 是显式恢复入口：已有拒单单据、退款还在
+`processing` 时用它把退款往前推（查 → 未受理则补发 → 有结论则落库）。
+已成功/已失败的退款不再打渠道 —— 重试不是重开。
+
+`GET /api/demo/mock-refunds`（仅演示模式）返回渠道台账，验收时用来核对
+「渠道到底收到过几次、受理了几笔」；业务侧的 `gateway_calls` 会按渠道实际收到的请求次数
+补记（只增不减），两边能对上。
+
+### 对账口径
+
+`GET /api/orders/:no/payments` 返回 `reconciliation`：
+
+| 字段 | 来源 |
+|---|---|
+| `paidCents` | 原成功流水金额（学生实付） |
+| `refundedCents` | **只有 `succeeded`** 的退款才计入 |
+| `netCents` | `paidCents − refundedCents` |
+| `refundableCents` | `paidCents − refundedCents`（本轮只做整单全退，所以成功后退到 0） |
+| `refundPending` | 是否有一笔退款还在处理中（此时不允许再发起） |
+
+25 元订单（商品 26 + 包装 2 − 优惠 3）全退后：收款 25、退款 25、净收 0、剩余可退 0。
+
+### 授权与模式
+
+| 动作 | 谁可以 | 拒绝 |
+|---|---|---|
+| 拒单 + 发起退款 | 该订单所属门店的员工（会话推出门店） | 404 `ORDER_NOT_FOUND`（别家店）/ 401（学生、骑手、无会话） |
+| 看退款结果 | 下单学生本人 / 本店商家 | 学生读别人的单 404 |
+| 已接单/已出餐再拒单 | 不允许 | 409 `ORDER_NOT_REJECTABLE` |
+| 模拟资金动作 | **仅明确开启的本机演示模式** | 默认模式与生产模式 403 `DEMO_DISABLED` |
+
+```bash
+# 商家拒单（原因必填），演示模式可加 simulate: failure / pending
+curl -b /tmp/dsh-mid.txt -X POST http://127.0.0.1:5178/api/merchant/orders/SO20261207-0001/reject \
+  -H 'Content-Type: application/json' -d '{"reason":"备料不足，无法出餐"}'
+
+# 学生对账（含退款与四个数）
+curl -b /tmp/dsh-sid.txt http://127.0.0.1:5178/api/orders/SO20261207-0001/payments
+```
+
+| code | HTTP | 触发 |
+|---|---|---|
+| `REJECT_REASON_REQUIRED` / `BAD_REASON` | 400 | 没写原因 / 原因超过 100 字 |
+| `ORDER_NOT_REJECTABLE` | 409 | 不是「已支付 · 待接单」（已接单、已出餐、已送达） |
+| `ORDER_NOT_PAID` | 409 | 未支付，或没有成功支付流水 |
+| `ORDER_STATE_CONFLICT` | 409 | 并发下状态已被别人推进 |
+| `REFUND_NOT_FOUND` | 409 | 这一单没有退款记录，无从恢复 |
+
 ## 错误响应
 
 对外统一是 `{ "error": { "code": "...", "message": "...", "details": {...} } }`：
@@ -718,6 +849,8 @@ server/
   migrations/008_rider_delivery.sql 站点 / 骑手 / 骑手会话 / 配送任务 / 履约事件
   migrations/009_payroll.sql    单价表 / 站长与站长会话 / 线下实付登记（凭证唯一）
   migrations/010_rider_employment.sql 骑手任职起止（全职月薪按在职期间出账）
+  migrations/011_merchant_reject_refund.sql 商家拒单状态 / 事件原因 / 退款表
+  migrations/012_refund_evidence.sql    退款证据状态（渠道证据不可用时标「待核实」）
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
   seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   seed/003_students.sql         两个本地测试学生
@@ -733,9 +866,9 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（648 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（311 项，CDP 真点击，多浏览器上下文）
-  tests/concurrency.pg.test.ts  真并发（21 项，独立 PostgreSQL 19 + 两条连接）
+  tests/integration.test.ts     接口级（738 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（344 项，CDP 真点击，多浏览器上下文）
+  tests/concurrency.pg.test.ts  真并发（59 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```

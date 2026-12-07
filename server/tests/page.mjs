@@ -29,12 +29,15 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 /* 页面测试用自己的一份数据库：临时目录 + 从空库迁移 + 导入演示数据。
    不碰 server/data/pg，也不依赖别人先跑过什么。 */
 const DATA_TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i6-db-'));
+/* 本地模拟渠道的退款受理台账：放在临时目录，重启后同一个文件还在，
+   这样「渠道已受理但业务没保存结果」的中断才能在页面上如实复现。 */
+const MOCK_REFUND_STORE = path.join(DATA_TMP, 'mock-refunds.json');
 
 function runScript(script) {
   return new Promise((res, rej) => {
     const p = spawn(process.execPath, ['--import', 'tsx', script], {
       cwd: SERVER_ROOT,
-      env: { ...process.env, PGLITE_DIR: DATA_TMP },
+      env: { ...process.env, PGLITE_DIR: DATA_TMP, MOCK_REFUND_STORE },
       stdio: ['ignore', 'ignore', 'inherit'],
       windowsHide: true
     });
@@ -54,6 +57,7 @@ function spawnApi() {
     env: {
       ...process.env,
       PGLITE_DIR: DATA_TMP,
+      MOCK_REFUND_STORE,
       PORT: String(API_PORT),
       SERVE_STATIC: '0',
       HOST: '127.0.0.1',
@@ -100,6 +104,28 @@ async function stopApi() {
     await sleep(120);
   }
   throw new Error('API 服务没有停下来');
+}
+
+/* Windows 上删临时目录偶尔会 EPERM：Chrome 的句柄还没完全释放。
+   正确做法是等进程真的退出，再带退避重试；重试仍失败就如实报失败，
+   不能把清理失败吞掉当成通过。 */
+async function waitProcExit(p, ms = 12000) {
+  if (!p || p.exitCode !== null) return true;
+  return await new Promise(res => {
+    const t = setTimeout(() => res(false), ms);
+    p.once('exit', () => { clearTimeout(t); res(true); });
+  });
+}
+
+async function rmWithRetry(dir, label) {
+  if (!dir) return true;
+  let last = null;
+  for (let i = 0; i < 20; i++) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); return true; }
+    catch (e) { last = e; await sleep(250); }
+  }
+  console.log('[cleanup] ' + label + ' 清理失败：' + (last && last.code) + ' · ' + dir);
+  return false;
 }
 
 /* ---------------- 静态页服务 ---------------- */
@@ -1998,6 +2024,199 @@ try {
   check('16.52 第十六节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
+  /* ============ 十七、商家拒单与全额退款：一笔 25 元订单走完整页面 ============
+   *
+   * 商品 26 元 + 包装 2 元 − 优惠 3 元 = 实付 25 元。退款必须按这 25 元退，
+   * 不能按 26 元的标价重算；页面上的「已退款」只允许在渠道确认成功之后出现。
+   */
+  console.log('\n十七、商家拒单与本地模拟全额退款');
+
+  const noRj = await studentOrderViaUI('');
+  check('17.1 学生下单并支付（含优惠，实付 25 元）', /^SO\d{8}-\d{4}$/.test(noRj), noRj);
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noRj)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('17.2 支付后学生看到「已支付 · 待商家接单」', 'pending_acceptance',
+    await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"));
+  check('17.3 此时没有退款块', await evalIn(sidA, "!document.querySelector('#rf-status')"));
+  eq('17.4 实付是快照里的 25 元', '¥25.00',
+    await evalIn(sidA, "(document.querySelector('#order-total')||{}).innerText || ''"));
+
+  /* 商家：待接单卡片上有拒单按钮，点开必须填原因 */
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  await waitIn(sidM, `!!document.querySelector('#acc-${noRj}')`, 8000);
+  check('17.5 待接单卡片上有「拒单」按钮',
+    await evalIn(sidM, `!!document.querySelector('#rej-${noRj}')`));
+  await clickIn(sidM, `#rej-${noRj}`);
+  check('17.6 点拒单弹出原因面板',
+    await waitIn(sidM, "!!document.querySelector('#rj-sheet-slot.on') && !!document.querySelector('#rj-reason')"));
+  check('17.7 面板上写明这是全额退款',
+    (await evalIn(sidM, "(document.querySelector('#rj-sheet-slot')||{}).innerText || ''")).includes('全额退款'),
+    await evalIn(sidM, "(document.querySelector('#rj-sheet-slot')||{}).innerText || ''"));
+
+  /* 不填原因直接确认：按钮拦在客户端，服务端也会拒 */
+  await evalIn(sidM, "(()=>{var e=document.querySelector('#rj-reason');e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));return 1})()");
+  await clickIn(sidM, '#rj-confirm');
+  await sleep(400);
+  check('17.8 不写原因不会提交（面板还在）',
+    await evalIn(sidM, "!!document.querySelector('#rj-sheet-slot.on')"));
+  check('17.9 提示要先写原因',
+    (await evalIn(sidM, "(document.querySelector('#toast')||{}).innerText || ''")).includes('原因'),
+    await evalIn(sidM, "(document.querySelector('#toast')||{}).innerText || ''"));
+
+  await clickIn(sidM, '#rj-reason');
+  await browserCdp.send('Input.insertText', { text: '备料不足，无法出餐' }, sidM);
+  await sleep(150);
+  await clickIn(sidM, '#rj-confirm');
+  await waitIn(sidM, `!document.querySelector('#acc-${noRj}')`, 8000);
+  check('17.10 拒单后这一单离开待接单',
+    await evalIn(sidM, `!document.querySelector('#acc-${noRj}')`));
+
+  await waitIn(sidM, "!!document.querySelector('#mq-rejected-head')", 8000);
+  eq('17.11 已拒单区里出现这一单', 1,
+    await evalIn(sidM, `document.querySelectorAll('#mq-rejected-head ~ #mq-${noRj}').length`));
+  eq('17.12 卡片上的退款结果是「已退款」', 'succeeded',
+    await evalIn(sidM, `(document.querySelector('#rfd-${noRj}')||{}).dataset.refund || ''`));
+  check('17.13 卡片写明退款金额 25 元',
+    (await evalIn(sidM, `(document.querySelector('#rfd-${noRj}')||{}).innerText || ''`)).includes('¥25.00'),
+    await evalIn(sidM, `(document.querySelector('#rfd-${noRj}')||{}).innerText || ''`));
+  check('17.14 卡片上能看到拒单原因',
+    (await evalIn(sidM, `(document.querySelector('#rjwhy-${noRj}')||{}).innerText || ''`)).includes('备料不足'),
+    await evalIn(sidM, `(document.querySelector('#rjwhy-${noRj}')||{}).innerText || ''`));
+  await shotIn(sidM, '47-merchant-rejected.png');
+
+  /* 学生：拒单 + 退款 + 对账四个数 */
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noRj)}`);
+  await waitIn(sidA, "!!document.querySelector('#rf-status')", 8000);
+  eq('17.15 学生看到公开状态是「商家已拒单」', 'rejected',
+    await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"));
+  check('17.16 学生看到「已退款」',
+    (await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''")).includes('已退款'),
+    await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''"));
+  eq('17.17 对账：收款 25 元、退款 25 元、净收 0、剩余可退 0',
+    ['¥25.00', '¥25.00', '¥0.00', '¥0.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rec-paid')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refundable')||{}).innerText || ''")
+    ]);
+  check('17.18 拒单后学生端没有任何付款入口',
+    await evalIn(sidA, "!document.querySelector('#pay-btn')"));
+  await shotIn(sidA, '48-student-refunded.png');
+
+  /* 结果未知：转账还没结论，页面上不许写「已退款」 */
+  const noPend = await studentOrderViaUI('');
+  const pendStatus = await evalIn(sidM,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/merchant/orders/'+${JSON.stringify(noPend)}+'/reject',`
+    + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},`
+    + `body:JSON.stringify({reason:'渠道没响应',simulate:'pending'})}).then(r=>r.status)`);
+  eq('17.19 结果未知的拒单也是 201', 201, pendStatus);
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noPend)}`);
+  await waitIn(sidA, "!!document.querySelector('#rf-status')", 8000);
+  eq('17.20 处理中学生看到的是「退款处理中」', 'processing',
+    await evalIn(sidA, "(document.querySelector('#pay-box-refund')||{}).dataset.refund || ''"));
+  check('17.21 处理中不许写「已退款」',
+    !(await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''")).includes('已退款'),
+    await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''"));
+  eq('17.22 处理中净收仍是 25 元、剩余可退 25 元',
+    ['¥25.00', '¥25.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refundable')||{}).innerText || ''")
+    ]);
+
+  /* 退款停在处理中的单：卡片上要有「查询退款」，点一下才能收敛。
+     这条路径对应服务在发起/保存退款结果时中断之后的恢复。 */
+  const noRec = await studentOrderViaUI('');
+  const recStatus = await evalIn(sidM,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/merchant/orders/'+${JSON.stringify(noRec)}+'/reject',`
+    + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},`
+    + `body:JSON.stringify({reason:'渠道没响应',simulate:'pending'})}).then(r=>r.status)`);
+  eq('17.23 制造一条处理中的退款', 201, recStatus);
+
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  await waitIn(sidM, `!!document.querySelector('#rrf-${noRec}')`, 8000);
+  check('17.24 处理中的卡片给的是「查询退款」而不是「已退款」',
+    (await evalIn(sidM, `(document.querySelector('#rrf-${noRec}')||{}).innerText || ''`)).includes('查询')
+    && (await evalIn(sidM, `(document.querySelector('#rfd-${noRec}')||{}).dataset.refund || ''`)) === 'processing',
+    await evalIn(sidM, `(document.querySelector('#rfd-${noRec}')||{}).dataset.refund || ''`));
+  await clickIn(sidM, `#rrf-${noRec}`);
+  check('17.25 点「查询退款」后收敛为已退款',
+    await waitIn(sidM, `(document.querySelector('#rfd-${noRec}')||{}).dataset.refund === 'succeeded'`, 8000),
+    await evalIn(sidM, `(document.querySelector('#rfd-${noRec}')||{}).dataset.refund || ''`));
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noRec)}`);
+  await waitIn(sidA, "!!document.querySelector('#rf-status')", 8000);
+  check('17.26 学生这时才看到「已退款」',
+    (await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''")).includes('已退款'),
+    await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''"));
+  eq('17.27 学生端已退金额 25 元、净收 0',
+    ['¥25.00', '¥0.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''")
+    ]);
+
+  /* 渠道台账读不出来时：页面必须显示「待核实」，不能显示已退款，
+     学生端也不能多出一分钱；台账恢复后同一个按钮又能收敛。 */
+  const noEv = await studentOrderViaUI('');
+  await evalIn(sidM,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/merchant/orders/'+${JSON.stringify(noEv)}+'/reject',`
+    + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},`
+    + `body:JSON.stringify({reason:'台账待核实',simulate:'pending'})}).then(r=>r.status)`);
+
+  const storeBytes = fs.existsSync(MOCK_REFUND_STORE) ? fs.readFileSync(MOCK_REFUND_STORE) : null;
+  fs.writeFileSync(MOCK_REFUND_STORE, '{"records": {broken', 'utf8');
+  const corruptedBytes = fs.readFileSync(MOCK_REFUND_STORE);
+
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  await waitIn(sidM, `!!document.querySelector('#rrf-${noEv}')`, 8000);
+  await clickIn(sidM, `#rrf-${noEv}`);
+  {
+    const tagShown = await waitIn(sidM, `!!document.querySelector('#rfe-${noEv}')`, 8000);
+    const statusNow = await evalIn(sidM, `(document.querySelector('#rfd-${noEv}')||{}).dataset.refund || ''`);
+    const toastNow = await evalIn(sidM, `(document.querySelector('#toast')||{}).innerText || ''`);
+    check('17.29 台账坏掉时卡片仍是处理中，并标出「渠道记录待核实」',
+      tagShown && statusNow === 'processing',
+      JSON.stringify({ tagShown, statusNow, toastNow }));
+  }
+  check('17.30 台账文件没有被页面动作覆盖',
+    Buffer.compare(corruptedBytes, fs.readFileSync(MOCK_REFUND_STORE)) === 0);
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noEv)}`);
+  await waitIn(sidA, "!!document.querySelector('#rf-status')", 8000);
+  eq('17.31 学生端仍是处理中、已退 0、净收 25 元',
+    ['processing', '¥0.00', '¥25.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#pay-box-refund')||{}).dataset.refund || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''")
+    ]);
+
+  if (storeBytes) fs.writeFileSync(MOCK_REFUND_STORE, storeBytes);
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, `!!document.querySelector('#rrf-${noEv}')`, 8000);
+  await clickIn(sidM, `#rrf-${noEv}`);
+  check('17.32 台账恢复后同一个按钮把退款收敛成已退款',
+    await waitIn(sidM, `(document.querySelector('#rfd-${noEv}')||{}).dataset.refund === 'succeeded'`, 8000),
+    await evalIn(sidM, `(document.querySelector('#rfd-${noEv}')||{}).dataset.refund || ''`));
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noEv)}`);
+  await waitIn(sidA, "!!document.querySelector('#rf-status')", 8000);
+  eq('17.33 学生这时才看到已退款 25 元',
+    ['已退款', '¥25.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText.includes('已退款') ? '已退款' : ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''")
+    ]);
+
+  check('17.34 第十七节跑完后无未捕获的页面异常',
+    pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
   /* ---------------- 汇总 ---------------- */
 
   const failed = results.filter(r => !r.ok);
@@ -2011,12 +2230,18 @@ try {
   console.error('\n[致命] ' + (e && e.stack || e));
 } finally {
   try { cdp && cdp.ws.close(); } catch {}
-  try { proc && proc.kill(); } catch {}
-  try { await stopApi(); } catch {}
-  staticServer.close();
-  await sleep(300);
-  if (profile) fs.rmSync(profile, { recursive: true, force: true });
-  fs.rmSync(DATA_TMP, { recursive: true, force: true });
+  if (proc) { try { proc.kill(); } catch {} }
+  /* 先确认浏览器进程真的退出，再删目录 —— 顺序颠倒就是 EPERM 的来源 */
+  const chromeGone = await waitProcExit(proc);
+  if (!chromeGone) {
+    console.log('[cleanup] 浏览器进程未在超时内退出，临时目录可能残留');
+    ok = false;
+  }
+  try { await stopApi(); } catch (e) { console.log('[cleanup] API 停止失败：' + e.message); ok = false; }
+  await new Promise(r => staticServer.close(() => r()));
+  const okProfile = await rmWithRetry(profile, '浏览器临时目录');
+  const okData = await rmWithRetry(DATA_TMP, '数据临时目录');
+  if (!okProfile || !okData) ok = false;
 }
 
 process.exit(ok ? 0 : 1);
