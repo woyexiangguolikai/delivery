@@ -303,8 +303,194 @@ try {
     const detail = await balanceOf(PC);
     eq('C5 实付 3,000 元、余额 1,500 元', { paid: 300000, balance: 150000 },
       { paid: detail.paidCents, balance: detail.balanceCents });
-    eq('C6 拒绝那笔没有落库（凭证号不在库里）', 0, Number((await dbMain.query(
-      `select count(*)::int as n from payroll_payouts where voucher_no='PG-C-2'`))[0].n));
+    /* 谁先抢到锁是随机的：只断言「成功的那张在库、被拒的那张不在库」，
+       不把某一张凭证写死成失败方。 */
+    const winV = ra.status === 201 ? 'PG-C-1' : 'PG-C-2';
+    const loseV = ra.status === 201 ? 'PG-C-2' : 'PG-C-1';
+    eq('C6 拒绝那笔没有落库（只有成功那张在库里）',
+      { win: 1, lose: 0 },
+      {
+        win: Number((await dbMain.query(
+          `select count(*)::int as n from payroll_payouts where voucher_no = $1`, [winV]))[0].n),
+        lose: Number((await dbMain.query(
+          `select count(*)::int as n from payroll_payouts where voucher_no = $1`, [loseV]))[0].n)
+      });
+  }
+
+  /* ================= 第二组：商家拒单与全额退款（Issue #28） =================
+   *
+   * 这里要证的是「两条连接真的同时进事务」下：
+   *   接单与拒单互斥；重复拒单只有一条退款；渠道只发起一次退款；
+   *   结果未知时只查询原尝试，不再退一笔。
+   * 外部连接这次锁的是订单行 —— 两条连接都阻塞在同一把行锁上，
+   * 释放后才有先后，这正是并发下最坏的那种交错。
+   */
+
+  const openStaff = async (staffId: string) => {
+    const r = await request('POST', '/api/merchant/session', {}, { staffId });
+    if (r.status !== 201 && r.status !== 200) throw new Error('建商家会话失败 ' + r.status);
+    const sid = r.setCookie.map(c => c.split(';')[0]).filter(c => c.startsWith('dsh_mid='))[0];
+    return sid.split('=')[1];
+  };
+  const s1 = await openStaff('staff-xiang-1');
+  const s2 = await openStaff('staff-xiang-2');
+  const staffA = (await repo.merchantSession(dbA, s1))!;
+  const staffB = (await repo.merchantSession(dbB, s2))!;
+
+  const stuSid = await (async () => {
+    const r = await request('POST', '/api/session', {}, { studentId: 'stu-a' });
+    const sid = r.setCookie.map(c => c.split(';')[0]).filter(c => c.startsWith('dsh_sid='))[0];
+    return sid.split('=')[1];
+  })();
+  const stuCookie = 'dsh_sid=' + stuSid;
+
+  let orderSeq = 0;
+  async function paidOrder(): Promise<string> {
+    orderSeq++;
+    const made = await request('POST', '/api/orders', { cookie: stuCookie }, {
+      siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+      clientToken: 'tok-c28-' + orderSeq,
+      expected: {
+        totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+        deliveryCents: 0, discountCents: 300,
+        items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+      }
+    });
+    const no = made.body?.order?.no;
+    if (!no) throw new Error('下单失败: ' + JSON.stringify(made.body));
+    const paid = await request('POST', `/api/orders/${no}/pay`, { cookie: stuCookie },
+      { clientToken: 'pay-c28-' + orderSeq });
+    if (!paid.body?.payment?.transaction) throw new Error('支付失败: ' + JSON.stringify(paid.body));
+    return no;
+  }
+
+  /* 计数网关：核对「渠道实际发起退款 / 查询」的次数 */
+  const { localMockRefundGateway } = await import('../src/payment.ts');
+  const counting = () => {
+    const calls = { refund: 0, queryRefund: 0 };
+    return {
+      calls,
+      gateway: {
+        name: localMockRefundGateway.name,
+        async refund(i: any) { calls.refund++; return localMockRefundGateway.refund(i); },
+        async queryRefund(i: any) { calls.queryRefund++; return localMockRefundGateway.queryRefund(i); }
+      } as any
+    };
+  };
+
+  /** 外部连接锁住订单行，让两次操作同时阻塞在同一把锁上 */
+  async function raceOnOrder(orderNo: string, fireA: () => Promise<any>, fireB: () => Promise<any>) {
+    const holder = new pg.Client({ connectionString: connStr(dbName) });
+    await holder.connect();
+    holders.push(holder);
+    await holder.query('begin');
+    await holder.query(`select no from orders where no = $1 for update`, [orderNo]);
+
+    const pa = fireA();
+    const pb = fireB();
+
+    let waiters = 0;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      const r = await holder.query(
+        `select count(*)::int as n from pg_stat_activity
+          where datname = $1 and wait_event_type = 'Lock'`, [dbName]);
+      waiters = Math.max(waiters, Number(r.rows[0].n));
+      if (waiters >= 2) break;
+      await sleep(30);
+    }
+
+    await holder.query('commit');
+    await holder.end();
+    holders.splice(holders.indexOf(holder), 1);
+    const [ra, rb] = await Promise.all([pa, pb]);
+    return { waiters, ra, rb };
+  }
+
+  const settle = async (p: Promise<any>) => {
+    try { return { ok: true, value: await p }; }
+    catch (e: any) { return { ok: false, status: e.status, code: e.code }; }
+  };
+
+  /* D：两名员工同时「接单」与「拒单」 */
+  const noD = await paidOrder();
+  {
+    const cg = counting();
+    const { waiters, ra, rb } = await raceOnOrder(noD,
+      async () => settle(repo.merchantTransition(dbA, staffA, noD, 'accept')),
+      async () => settle(repo.rejectOrder(dbB, staffB, noD, { reason: '同时拒单' }, cg.gateway)));
+
+    check('D1 两条连接确实同时在等同一把订单行锁', waiters >= 2, '实测同时等锁的后端数 ' + waiters);
+    const okCount = [ra, rb].filter(x => x.ok).length;
+    eq('D2 接单与拒单只有一个成功', 1, okCount);
+    const loser = [ra, rb].find(x => !x.ok);
+    /* 落败的一方报什么码取决于谁先抢到锁：
+       接单先赢 → 拒单方读到 preparing → ORDER_NOT_REJECTABLE；
+       拒单先赢 → 接单方读到 rejected → ORDER_STATE_CONFLICT。
+       两者都是 409 的明确冲突，这里只要求「明确拒绝」而不是静默成功。 */
+    check('D3 落败的一方是明确冲突（409）',
+      !!loser && loser.status === 409 &&
+      ['ORDER_STATE_CONFLICT', 'ORDER_NOT_REJECTABLE'].includes(String(loser.code)),
+      JSON.stringify({ status: loser && loser.status, code: loser && loser.code }));
+    const row = (await dbMain.query(`select status from orders where no = $1`, [noD]))[0];
+    check('D4 订单最终只有确定的一种状态', ['preparing', 'rejected'].includes(row.status), row.status);
+    const refunds = Number((await dbMain.query(
+      `select count(*)::int as n from refunds where order_no = $1`, [noD]))[0].n);
+    eq('D5 拒单生效才有退款、接单生效没有', row.status === 'rejected' ? 1 : 0, refunds);
+    eq('D6 渠道发起退款的次数与结果一致', row.status === 'rejected' ? 1 : 0, cg.calls.refund);
+    eq('D7 没有生成骑手任务（接单也不出餐）', 0, Number((await dbMain.query(
+      `select count(*)::int as n from delivery_tasks where order_no = $1`, [noD]))[0].n));
+  }
+
+  /* E：两名员工同时重复拒同一单 */
+  const noE = await paidOrder();
+  {
+    const cg = counting();
+    const { waiters, ra, rb } = await raceOnOrder(noE,
+      async () => settle(repo.rejectOrder(dbA, staffA, noE, { reason: '并发一' }, cg.gateway)),
+      async () => settle(repo.rejectOrder(dbB, staffB, noE, { reason: '并发二' }, cg.gateway)));
+
+    check('E1 两条连接确实同时在等同一把订单行锁', waiters >= 2, '实测同时等锁的后端数 ' + waiters);
+    eq('E2 两次都成功（一次新建、一次幂等）', 2, [ra, rb].filter(x => x.ok).length);
+    eq('E3 只有一次真的改了订单', 1,
+      [ra, rb].filter(x => x.ok && x.value.changed).length);
+    const refunds = Number((await dbMain.query(
+      `select count(*)::int as n from refunds where order_no = $1`, [noE]))[0].n);
+    eq('E4 库里只有一条退款', 1, refunds);
+    eq('E5 渠道只发起过一次退款', 1, cg.calls.refund);
+    eq('E6 拒单事件只留一条', 1, Number((await dbMain.query(
+      `select count(*)::int as n from order_events where order_no = $1 and event = 'rejected'`, [noE]))[0].n));
+    const rf = (await dbMain.query(`select * from refunds where order_no = $1`, [noE]))[0];
+    eq('E7 退款金额是原流水金额、只记了 1 次渠道调用',
+      { amount: 2500, calls: 1 }, { amount: Number(rf.amount_cents), calls: Number(rf.gateway_calls) });
+  }
+
+  /* F：响应丢失后重试 —— 只查询原尝试，不再退一笔 */
+  const noF = await paidOrder();
+  {
+    const cg1 = counting();
+    const first = await settle(repo.rejectOrder(dbA, staffA, noF, { reason: '首次', simulate: 'pending' }, cg1.gateway));
+    check('F1 首次拒单：退款停在处理中', first.ok && first.value.refund.status === 'processing',
+      JSON.stringify(first));
+
+    const cg2 = counting();
+    const retry = await settle(repo.rejectOrder(dbB, staffB, noF, { reason: '重试', simulate: 'success' }, cg2.gateway));
+    eq('F2 重试只查询原退款、没有再发起退款', { refund: 0, queryRefund: 1 }, cg2.calls);
+    eq('F3 查询后收敛为已退款', 'succeeded', retry.ok && retry.value.refund!.status);
+    const rf = (await dbMain.query(`select * from refunds where order_no = $1`, [noF]))[0];
+    eq('F4 库里仍是一条退款、渠道只发起过一次',
+      { rows: 1, calls: 1, queries: 1 },
+      { rows: 1, calls: Number(rf.gateway_calls), queries: Number(rf.gateway_queries) });
+    eq('F5 对账：收款 2,500、退款 2,500、净收 0、剩余可退 0',
+      { paid: 2500, refunded: 2500, net: 0, refundable: 0 },
+      await (async () => {
+        const p = await repo.paymentsOf(dbMain, 'stu-a', noF);
+        return {
+          paid: p.reconciliation.paidCents, refunded: p.reconciliation.refundedCents,
+          net: p.reconciliation.netCents, refundable: p.reconciliation.refundableCents
+        };
+      })());
   }
 } catch (e: any) {
   check('致命错误', false, e && e.stack || String(e));

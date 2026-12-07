@@ -235,6 +235,17 @@ body.console-body{margin:0;background:var(--page);color:var(--ink-1);font-size:1
 .paybox.paid b{color:var(--jade)}
 .paybox.waiting{border-color:rgba(138,90,18,.28);background:var(--amber-soft)}
 .paybox.waiting b{color:var(--amber)}
+/* 退款：处理中 / 已退款 / 失败 三种语气分开，
+   处理中绝不能用「已退款」那种绿色，否则等于告诉学生钱到了 */
+.paybox.refund.wait{border-color:rgba(138,90,18,.28);background:var(--amber-soft)}
+.paybox.refund.wait b{color:var(--amber)}
+.paybox.refund.ok{border-color:rgba(44,107,74,.28);background:var(--jade-soft)}
+.paybox.refund.ok b{color:var(--jade)}
+.paybox.refund.bad{border-color:rgba(168,63,47,.3);background:var(--ox-soft)}
+.paybox.refund.bad b{color:var(--ox)}
+.paybox .rec{margin-top:10px;padding-top:9px;border-top:1px dashed var(--border-2)}
+.paybox .rec .l{display:flex;align-items:baseline;gap:10px;font-size:11.5px;color:var(--ink-3);padding:3px 0}
+.paybox .rec .l b{margin-left:auto;display:inline;font-family:var(--mono);font-size:12.5px;color:var(--ink-1)}
 .payacts{display:flex;gap:8px;margin-top:10px}
 .payacts .btn{flex:1;margin-top:0}
 
@@ -279,6 +290,20 @@ body.console-body{margin:0;background:var(--page);color:var(--ink-1);font-size:1
 .mq .ft .sum{flex:1;min-width:0;font-size:11px;color:var(--ink-3)}
 .mq .ft .sum b{display:block;font-family:var(--mono);font-size:14.5px;color:var(--ink-1);font-weight:600;margin-top:2px}
 .mq .evt{padding:0 15px 12px;font-size:11px;color:var(--ink-3);line-height:1.5}
+
+/* 卡片上的两个动作并排：接单与拒单互斥，两个都要能点到 */
+.mq .acts{display:flex;gap:8px;flex:none}
+.mq .acts .btn{--h:34px;padding:0 14px;font-size:12.5px;border-radius:9px}
+/* 已拒单的单：不进四个在办分段，单列在下面，退款结果单独一个标签 */
+.mq--rejected{opacity:.92}
+.mq--rejected .no{color:var(--ink-2)}
+/* 拒单面板 */
+.rj-lb{display:block;font-size:11.5px;color:var(--ink-3);margin:2px 0 6px}
+.rj-in{width:100%;height:42px;padding:0 12px;border-radius:10px;border:1px solid var(--border-2);
+  background:var(--bg);font:inherit;font-size:13.5px;color:var(--ink-1)}
+.rj-in:focus{outline:none;border-color:rgba(var(--ink-rgb),.35)}
+.rj-row{display:flex;gap:8px;margin-top:14px}
+.rj-row .btn{flex:1;--h:42px;border-radius:11px}
 
 /* 身份选择：按门店分组列出本机测试员工 */
 .mq-picks{width:100%;display:flex;flex-direction:column;gap:8px;margin-top:12px}

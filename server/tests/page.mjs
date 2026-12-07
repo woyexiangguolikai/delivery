@@ -1998,6 +1998,112 @@ try {
   check('16.52 第十六节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
+  /* ============ 十七、商家拒单与全额退款：一笔 25 元订单走完整页面 ============
+   *
+   * 商品 26 元 + 包装 2 元 − 优惠 3 元 = 实付 25 元。退款必须按这 25 元退，
+   * 不能按 26 元的标价重算；页面上的「已退款」只允许在渠道确认成功之后出现。
+   */
+  console.log('\n十七、商家拒单与本地模拟全额退款');
+
+  const noRj = await studentOrderViaUI('');
+  check('17.1 学生下单并支付（含优惠，实付 25 元）', /^SO\d{8}-\d{4}$/.test(noRj), noRj);
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noRj)}`);
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('17.2 支付后学生看到「已支付 · 待商家接单」', 'pending_acceptance',
+    await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"));
+  check('17.3 此时没有退款块', await evalIn(sidA, "!document.querySelector('#rf-status')"));
+  eq('17.4 实付是快照里的 25 元', '¥25.00',
+    await evalIn(sidA, "(document.querySelector('#order-total')||{}).innerText || ''"));
+
+  /* 商家：待接单卡片上有拒单按钮，点开必须填原因 */
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  await waitIn(sidM, `!!document.querySelector('#acc-${noRj}')`, 8000);
+  check('17.5 待接单卡片上有「拒单」按钮',
+    await evalIn(sidM, `!!document.querySelector('#rej-${noRj}')`));
+  await clickIn(sidM, `#rej-${noRj}`);
+  check('17.6 点拒单弹出原因面板',
+    await waitIn(sidM, "!!document.querySelector('#rj-sheet-slot.on') && !!document.querySelector('#rj-reason')"));
+  check('17.7 面板上写明这是全额退款',
+    (await evalIn(sidM, "(document.querySelector('#rj-sheet-slot')||{}).innerText || ''")).includes('全额退款'),
+    await evalIn(sidM, "(document.querySelector('#rj-sheet-slot')||{}).innerText || ''"));
+
+  /* 不填原因直接确认：按钮拦在客户端，服务端也会拒 */
+  await evalIn(sidM, "(()=>{var e=document.querySelector('#rj-reason');e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));return 1})()");
+  await clickIn(sidM, '#rj-confirm');
+  await sleep(400);
+  check('17.8 不写原因不会提交（面板还在）',
+    await evalIn(sidM, "!!document.querySelector('#rj-sheet-slot.on')"));
+  check('17.9 提示要先写原因',
+    (await evalIn(sidM, "(document.querySelector('#toast')||{}).innerText || ''")).includes('原因'),
+    await evalIn(sidM, "(document.querySelector('#toast')||{}).innerText || ''"));
+
+  await clickIn(sidM, '#rj-reason');
+  await browserCdp.send('Input.insertText', { text: '备料不足，无法出餐' }, sidM);
+  await sleep(150);
+  await clickIn(sidM, '#rj-confirm');
+  await waitIn(sidM, `!document.querySelector('#acc-${noRj}')`, 8000);
+  check('17.10 拒单后这一单离开待接单',
+    await evalIn(sidM, `!document.querySelector('#acc-${noRj}')`));
+
+  await waitIn(sidM, "!!document.querySelector('#mq-rejected-head')", 8000);
+  eq('17.11 已拒单区里出现这一单', 1,
+    await evalIn(sidM, `document.querySelectorAll('#mq-rejected-head ~ #mq-${noRj}').length`));
+  eq('17.12 卡片上的退款结果是「已退款」', 'succeeded',
+    await evalIn(sidM, `(document.querySelector('#rfd-${noRj}')||{}).dataset.refund || ''`));
+  check('17.13 卡片写明退款金额 25 元',
+    (await evalIn(sidM, `(document.querySelector('#rfd-${noRj}')||{}).innerText || ''`)).includes('¥25.00'),
+    await evalIn(sidM, `(document.querySelector('#rfd-${noRj}')||{}).innerText || ''`));
+  check('17.14 卡片上能看到拒单原因',
+    (await evalIn(sidM, `(document.querySelector('#rjwhy-${noRj}')||{}).innerText || ''`)).includes('备料不足'),
+    await evalIn(sidM, `(document.querySelector('#rjwhy-${noRj}')||{}).innerText || ''`));
+  await shotIn(sidM, '47-merchant-rejected.png');
+
+  /* 学生：拒单 + 退款 + 对账四个数 */
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noRj)}`);
+  await waitIn(sidA, "!!document.querySelector('#rf-status')", 8000);
+  eq('17.15 学生看到公开状态是「商家已拒单」', 'rejected',
+    await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"));
+  check('17.16 学生看到「已退款」',
+    (await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''")).includes('已退款'),
+    await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''"));
+  eq('17.17 对账：收款 25 元、退款 25 元、净收 0、剩余可退 0',
+    ['¥25.00', '¥25.00', '¥0.00', '¥0.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rec-paid')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refundable')||{}).innerText || ''")
+    ]);
+  check('17.18 拒单后学生端没有任何付款入口',
+    await evalIn(sidA, "!document.querySelector('#pay-btn')"));
+  await shotIn(sidA, '48-student-refunded.png');
+
+  /* 结果未知：转账还没结论，页面上不许写「已退款」 */
+  const noPend = await studentOrderViaUI('');
+  const pendStatus = await evalIn(sidM,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/merchant/orders/'+${JSON.stringify(noPend)}+'/reject',`
+    + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},`
+    + `body:JSON.stringify({reason:'渠道没响应',simulate:'pending'})}).then(r=>r.status)`);
+  eq('17.19 结果未知的拒单也是 201', 201, pendStatus);
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noPend)}`);
+  await waitIn(sidA, "!!document.querySelector('#rf-status')", 8000);
+  eq('17.20 处理中学生看到的是「退款处理中」', 'processing',
+    await evalIn(sidA, "(document.querySelector('#pay-box-refund')||{}).dataset.refund || ''"));
+  check('17.21 处理中不许写「已退款」',
+    !(await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''")).includes('已退款'),
+    await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''"));
+  eq('17.22 处理中净收仍是 25 元、剩余可退 25 元',
+    ['¥25.00', '¥25.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refundable')||{}).innerText || ''")
+    ]);
+
+  check('17.23 第十七节跑完后无未捕获的页面异常',
+    pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
   /* ---------------- 汇总 ---------------- */
 
   const failed = results.filter(r => !r.ok);

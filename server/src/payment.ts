@@ -70,3 +70,65 @@ export const localMockGateway: PaymentGateway = {
     return { kind: 'succeeded', gatewayRef: ref };
   }
 };
+
+/* ---------------- 退款通道边界 ----------------
+ *
+ * 与支付同一层薄边界：只负责「问渠道要一个结果」，不碰订单表、不碰流水表。
+ * refund 才可能真的退钱，queryRefund 只问既有那笔的结论 ——
+ * 「结果未知」的退款再被提交时只能查，不能再发起第二笔退款。
+ */
+
+export interface RefundIntent {
+  orderNo: string;
+  /** 原成功支付流水的金额：学生实际付了多少就退多少 */
+  amountCents: number;
+  /** 幂等键：一条退款只有一个 token，重复提交不会派生新 token */
+  refundToken: string;
+  /** 原成功支付流水号，方便渠道侧对账 */
+  originTxnNo: string;
+  /** 仅本地模拟渠道使用：让演示能稳定复现「失败」与「结果未知」 */
+  simulate?: MockOutcome;
+}
+
+export interface RefundGateway {
+  readonly name: string;
+  refund(intent: RefundIntent): Promise<ChargeResult>;
+  queryRefund(intent: RefundIntent): Promise<ChargeResult>;
+}
+
+export const localMockRefundGateway: RefundGateway = {
+  name: 'local-mock',
+  async refund(intent) {
+    const mode: MockOutcome = intent.simulate || 'success';
+    const ref = 'mrefund-' + intent.refundToken.replace(/[^a-z0-9]/gi, '').slice(0, 12);
+
+    if (mode === 'failure') {
+      return {
+        kind: 'failed',
+        code: 'MOCK_REFUND_DECLINED',
+        message: '模拟退款失败（演示用，未产生真实退款）'
+      };
+    }
+    if (mode === 'pending') {
+      return { kind: 'pending', gatewayRef: ref };
+    }
+    return { kind: 'succeeded', gatewayRef: ref };
+  },
+
+  async queryRefund(intent) {
+    const mode: MockOutcome = intent.simulate || 'success';
+    const ref = 'mrefund-' + intent.refundToken.replace(/[^a-z0-9]/gi, '').slice(0, 12);
+
+    if (mode === 'failure') {
+      return {
+        kind: 'failed',
+        code: 'MOCK_REFUND_NOT_DONE',
+        message: '模拟渠道确认：这笔退款没有成功（演示用）'
+      };
+    }
+    if (mode === 'pending') {
+      return { kind: 'pending', gatewayRef: ref };
+    }
+    return { kind: 'succeeded', gatewayRef: ref };
+  }
+};

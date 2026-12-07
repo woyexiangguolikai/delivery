@@ -60,7 +60,9 @@
   /* 已支付（含之后的履约状态）：钱已经收下，页面不再提供付款入口 */
   /* 服务端只下发公开状态，这里也就不再出现内部状态名 */
   var PAID = {
-    pending_acceptance: 1, preparing: 1, ready: 1, delivering: 1, delivered: 1
+    pending_acceptance: 1, preparing: 1, ready: 1, delivering: 1, delivered: 1,
+    /* 拒单后钱也收过了：退款是另一件事，这里不能再给付款入口 */
+    rejected: 1
   };
 
   /* 履约进度：下单 → 支付 → 商家接单 → 已出餐待取 → 配送中 → 已送达。
@@ -241,7 +243,8 @@
       preparing: '商家已接单，正在制作。',
       ready: '已出餐，等待骑手取餐。',
       delivering: '骑手已从商家取餐，正在送往你的楼栋。',
-      delivered: '餐已送到，请及时取用。'
+      delivered: '餐已送到，请及时取用。',
+      rejected: '商家已拒单，这一单不再制作，退款进度见下方。'
     }[o.publicStatus] || ('订单状态：' + statusText(o));
 
     return '<div class="order-hero" id="order-hero" data-status="' + esc(o.status) + '"' +
@@ -292,6 +295,32 @@
         '（换一个会话打开这个订单号会被服务端拒绝）。</p>';
   }
 
+  /* 退款与对账：只认服务端给的状态与金额。
+     处理中与失败都不许写成「已退款」—— 那等于告诉学生钱到账了，
+     而实际上渠道还没给结论。 */
+  function refundHTML(o, p) {
+    var rf = o.refund;
+    if (!rf) return '';
+    var rec = (p && p.reconciliation) || {};
+    var tone = rf.status === 'succeeded' ? 'ok' : (rf.status === 'failed' ? 'bad' : 'wait');
+    return '<div class="paybox refund ' + tone + '" id="pay-box-refund" data-refund="' + esc(rf.status) + '">' +
+      '<b id="rf-status">' + esc(rf.label || '退款处理中') + ' · ' + money(rf.amountCents) + '</b>' +
+      '<p>' + (rf.status === 'succeeded'
+        ? '钱已按原支付金额退回你的付款账户（本地模拟，未产生真实资金流）。'
+        : rf.status === 'failed'
+          ? '这次退款没有成功，商家或客服可以查到并处理。'
+          : '退款已经发起，正在等渠道结果；确认成功前不会显示「已退款」。') + '</p>' +
+      (rec.paidCents !== undefined
+        ? '<div class="rec" id="rf-reconcile">' +
+            '<div class="l"><span>收款</span><b id="rec-paid">' + money(rec.paidCents) + '</b></div>' +
+            '<div class="l"><span>退款</span><b id="rec-refunded">' + money(rec.refundedCents) + '</b></div>' +
+            '<div class="l"><span>净收</span><b id="rec-net">' + money(rec.netCents) + '</b></div>' +
+            '<div class="l"><span>剩余可退</span><b id="rec-refundable">' + money(rec.refundableCents) + '</b></div>' +
+          '</div>'
+        : '') +
+      '</div>';
+  }
+
   /* 支付模块：四种可见状态 —— 待支付 / 确认中 / 失败可重试 / 已支付。
      已支付之后商家把单推进到制作中、已出餐，这里仍然是「已支付」：
      金额与流水不变，也不再提供任何付款入口。 */
@@ -301,12 +330,14 @@
     var last = p.attempts.length ? p.attempts[p.attempts.length - 1] : null;
 
     if (paid) {
-      return '<div class="paybox paid" id="pay-box" data-state="paid" data-stage="' + esc(o.status) + '">' +
+      var rfBox = refundHTML(o, p);
+      return (rfBox || '<div class="paybox paid" id="pay-box" data-state="paid" data-stage="' + esc(o.status) + '">' +
         '<b>已支付 · ' + esc(statusText(o)) + '</b>' +
         '<p>实付 ' + money(o.amounts.totalCents) + '（下单快照金额）' +
           (p.transaction ? '，流水 ' + esc(p.transaction.txnNo) : '') + '</p>' +
-        '<p class="small muted">商家推进履约不改金额、不重开付款；拒单退款、分账与骑手工资不在本轮范围。</p>' +
-        '</div>';
+        '<p class="small muted">商家推进履约不改金额、不重开付款；' +
+          (o.status === 'rejected' ? '' : '拒单退款只对未接单的单开放。') + '</p>' +
+        '</div>');
     }
 
     if (!S.demoEnabled) {

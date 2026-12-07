@@ -18,6 +18,7 @@ import { migrate } from '../src/migrate.ts';
 import { seed } from '../src/seed.ts';
 import { createApp } from '../src/app.ts';
 import { resolveMode } from '../src/mode.ts';
+import { localMockRefundGateway } from '../src/payment.ts';
 import type { Db } from '../src/db.ts';
 import type { ShopCard } from '../src/repo.ts';
 
@@ -2640,6 +2641,235 @@ try {
     await new Promise<void>(r => srv8.close(() => r()));
     await db8.close();
     fs.rmSync(tmp8, { recursive: true, force: true });
+  }
+
+  /* ================= 第三十六节 · 商家拒单与本地模拟全额退款 ================= */
+  console.log('\n三十六、商家拒单与本地模拟全额退款');
+  {
+    const tmp9 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i28-'));
+    const db9 = await openDb({ dataDir: tmp9 });
+    await migrate(db9);
+    await seed(db9);
+
+    let srv9 = createApp(db9, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base9 = await baseOf(srv9);
+
+    const stu9 = await openSession(base9, 'stu-a');
+    const stuC9 = cookieOf(stu9);
+    const mC9 = cookieOf(await openMerchant(base9, 'staff-xiang-1'));
+    const mOther9 = cookieOf(await openMerchant(base9, 'staff-mai-1'));
+    const rA9 = cookieOf(await openRider(base9, 'rider-a'));
+
+    const pay9 = (no: string, token: string) =>
+      postAt(base9, `/api/orders/${no}/pay`, { clientToken: token }, stuC9);
+    const rejectAt = (base: string, no: string, body: any, cookie: any) =>
+      postAt(base, `/api/merchant/orders/${no}/reject`, body, cookie);
+
+    /** 一笔 25 元（商品 26 + 包装 2 − 优惠 3）的待接单订单 */
+    async function paidOrder(tag: string): Promise<string> {
+      const made = await postAt(base9, '/api/orders', orderBody('tok-36-' + tag), stuC9);
+      const no = made.body.order.no;
+      await pay9(no, 'pay-36-' + tag);
+      return no;
+    }
+    const paymentsOf9 = async (no: string) =>
+      (await getAt(base9, `/api/orders/${no}/payments`, stuC9)).body.payment;
+
+    /* 计数网关：核对「渠道实际发起退款 / 查询」的次数，而不是只看库里的列 */
+    function countingGateway() {
+      const inner = localMockRefundGateway;
+      const calls = { refund: 0, queryRefund: 0 };
+      return {
+        calls,
+        gateway: {
+          name: inner.name,
+          async refund(i: any) { calls.refund++; return inner.refund(i); },
+          async queryRefund(i: any) { calls.queryRefund++; return inner.queryRefund(i); }
+        } as any
+      };
+    }
+    const repo9 = await import('../src/repo.ts');
+    const shopSess = (await repo9.merchantSession(db9,
+      (mC9 as any).Cookie.replace('dsh_mid=', '')))!;
+
+    const no1 = await paidOrder('a');
+    const before9 = await paymentsOf9(no1);
+    eq('36.1 25 元订单已支付：收款 2,500 分、有流水', { status: 'pending_acceptance', paid: 2500 },
+      { status: before9.orderStatus, paid: before9.reconciliation.paidCents });
+    eq('36.2 支付成功但还没有退款', { refund: null, refunded: 0, refundable: 2500 },
+      { refund: before9.refund, refunded: before9.reconciliation.refundedCents,
+        refundable: before9.reconciliation.refundableCents });
+
+    /* ---- 授权与入参 ---- */
+    eq('36.3 别家商户拒单 → 404（不泄露存在性）', 404,
+      (await rejectAt(base9, no1, { reason: '不想做' }, mOther9)).status);
+    eq('36.4 学生会话拒单 → 401', 401,
+      (await rejectAt(base9, no1, { reason: '代商家操作' }, stuC9)).status);
+    eq('36.5 无会话拒单 → 401', 401,
+      (await postAt(base9, `/api/merchant/orders/${no1}/reject`, { reason: 'x' })).status);
+    eq('36.6 骑手会话拒单 → 401', 401,
+      (await rejectAt(base9, no1, { reason: 'x' }, rA9)).status);
+    eq('36.7 不写原因 → 400', 'REJECT_REASON_REQUIRED',
+      (await rejectAt(base9, no1, { reason: '   ' }, mC9)).body.error.code);
+    eq('36.8 原因超过 100 字 → 400', 'BAD_REASON',
+      (await rejectAt(base9, no1, { reason: '很'.repeat(101) }, mC9)).body.error.code);
+
+    /* ---- 拒单成功：事件 + 退款同事务 ---- */
+    const rj1 = await rejectAt(base9, no1, { reason: '备料不足，无法出餐' }, mC9);
+    eq('36.9 本店员工拒单成功', { status: 201, changed: true, order: 'rejected' },
+      { status: rj1.status, changed: rj1.body.changed, order: rj1.body.order.status });
+    eq('36.10 退款按学生实付金额发起（2,500 分，不是标价 2,600）',
+      { amount: 2500, status: 'succeeded' },
+      { amount: rj1.body.refund.amountCents, status: rj1.body.refund.status });
+    const ev9 = rj1.body.order.events.filter((e: any) => e.event === 'rejected')[0];
+    eq('36.11 拒单事件记了操作人、原因与时间',
+      { actor: 'staff-xiang-1', reason: '备料不足，无法出餐', hasTime: true },
+      { actor: ev9.actorId, reason: ev9.reason, hasTime: !!ev9.at });
+    eq('36.12 退款关联原成功支付流水',
+      before9.transaction.txnNo, rj1.body.refund.originTxnNo);
+    eq('36.13 原收款流水没有被改写', before9.transaction.amountCents,
+      (await paymentsOf9(no1)).transaction.amountCents);
+
+    /* ---- 拒单之后：不能出餐、没有骑手任务、没有计件工资 ---- */
+    eq('36.14 拒单后出餐 → 409', 409,
+      (await postAt(base9, `/api/merchant/orders/${no1}/serve`, {}, mC9)).status);
+    eq('36.15 没有生成骑手任务', 0, Number((await db9.query(
+      `select count(*)::int as n from delivery_tasks where order_no = $1`, [no1]))[0].n));
+    eq('36.16 骑手板上没有这一单', 0,
+      (await getAt(base9, '/api/rider/board', rA9)).body.open.filter((t: any) => t.order.no === no1).length);
+    eq('36.17 这一单没有产生计件工资', 0, Number((await db9.query(
+      `select count(*)::int as n from delivery_tasks
+        where order_no = $1 and status = 'completed'`, [no1]))[0].n));
+    eq('36.18 接单台在办分段里不再出现这一单', 0,
+      (await getAt(base9, '/api/merchant/queue', mC9)).body.buckets.pending_acceptance
+        .filter((o: any) => o.no === no1).length);
+    eq('36.19 它出现在「已拒单」里，并带退款结果', { n: 1, refund: 'succeeded' },
+      {
+        n: (await getAt(base9, '/api/merchant/queue', mC9)).body.rejected.filter((o: any) => o.no === no1).length,
+        refund: (await getAt(base9, '/api/merchant/queue', mC9)).body.rejected
+          .filter((o: any) => o.no === no1)[0]?.refund?.status
+      });
+
+    /* ---- 学生看到的对账口径 ---- */
+    const after9 = await paymentsOf9(no1);
+    eq('36.20 退款成功后：收款 25 元、退款 25 元、净收 0、剩余可退 0',
+      { paid: 2500, refunded: 2500, net: 0, refundable: 0 },
+      { paid: after9.reconciliation.paidCents, refunded: after9.reconciliation.refundedCents,
+        net: after9.reconciliation.netCents, refundable: after9.reconciliation.refundableCents });
+    eq('36.21 学生看到公开状态是「商家已拒单」', 'rejected', after9.orderStatus);
+    eq('36.22 学生看到退款状态「已退款」', { status: 'succeeded', settled: true },
+      { status: after9.refund.status, settled: after9.refund.settled });
+    eq('36.23 渠道实际只发起过一次退款', 1, after9.refund.gatewayCalls);
+
+    /* ---- 重复拒单：幂等，不新增退款、不再调用渠道 ---- */
+    const rjDup = await rejectAt(base9, no1, { reason: '再点一次' }, mC9);
+    eq('36.24 重复拒单 → 200、changed=false', { status: 200, changed: false },
+      { status: rjDup.status, changed: rjDup.body.changed });
+    eq('36.25 重复拒单没有新增退款行', 1, Number((await db9.query(
+      `select count(*)::int as n from refunds where order_no = $1`, [no1]))[0].n));
+    eq('36.26 重复拒单没有再调用渠道', 1,
+      (await paymentsOf9(no1)).refund.gatewayCalls);
+    eq('36.27 重复拒单没有新增拒单事件', 1, Number((await db9.query(
+      `select count(*)::int as n from order_events where order_no = $1 and event = 'rejected'`, [no1]))[0].n));
+
+    /* ---- 明确失败：钱没退，净收仍是 25 元，不许显示已退款 ---- */
+    const noFail = await paidOrder('fail');
+    const failRj = await rejectAt(base9, noFail, { reason: '缺货', simulate: 'failure' }, mC9);
+    eq('36.28 明确失败：退款状态是 failed', 'failed', failRj.body.refund.status);
+    const failPay = await paymentsOf9(noFail);
+    eq('36.29 失败时学生看不到「已退款」', { settled: false, label: '退款失败' },
+      { settled: failPay.refund.settled, label: failPay.refund.statusLabel });
+    eq('36.30 失败时净收仍 25 元、剩余可退 25 元', { net: 2500, refundable: 2500 },
+      { net: failPay.reconciliation.netCents, refundable: failPay.reconciliation.refundableCents });
+
+    /* ---- 结果未知：只许查询原尝试，不许再退一笔 ---- */
+    const noPend = await paidOrder('pend');
+    const pendRj = await rejectAt(base9, noPend, { reason: '渠道没响应', simulate: 'pending' }, mC9);
+    eq('36.31 结果未知：退款状态是 processing', 'processing', pendRj.body.refund.status);
+    eq('36.32 处理中学生看不到「已退款」', { label: '退款处理中', settled: false },
+      { label: (await paymentsOf9(noPend)).refund.statusLabel, settled: (await paymentsOf9(noPend)).refund.settled });
+
+    /* 用计数网关复现「同一次拒单再提交」：只查原尝试 */
+    const cg = countingGateway();
+    const q1 = await repo9.rejectOrder(db9, shopSess, noPend, { reason: '重试', simulate: 'success' }, cg.gateway);
+    eq('36.33 结果未知后再提交：走查询而不是再退一笔',
+      { refund: 0, queryRefund: 1 }, cg.calls);
+    eq('36.34 查询后状态收敛为 succeeded', 'succeeded', q1.refund!.status);
+    eq('36.35 库里仍然只有一条退款、只发起过一次退款', { rows: 1, calls: 1 },
+      { rows: Number((await db9.query(
+        `select count(*)::int as n from refunds where order_no = $1`, [noPend]))[0].n),
+        calls: (await paymentsOf9(noPend)).refund.gatewayCalls });
+
+    /* ---- 已接单的单不能拒 ---- */
+    const noAcc = await paidOrder('acc');
+    await postAt(base9, `/api/merchant/orders/${noAcc}/accept`, {}, mC9);
+    const lateRj = await rejectAt(base9, noAcc, { reason: '来不及' }, mC9);
+    eq('36.36 已接单再拒单 → 409 ORDER_NOT_REJECTABLE', { status: 409, code: 'ORDER_NOT_REJECTABLE' },
+      { status: lateRj.status, code: lateRj.body.error?.code });
+
+    /* ---- 并发：两人同时接单与拒单 ---- */
+    const noRace = await paidOrder('race');
+    const [accR, rejR] = await Promise.all([
+      postAt(base9, `/api/merchant/orders/${noRace}/accept`, {}, mC9),
+      rejectAt(base9, noRace, { reason: '同时拒单' }, mC9)
+    ]);
+    eq('36.37 接单与拒单并发：只有一个生效', 1,
+      [accR.status, rejR.status].filter(s => s === 200 || s === 201).length);
+    eq('36.38 落败的一方是明确冲突', 409,
+      [accR.status, rejR.status].filter(s => s === 409).length === 1 ? 409 : 0);
+    const raceOrder = (await db9.query(`select status from orders where no = $1`, [noRace]))[0];
+    eq('36.39 订单最终只有一个确定状态', true, ['preparing', 'rejected'].includes(raceOrder.status));
+    eq('36.40 拒单生效时才有退款、接单生效时没有', raceOrder.status === 'rejected' ? 1 : 0,
+      Number((await db9.query(
+        `select count(*)::int as n from refunds where order_no = $1`, [noRace]))[0].n));
+
+    /* ---- 并发重复拒单：一条退款、渠道只退一次 ---- */
+    const noDup = await paidOrder('dup');
+    const cg2 = countingGateway();
+    const [d1, d2] = await Promise.all([
+      repo9.rejectOrder(db9, shopSess, noDup, { reason: '并发一' }, cg2.gateway),
+      repo9.rejectOrder(db9, shopSess, noDup, { reason: '并发二' }, cg2.gateway)
+    ]);
+    eq('36.41 两人同时拒单：一条退款、渠道只发起一次退款',
+      { rows: 1, refund: 1 },
+      { rows: Number((await db9.query(
+        `select count(*)::int as n from refunds where order_no = $1`, [noDup]))[0].n),
+        refund: cg2.calls.refund });
+    eq('36.42 其中一次真的改了订单，另一次是幂等', 1,
+      [d1.changed, d2.changed].filter(Boolean).length);
+    eq('36.43 拒单事件也只留一条', 1, Number((await db9.query(
+      `select count(*)::int as n from order_events where order_no = $1 and event = 'rejected'`, [noDup]))[0].n));
+
+    /* ---- 重启后查回 ---- */
+    const before9Restart = await paymentsOf9(no1);
+    await new Promise<void>(r => srv9.close(() => r()));
+    srv9 = createApp(db9, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base9 = await baseOf(srv9);
+    const afterRestart = (await getAt(base9, `/api/orders/${no1}/payments`, stuC9)).body.payment;
+    eq('36.44 重启后仍能按订单号查回退款',
+      { status: 'succeeded', refunded: 2500, net: 0 },
+      { status: afterRestart.refund.status, refunded: afterRestart.reconciliation.refundedCents,
+        net: afterRestart.reconciliation.netCents });
+    eq('36.45 重启后原收款与退款流水号不变',
+      { txn: before9Restart.transaction.txnNo, refund: before9Restart.refund.refundNo },
+      { txn: afterRestart.transaction.txnNo, refund: afterRestart.refund.refundNo });
+    eq('36.46 重启后订单仍是已拒单', 'rejected', afterRestart.orderStatus);
+
+    /* ---- 生产与默认模式下不可用 ---- */
+    const srvDef9 = createApp(db9, { demoEnabled: false, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    const baseDef9 = await baseOf(srvDef9);
+    eq('36.47 默认模式拒单 → 403 DEMO_DISABLED', 403,
+      (await postAt(baseDef9, `/api/merchant/orders/${no1}/reject`, { reason: 'x' })).status);
+    const srvProd9 = createApp(db9, { demoEnabled: true, isProd: true, serveStatic: false }).listen(0, '127.0.0.1');
+    const baseProd9 = await baseOf(srvProd9);
+    eq('36.48 生产模式即使误开开关也 403', 403,
+      (await postAt(baseProd9, `/api/merchant/orders/${no1}/reject`, { reason: 'x' })).status);
+    await new Promise<void>(r => srvDef9.close(() => r()));
+    await new Promise<void>(r => srvProd9.close(() => r()));
+
+    await new Promise<void>(r => srv9.close(() => r()));
+    await db9.close();
+    fs.rmSync(tmp9, { recursive: true, force: true });
   }
 
   /* ---------------- 汇总 ---------------- */

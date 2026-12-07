@@ -429,6 +429,22 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
   app.post('/api/merchant/orders/:no/accept', merchantMove('accept'));
   app.post('/api/merchant/orders/:no/serve', merchantMove('serve'));
 
+  /* 拒单 + 本地模拟全额退款。拒单事件与退款请求同一事务落库；
+     重复请求返回 changed=false 并带回当前退款结果（处理中则查原尝试）。
+     挂演示闸门：退款是模拟资金动作，没开本机演示时连入口都不给。 */
+  app.post('/api/merchant/orders/:no/reject', demoGate, wrap(async (req, res) => {
+    const m = await requireMerchant(req);
+    const r = await repo.rejectOrder(db, m, need(req.params.no, 'no'), {
+      reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
+      simulate: req.body?.simulate
+    });
+    res.status(r.changed ? 201 : 200).json({
+      order: r.order, action: r.action, changed: r.changed,
+      previousStatus: r.previousStatus, refund: r.refund, queried: r.queried,
+      by: { staffId: m.id, staffName: m.name, shopId: m.shopId }
+    });
+  }));
+
   /* ---------------- 骑手履约 ----------------
    * 身份来自 dsh_rid 对应的骑手会话；站点与校区由会话推到骑手再推到站点。
    * 请求里带 riderId / stationId 都不参与授权（入站时选的中转站除外，
