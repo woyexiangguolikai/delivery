@@ -119,9 +119,9 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（715 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（339 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
-npm run test:concurrency       # 真并发（54 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记与拒单退款）
+npm test                       # 接口级集成测试（738 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（344 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm run test:concurrency       # 真并发（59 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记与拒单退款）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -714,8 +714,24 @@ pending_acceptance ──接单──> preparing ──出餐──> ready → �
 
 这一层是为了修掉一个真实的中断隐患：**业务提交了退款请求、服务在调用渠道前就停了**。
 没有台账时，下一次查询会返回成功，于是「一分钱没退」被记成「已退款」。
-现在查询拿到 `not_accepted`，业务**先补发同一个退款号**（渠道按号幂等，不会退两次），
-确认成功后才把退款记为 `succeeded`、计入对账、页面才显示「已退款」。
+
+**「查不到」必须分三种，不能都用一句「没有」打发：**
+
+| 情形 | 判定 | 业务动作 |
+|---|---|---|
+| 台账文件不存在（新装/首次启动） | `absent`，等于确实一笔都没有 | 按 `not_accepted` 处理，可以用原退款号补发 |
+| 文件在但读不出 / JSON 解析不了 / 结构不对 | `unreadable` | **不补发、不覆盖文件**，退款留在 `processing`，标「待核实」 |
+| 有该号但记录缺字段、状态未知、金额/订单/原流水对不上 | `unavailable` + 原因代号 | 同上：既不判成功也不判未受理 |
+
+只有第一种才允许补发。把读取异常一律当成空台账，正是上一版被退回的缺陷：
+渠道明明受理过，只因这一刻读不出来就被判成「没收到」，然后用原号又发一次。
+
+**成功凭据的校验**：状态必须是明确的 `succeeded`、`gatewayRef` 非空、且
+退款号 / 订单号 / 原支付流水号 / 金额与本次请求逐项一致。缺一项都只能算
+「证据不可用」，业务保持处理中，页面显示「渠道记录待核实」，学生已退金额仍为 0。
+
+`refunds.evidence_issue` 保存最近一次的证据问题代号（`PARSE_FAILED` / `REF_MISSING` /
+`AMOUNT_MISMATCH` …），刷新页面也能看到；拿到可信结论后清空。
 
 `POST /api/merchant/orders/:no/refund/retry` 是显式恢复入口：已有拒单单据、退款还在
 `processing` 时用它把退款往前推（查 → 未受理则补发 → 有结论则落库）。
@@ -834,6 +850,7 @@ server/
   migrations/009_payroll.sql    单价表 / 站长与站长会话 / 线下实付登记（凭证唯一）
   migrations/010_rider_employment.sql 骑手任职起止（全职月薪按在职期间出账）
   migrations/011_merchant_reject_refund.sql 商家拒单状态 / 事件原因 / 退款表
+  migrations/012_refund_evidence.sql    退款证据状态（渠道证据不可用时标「待核实」）
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
   seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   seed/003_students.sql         两个本地测试学生
@@ -849,9 +866,9 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（715 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（339 项，CDP 真点击，多浏览器上下文）
-  tests/concurrency.pg.test.ts  真并发（54 项，独立 PostgreSQL 19 + 两条连接）
+  tests/integration.test.ts     接口级（738 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（344 项，CDP 真点击，多浏览器上下文）
+  tests/concurrency.pg.test.ts  真并发（59 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```

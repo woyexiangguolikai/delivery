@@ -658,7 +658,11 @@ export interface OrderView {
   /** 履约汇总（骑手、站点、餐品位置）。只有商家端与骑手端拿得到，学生响应里没有这个字段 */
   delivery?: MerchantDeliverySummary | RiderDeliverySummary;
   /** 退款摘要：学生与商家都能看结果，但只有 succeeded 才写「已退款」 */
-  refund?: { status: RefundStatus; label: string; amountCents: number; settled: boolean };
+  refund?: {
+    status: RefundStatus; label: string; amountCents: number; settled: boolean;
+    /** 渠道证据不可用时非空：页面据此显示「待核实」而不是「已退款」 */
+    evidenceIssue: string;
+  };
   quoteSnapshot: unknown;
 }
 
@@ -773,7 +777,8 @@ export async function buildOrderView(db: Db | Tx, row: any, scope: OrderScope): 
       ? {
           refund: {
             status: refund.status, label: refund.statusLabel,
-            amountCents: refund.amountCents, settled: refund.settled
+            amountCents: refund.amountCents, settled: refund.settled,
+            evidenceIssue: refund.evidenceIssue
           }
         }
       : {}),
@@ -2193,6 +2198,8 @@ export interface RefundView {
   requestedBy: { id: string; name: string };
   /** 关联的原成功支付流水，对账时直接对着它看 */
   originTxnNo: string;
+  /** 渠道证据不可用时的代号（空 = 证据正常）。给了它就不是成功，只是「待核实」 */
+  evidenceIssue: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -2266,6 +2273,7 @@ const toRefundView = (r: any): RefundView => ({
   reusedCount: Number(r.reused_count ?? 0),
   requestedBy: { id: r.requested_by, name: r.requested_name },
   originTxnNo: r.origin_txn_no || '',
+  evidenceIssue: r.evidence_issue || '',
   createdAt: new Date(r.created_at).toISOString(),
   updatedAt: new Date(r.updated_at).toISOString()
 });
@@ -2788,15 +2796,32 @@ export interface RejectResult {
   initiatedAfterQuery: boolean;
   /** 这次查询的结论是「渠道没收到」（仍留在处理中，不算已退） */
   notAccepted: boolean;
+  /** 渠道证据不可用的代号；非空表示「待核实」，没有发起也没有判成功 */
+  evidenceIssue: string | null;
 }
 
 /** 渠道给了结论之后落库：只动 refunds，不动原收款流水。
  *
- * `not_accepted` 什么都不改 —— 渠道从没收到这笔退款，业务状态必须留在
- * 「处理中」，不能因为查了一次就变成已退。
+ * 返回「证据问题」的代号（null 表示拿到了可信结论）：
+ *   · not_accepted —— 可信台账里确实没有这一笔，属于正常状态，不是证据问题
+ *   · unavailable  —— 台账读不出 / 记录不完整或对不上，业务必须留在处理中
  */
-async function applyRefundResult(db: Db, orderNo: string, res: RefundResult) {
-  if (res.kind === 'not_accepted') return;
+async function applyRefundResult(
+  db: Db, orderNo: string, res: RefundResult
+): Promise<string | null> {
+  if (res.kind === 'not_accepted') return null;
+
+  if (res.kind === 'unavailable') {
+    /* 证据不可用：不改状态、不记成功，只留一个「待核实」标记给经办人 */
+    await db.query(
+      `update refunds set evidence_issue = $2, updated_at = now()
+        where order_no = $1 and status = 'processing'`, [orderNo, res.reason]);
+    return res.reason;
+  }
+
+  /* 拿到可信结论就把待核实标记清掉 */
+  await db.query(
+    `update refunds set evidence_issue = '', updated_at = now() where order_no = $1`, [orderNo]);
 
   if (res.kind === 'succeeded') {
     await db.query(
@@ -2804,7 +2829,7 @@ async function applyRefundResult(db: Db, orderNo: string, res: RefundResult) {
           set status = 'succeeded', gateway_ref = $2,
               failure_code = null, failure_message = null, updated_at = now()
         where order_no = $1 and status = 'processing'`, [orderNo, res.gatewayRef]);
-    return;
+    return null;
   }
   if (res.kind === 'failed') {
     await db.query(
@@ -2812,11 +2837,12 @@ async function applyRefundResult(db: Db, orderNo: string, res: RefundResult) {
           set status = 'failed', failure_code = $2, failure_message = $3, updated_at = now()
         where order_no = $1 and status = 'processing'`,
       [orderNo, res.code, res.message]);
-    return;
+    return null;
   }
   await db.query(
     `update refunds set gateway_ref = $2, updated_at = now()
       where order_no = $1 and status = 'processing'`, [orderNo, res.gatewayRef]);
+  return null;
 }
 
 /** 把渠道实际收到过的退款请求次数补记到业务侧，便于两边对账（只增不减） */
@@ -2833,16 +2859,19 @@ async function noteChannelCalls(db: Db, orderNo: string, res: RefundResult) {
  *
  *   first  —— 这次拒单刚落下退款行，直接发起：refund(同一退款号)
  *   retry  —— 已有退款行但状态还是处理中：先 query(同一退款号)
- *              · 渠道说「从没受理」→ 用同一个退款号补发（安全：渠道按号幂等）
- *              · 渠道给了结论 → 落库，绝不二次发起
+ *              · 可信台账证明「从没受理」→ 用同一个退款号补发
+ *              · 证据不可用（读不出 / 记录不完整 / 对不上）→ 什么都不做，留待核实
+ *              · 有可信结论 → 落库，绝不二次发起
  *
- * 两种情况都不允许「再用一个新退款号」。渠道给的 channelCalls 会补记到业务侧，
- * 保证「渠道受理了几次」与「业务记了几次」能对上。
+ * 三种「查不到」必须分开：只有「可信台账里确实没有」才允许补发。
  */
 async function driveRefund(
   db: Db, orderNo: string, refund: RefundView, mode: 'first' | 'retry',
   simulate: MockOutcome | undefined, gateway: RefundGateway
-): Promise<{ refund: RefundView | null; queried: boolean; initiatedAfterQuery: boolean; notAccepted: boolean }> {
+): Promise<{
+  refund: RefundView | null; queried: boolean; initiatedAfterQuery: boolean;
+  notAccepted: boolean; evidenceIssue: string | null;
+}> {
   const intent: RefundIntent = {
     orderNo,
     amountCents: refund.amountCents,
@@ -2853,16 +2882,18 @@ async function driveRefund(
 
   if (mode === 'first') {
     const res = await gateway.refund(intent);
-    /* 渠道真的受理了才记一次「发起」：抛错（服务在调用前后中断）不算，
-       否则业务侧会记下一次渠道从没收到过的退款。 */
-    if (res.kind !== 'not_accepted' && !res.replayed) {
+    /* 渠道真的受理了才记一次「发起」：抛错或证据不可用都不算 */
+    if (res.kind !== 'not_accepted' && res.kind !== 'unavailable' && !res.replayed) {
       await db.query(
         `update refunds set gateway_calls = gateway_calls + 1, updated_at = now()
           where order_no = $1`, [orderNo]);
     }
     await noteChannelCalls(db, orderNo, res);
-    await applyRefundResult(db, orderNo, res);
-    return { refund: await refundOf(db, orderNo), queried: false, initiatedAfterQuery: false, notAccepted: false };
+    const issue = await applyRefundResult(db, orderNo, res);
+    return {
+      refund: await refundOf(db, orderNo), queried: false,
+      initiatedAfterQuery: false, notAccepted: false, evidenceIssue: issue
+    };
   }
 
   await db.query(
@@ -2872,22 +2903,35 @@ async function driveRefund(
       where order_no = $1`, [orderNo]);
 
   const seen = await gateway.queryRefund(intent);
+  if (seen.kind === 'unavailable') {
+    const issue = await applyRefundResult(db, orderNo, seen);
+    return {
+      refund: await refundOf(db, orderNo), queried: true,
+      initiatedAfterQuery: false, notAccepted: false, evidenceIssue: issue
+    };
+  }
   if (seen.kind !== 'not_accepted') {
     await noteChannelCalls(db, orderNo, seen);
-    await applyRefundResult(db, orderNo, seen);
-    return { refund: await refundOf(db, orderNo), queried: true, initiatedAfterQuery: false, notAccepted: false };
+    const issue = await applyRefundResult(db, orderNo, seen);
+    return {
+      refund: await refundOf(db, orderNo), queried: true,
+      initiatedAfterQuery: false, notAccepted: false, evidenceIssue: issue
+    };
   }
 
-  /* 渠道从没收到这笔退款（发送前中断）：用原退款号补发，必然是新的一次受理 */
+  /* 可信台账证明渠道从没收到（发送前中断）：用原退款号补发 */
   const res = await gateway.refund(intent);
-  if (res.kind !== 'not_accepted' && !res.replayed) {
+  if (res.kind !== 'not_accepted' && res.kind !== 'unavailable' && !res.replayed) {
     await db.query(
       `update refunds set gateway_calls = gateway_calls + 1, updated_at = now()
         where order_no = $1`, [orderNo]);
   }
   await noteChannelCalls(db, orderNo, res);
-  await applyRefundResult(db, orderNo, res);
-  return { refund: await refundOf(db, orderNo), queried: true, initiatedAfterQuery: true, notAccepted: true };
+  const issue = await applyRefundResult(db, orderNo, res);
+  return {
+    refund: await refundOf(db, orderNo), queried: true,
+    initiatedAfterQuery: true, notAccepted: true, evidenceIssue: issue
+  };
 }
 
 export async function rejectOrder(
@@ -2964,7 +3008,9 @@ export async function rejectOrder(
       [refundNo, row.no, txn.id, Number(txn.amount_cents), gateway.name,
         sess.id, sess.name]))[0];
 
-    const refundRow = inserted || (await tx.query(
+    /* 一定要带 origin_txn_no 回读：`insert ... returning *` 只回 refunds 那一行，
+       没有关联的原支付流水号，把它当成完整视图会让后续渠道校验对不上账。 */
+    const refundRow = (await tx.query(
       `${REFUND_SQL} where rf.order_no = $1`, [row.no]))[0];
 
     return {
@@ -2982,6 +3028,7 @@ export async function rejectOrder(
   let queried = false;
   let initiatedAfterQuery = false;
   let notAccepted = false;
+  let evidenceIssue: string | null = null;
 
   if (refund && refund.status === 'processing') {
     const r = await driveRefund(
@@ -2990,6 +3037,7 @@ export async function rejectOrder(
     queried = r.queried;
     initiatedAfterQuery = r.initiatedAfterQuery;
     notAccepted = r.notAccepted;
+    evidenceIssue = r.evidenceIssue;
   }
 
   const fresh = (await db.query(`select * from orders where no = $1`, [orderNo]))[0];
@@ -3001,7 +3049,8 @@ export async function rejectOrder(
     refund,
     queried,
     initiatedAfterQuery,
-    notAccepted
+    notAccepted,
+    evidenceIssue
   };
 }
 
@@ -3014,7 +3063,10 @@ export async function rejectOrder(
 export async function retryRefund(
   db: Db, sess: MerchantSessionInfo, orderNo: string,
   gateway: RefundGateway = localMockRefundGateway
-): Promise<{ refund: RefundView; order: OrderView; queried: boolean; initiatedAfterQuery: boolean }> {
+): Promise<{
+  refund: RefundView; order: OrderView;
+  queried: boolean; initiatedAfterQuery: boolean; evidenceIssue: string | null;
+}> {
   const row = (await db.query(
     `select * from orders where no = $1 and shop_id = $2`, [orderNo, sess.shopId]))[0];
   if (!row) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于本店');
@@ -3032,14 +3084,15 @@ export async function retryRefund(
   if (before.status !== 'processing') {
     return {
       refund: before, order: await buildOrderView(db, row, 'merchant'),
-      queried: false, initiatedAfterQuery: false
+      queried: false, initiatedAfterQuery: false, evidenceIssue: null
     };
   }
 
   const r = await driveRefund(db, orderNo, before, 'retry', undefined, gateway);
   return {
     refund: r.refund!, order: await buildOrderView(db, row, 'merchant'),
-    queried: r.queried, initiatedAfterQuery: r.initiatedAfterQuery
+    queried: r.queried, initiatedAfterQuery: r.initiatedAfterQuery,
+    evidenceIssue: r.evidenceIssue
   };
 }
 

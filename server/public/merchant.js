@@ -174,9 +174,13 @@
     try {
       var r = await Api.post('/api/merchant/orders/' + encodeURIComponent(S.rejectNo) + '/reject', { reason: reason });
       var rf = r.refund || {};
-      UI.toast(r.changed
-        ? '已拒单，' + (rf.statusLabel || '退款已发起')
-        : '这一单已经拒过了，' + (rf.statusLabel || '退款处理中'));
+      if (rf.evidenceIssue || r.evidenceIssue) {
+        UI.toast('已拒单；渠道记录暂时读不出来，退款待核实');
+      } else {
+        UI.toast(r.changed
+          ? '已拒单，' + (rf.statusLabel || '退款已发起')
+          : '这一单已经拒过了，' + (rf.statusLabel || '退款处理中'));
+      }
       S.rejectNo = null;
       S.rejectReason = '';
       S.seg = 'pending_acceptance';
@@ -312,7 +316,9 @@
     try {
       var r = await Api.post('/api/merchant/orders/' + encodeURIComponent(no) + '/refund/retry', {});
       var rf = r.refund || {};
-      UI.toast('退款状态：' + (rf.statusLabel || '未知'));
+      UI.toast(rf.evidenceIssue
+        ? '渠道记录待核实：' + (rf.statusLabel || '退款处理中')
+        : '退款状态：' + (rf.statusLabel || '未知'));
     } catch (e) {
       UI.toast(e.message || '查询退款没有完成');
     } finally {
@@ -333,6 +339,9 @@
       (rj ? '<div class="note" id="rjwhy-' + esc(o.no) + '"><b>原因</b>' + esc(rj.reason || '') +
         (rj.actorName ? ' · ' + esc(rj.actorName) + ' ' + esc(clock(rj.at)) : '') + '</div>' : '') +
       '<div class="ft"><div class="sum">实付<b>' + money(o.amounts.totalCents) + '</b></div>' +
+        (rf.evidenceIssue
+          ? '<span class="tag tag--warn" id="rfe-' + esc(o.no) + '">渠道记录待核实</span>'
+          : '') +
         (rf.status === 'succeeded'
           ? '<span class="tag ' + tag.cls + '" id="rfd-' + esc(o.no) + '" data-refund="' + esc(rf.status || '') + '">' +
               esc(tag.label) + (rf.amountCents ? ' ' + money(rf.amountCents) : '') + '</span>'

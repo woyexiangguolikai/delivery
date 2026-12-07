@@ -3081,6 +3081,244 @@ try {
     fs.rmSync(tmp10, { recursive: true, force: true });
   }
 
+  /* ================= 第三十八节 · 渠道证据不可用 =================
+   *
+   * 台账读不出来 / 记录不完整 / 对应关系对不上，都不能当成
+   * 「渠道没收到」（会误补发）或「渠道说成功」（会误记已退）。
+   * 只有可信台账里确实没有这个号，才允许按原退款号补发。
+   */
+  console.log('\n三十八、渠道证据不可用：读不出、不完整、对不上');
+  {
+    const tmp11 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i28c-'));
+    const STORE11 = path.join(tmp11, 'mock-refunds.json');
+    process.env.MOCK_REFUND_STORE = STORE11;
+    const db11 = await openDb({ dataDir: tmp11 });
+    await migrate(db11);
+    await seed(db11);
+
+    let srv11 = createApp(db11, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base11 = await baseOf(srv11);
+
+    const stu11 = cookieOf(await openSession(base11, 'stu-a'));
+    const m11 = cookieOf(await openMerchant(base11, 'staff-xiang-1'));
+
+    const repo11 = await import('../src/repo.ts');
+    const sess11 = (await repo11.merchantSession(
+      db11, (m11 as any).Cookie.replace('dsh_mid=', '')))!;
+
+    async function paidOrder11(tag: string): Promise<string> {
+      const made = await postAt(base11, '/api/orders', orderBody('tok-38-' + tag), stu11);
+      const no = made.body.order.no;
+      await postAt(base11, `/api/orders/${no}/pay`, { clientToken: 'pay-38-' + tag }, stu11);
+      return no;
+    }
+    const payView11 = async (no: string) =>
+      (await getAt(base11, `/api/orders/${no}/payments`, stu11)).body.payment;
+    const refundRow = async (no: string) =>
+      (await db11.query(`select * from refunds where order_no = $1`, [no]))[0];
+    const intentOf = async (no: string) => {
+      const row = await refundRow(no);
+      const txn = (await db11.query(
+        `select txn_no from payment_transactions where order_no = $1`, [no]))[0];
+      return {
+        orderNo: no, amountCents: Number(row.amount_cents),
+        refundToken: row.refund_no, originTxnNo: txn.txn_no
+      };
+    };
+    const writeStore = (records: Record<string, any>) => {
+      fs.mkdirSync(path.dirname(STORE11), { recursive: true });
+      fs.writeFileSync(STORE11, JSON.stringify({ records }, null, 2), 'utf8');
+    };
+    const readStoreBytes = () => (fs.existsSync(STORE11) ? fs.readFileSync(STORE11) : null);
+    const ledgerState11 = async () =>
+      (await getAt(base11, '/api/demo/mock-refunds')).body.ledger.state;
+
+    /** 拒单事务提交、调用渠道前就崩：业务有退款行、渠道什么都没有 */
+    const dropBefore = {
+      name: 'local-mock',
+      async refund() { throw new Error('服务在调用渠道前中断'); },
+      async queryRefund() { throw new Error('服务在查询渠道前中断'); }
+    } as any;
+
+    /* ---------- 情形一：新库首次启动，台账文件根本不存在 ---------- */
+    const noA = await paidOrder11('absent');
+    try { await repo11.rejectOrder(db11, sess11, noA, { reason: '发送前中断' }, dropBefore); } catch {}
+    check('38.1 首次启动台账文件不存在（合法的空台账）', !fs.existsSync(STORE11));
+    eq('38.2 空台账里查这个号 → 确实是「未受理」，可以补发',
+      'not_accepted',
+      (await localMockRefundGateway.queryRefund(await intentOf(noA))).kind);
+    const recA = await postAt(base11, `/api/merchant/orders/${noA}/refund/retry`, {}, m11);
+    eq('38.3 补发后正常成功（空台账没有被当成异常）',
+      { status: 'succeeded', issue: '' },
+      { status: recA.body.refund?.status, issue: recA.body.refund?.evidenceIssue });
+
+    /* ---------- 情形二：渠道已受理，随后台账被破坏 ---------- */
+    const noB = await paidOrder11('corrupt');
+    const acceptThenCrash = {
+      name: 'local-mock',
+      async refund(i: any) {
+        await localMockRefundGateway.refund(i);
+        throw new Error('渠道已受理，业务在保存结果前中断');
+      },
+      async queryRefund(i: any) { return localMockRefundGateway.queryRefund(i); }
+    } as any;
+    try { await repo11.rejectOrder(db11, sess11, noB, { reason: '受理后丢响应' }, acceptThenCrash); } catch {}
+
+    const intentB = await intentOf(noB);
+    const bytesBefore = readStoreBytes();
+    const callsBefore = Number((await refundRow(noB)).gateway_calls);
+    fs.writeFileSync(STORE11, '{"records": {broken', 'utf8');
+    const bytesBroken = readStoreBytes();
+
+    eq('38.4 台账坏掉时查询只回「证据不可用」，不判未受理也不判成功',
+      { kind: 'unavailable' },
+      { kind: (await localMockRefundGateway.queryRefund(intentB)).kind });
+    eq('38.5 演示接口报出台账不可读', 'unreadable', await ledgerState11());
+
+    const recB1 = await postAt(base11, `/api/merchant/orders/${noB}/refund/retry`, {}, m11);
+    eq('38.6 恢复请求不补发：业务仍处理中、带待核实代号',
+      { refund: 'processing', hasIssue: true },
+      { refund: recB1.body.refund?.status, hasIssue: !!recB1.body.refund?.evidenceIssue });
+    eq('38.7 没有向渠道发起退款（发起次数没变）', callsBefore,
+      Number((await refundRow(noB)).gateway_calls));
+    {
+      const now = readStoreBytes();
+      check('38.8 台账文件原样没被覆盖',
+        !!bytesBroken && !!now && Buffer.compare(bytesBroken, now) === 0);
+    }
+    eq('38.9 学生仍看处理中、已退 0、剩余可退 25 元',
+      { status: 'processing', refunded: 0, net: 2500 },
+      await (async () => {
+        const p = await payView11(noB);
+        return {
+          status: p.refund.status, refunded: p.reconciliation.refundedCents,
+          net: p.reconciliation.netCents
+        };
+      })());
+    eq('38.10 同一张单再点拒单也不补发（仍处理中）', 'processing',
+      (await postAt(base11, `/api/merchant/orders/${noB}/reject`, { reason: '再点一次' }, m11))
+        .body.refund?.status);
+
+    /* 恢复原文件：应当查回原结论，且不再发起退款 */
+    fs.writeFileSync(STORE11, bytesBefore!);
+    const recB2 = await postAt(base11, `/api/merchant/orders/${noB}/refund/retry`, {}, m11);
+    eq('38.11 恢复台账后用原号查回结论', { status: 'succeeded', sameNo: true },
+      { status: recB2.body.refund?.status, sameNo: recB2.body.refund?.refundNo === intentB.refundToken });
+    /* 渠道请求次数没有增加 = 没有第二次发起；业务的发起次数按渠道实收次数补记（0 → 1），
+       两边的「发起」口径因此一致。 */
+    eq('38.12 全程没有额外发起退款（渠道请求次数仍 1，业务按渠道补记）',
+      { requests: 1, businessCalls: 1, queried: true },
+      await (async () => {
+        const mod = await import('../src/payment.ts');
+        const r = mod.mockRefundRecords().filter(x => x.refundToken === intentB.refundToken)[0];
+        const row = await refundRow(noB);
+        return {
+          requests: r?.requests, businessCalls: Number(row.gateway_calls),
+          queried: Number(row.gateway_queries) >= 1
+        };
+      })());
+    eq('38.13 学生此时才看到已退款 25 元', { label: '已退款', refunded: 2500 },
+      await (async () => {
+        const p = await payView11(noB);
+        return { label: p.refund.statusLabel, refunded: p.reconciliation.refundedCents };
+      })());
+
+    /* ---------- 情形三：记录存在但不完整 / 对不上 ---------- */
+    const noC = await paidOrder11('partial');
+    try { await repo11.rejectOrder(db11, sess11, noC, { reason: '发送前中断' }, dropBefore); } catch {}
+    const intentC = await intentOf(noC);
+
+    const incomplete = { refundToken: intentC.refundToken, requests: 0, status: 'succeeded' };
+    writeStore({ [intentC.refundToken]: incomplete });
+    const qC1 = await localMockRefundGateway.queryRefund(intentC);
+    eq('38.14 缺字段的记录不是成功凭据', { kind: 'unavailable', reason: 'ORDER_MISMATCH' },
+      { kind: qC1.kind, reason: (qC1 as any).reason });
+    eq('38.15 业务仍处理中', 'processing', (await refundRow(noC)).status);
+
+    writeStore({
+      [intentC.refundToken]: {
+        ...incomplete, refundToken: intentC.refundToken, orderNo: intentC.orderNo,
+        amountCents: intentC.amountCents, originTxnNo: intentC.originTxnNo,
+        status: 'succeeded', gatewayRef: ''
+      }
+    });
+    eq('38.16 状态对、字段齐但没有渠道流水号 → 仍不算成功', 'REF_MISSING',
+      (await localMockRefundGateway.queryRefund(intentC) as any).reason);
+
+    writeStore({
+      [intentC.refundToken]: {
+        refundToken: intentC.refundToken, orderNo: intentC.orderNo,
+        amountCents: intentC.amountCents, originTxnNo: intentC.originTxnNo,
+        status: 'weird', gatewayRef: 'mrefund-x', requests: 1
+      }
+    });
+    eq('38.17 未知状态 → 不算成功', 'STATUS_UNKNOWN',
+      (await localMockRefundGateway.queryRefund(intentC) as any).reason);
+
+    writeStore({
+      [intentC.refundToken]: {
+        refundToken: intentC.refundToken, orderNo: intentC.orderNo,
+        amountCents: intentC.amountCents + 100, originTxnNo: intentC.originTxnNo,
+        status: 'succeeded', gatewayRef: 'mrefund-x', requests: 1
+      }
+    });
+    eq('38.18 金额对不上 → 不算成功', 'AMOUNT_MISMATCH',
+      (await localMockRefundGateway.queryRefund(intentC) as any).reason);
+
+    writeStore({
+      [intentC.refundToken]: {
+        refundToken: intentC.refundToken, orderNo: intentC.orderNo,
+        amountCents: intentC.amountCents, originTxnNo: 'PT-OTHER',
+        status: 'succeeded', gatewayRef: 'mrefund-x', requests: 1
+      }
+    });
+    eq('38.19 原支付流水对不上 → 不算成功', 'TXN_MISMATCH',
+      (await localMockRefundGateway.queryRefund(intentC) as any).reason);
+
+    /* 四处都没有误报成功：渠道结果、业务状态、学生视图、对账金额 */
+    const recC = await postAt(base11, `/api/merchant/orders/${noC}/refund/retry`, {}, m11);
+    const payC = await payView11(noC);
+    eq('38.20 四处一致：渠道不可用、业务处理中、学生非已退、已退金额 0',
+      { channel: 'unavailable', biz: 'processing', studentStatus: 'processing', refunded: 0 },
+      {
+        channel: (await localMockRefundGateway.queryRefund(intentC)).kind,
+        biz: (await refundRow(noC)).status,
+        studentStatus: payC.refund.status,
+        refunded: payC.reconciliation.refundedCents
+      });
+    check('38.21 恢复请求里也带着待核实代号（经办人看得见）',
+      !!recC.body.refund?.evidenceIssue, JSON.stringify(recC.body.refund?.evidenceIssue));
+
+    /* 写入一条完整且对得上的记录：用原号查回结论，不额外发起 */
+    writeStore({
+      [intentC.refundToken]: {
+        refundToken: intentC.refundToken, orderNo: intentC.orderNo,
+        amountCents: intentC.amountCents, originTxnNo: intentC.originTxnNo,
+        status: 'succeeded', gatewayRef: 'mrefund-restored', requests: 1,
+        failureCode: null, failureMessage: null,
+        acceptedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+      }
+    });
+    const recC2 = await postAt(base11, `/api/merchant/orders/${noC}/refund/retry`, {}, m11);
+    eq('38.22 有效台账恢复后按原号查回成功',
+      { status: 'succeeded', sameNo: true },
+      { status: recC2.body.refund?.status, sameNo: recC2.body.refund?.refundNo === intentC.refundToken });
+    eq('38.23 这次也没有发起退款（请求次数保持 1），待核实标记被清掉',
+      { requests: 1, issue: '', bizCalls: 1 },
+      await (async () => {
+        const mod = await import('../src/payment.ts');
+        const r = mod.mockRefundRecords().filter(x => x.refundToken === intentC.refundToken)[0];
+        return {
+          requests: r?.requests, issue: (await refundRow(noC)).evidence_issue,
+          bizCalls: Number((await refundRow(noC)).gateway_calls)
+        };
+      })());
+
+    await new Promise<void>(r => srv11.close(() => r()));
+    await db11.close();
+    fs.rmSync(tmp11, { recursive: true, force: true });
+  }
+
   /* ---------------- 汇总 ---------------- */
   const failed = CHECKS.filter(c => !c.ok);
   console.log(`\n${CHECKS.length - failed.length}/${CHECKS.length} 通过`);

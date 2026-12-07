@@ -637,6 +637,45 @@ try {
         };
       })());
   }
+
+  /* I：台账读不出来时，两条连接同时恢复也不许补发、不许覆盖 */
+  const noI = await paidOrder();
+  {
+    const dropBefore = {
+      name: 'local-mock',
+      async refund() { throw new Error('服务在调用渠道前中断'); },
+      async queryRefund() { throw new Error('服务在查询渠道前中断'); }
+    } as any;
+    try { await repo.rejectOrder(dbA, staffA, noI, { reason: '发送前中断' }, dropBefore); } catch {}
+
+    const rowI = (await dbMain.query(`select * from refunds where order_no = $1`, [noI]))[0];
+    const storeFile = process.env.MOCK_REFUND_STORE!;
+    const broken = '{"records": {broken';
+    fs.writeFileSync(storeFile, broken, 'utf8');
+
+    const [ra, rb] = await Promise.all([
+      settle(repo.retryRefund(dbA, staffA, noI)),
+      settle(repo.retryRefund(dbB, staffB, noI))
+    ]);
+    eq('I1 两条连接同时恢复都成功返回', 2, [ra, rb].filter(x => x.ok).length);
+    eq('I2 两边都看到「证据不可用」，退款仍处理中',
+      { a: 'processing', b: 'processing', issueA: true, issueB: true },
+      {
+        a: ra.ok ? ra.value.refund.status : '', b: rb.ok ? rb.value.refund.status : '',
+        issueA: !!(ra.ok && ra.value.refund.evidenceIssue),
+        issueB: !!(rb.ok && rb.value.refund.evidenceIssue)
+      });
+    eq('I3 没有向渠道发起退款（业务发起次数仍 0）', 0,
+      Number((await dbMain.query(`select gateway_calls from refunds where order_no = $1`, [noI]))[0].gateway_calls));
+    eq('I4 台账文件原样没被覆盖', broken, fs.readFileSync(storeFile, 'utf8'));
+
+    /* 恢复原台账（此号本来就没有记录）→ 才允许补发 */
+    fs.writeFileSync(storeFile, JSON.stringify({ records: {} }, null, 2), 'utf8');
+    const back = await settle(repo.retryRefund(dbA, staffA, noI));
+    eq('I5 台账恢复可读后才按原号补发并成功',
+      { status: 'succeeded', sameNo: true },
+      { status: back.ok ? back.value.refund.status : '', sameNo: back.ok && back.value.refund.refundNo === rowI.refund_no });
+  }
 } catch (e: any) {
   check('致命错误', false, e && e.stack || String(e));
 } finally {

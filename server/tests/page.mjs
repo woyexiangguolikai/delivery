@@ -106,6 +106,28 @@ async function stopApi() {
   throw new Error('API 服务没有停下来');
 }
 
+/* Windows 上删临时目录偶尔会 EPERM：Chrome 的句柄还没完全释放。
+   正确做法是等进程真的退出，再带退避重试；重试仍失败就如实报失败，
+   不能把清理失败吞掉当成通过。 */
+async function waitProcExit(p, ms = 12000) {
+  if (!p || p.exitCode !== null) return true;
+  return await new Promise(res => {
+    const t = setTimeout(() => res(false), ms);
+    p.once('exit', () => { clearTimeout(t); res(true); });
+  });
+}
+
+async function rmWithRetry(dir, label) {
+  if (!dir) return true;
+  let last = null;
+  for (let i = 0; i < 20; i++) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); return true; }
+    catch (e) { last = e; await sleep(250); }
+  }
+  console.log('[cleanup] ' + label + ' 清理失败：' + (last && last.code) + ' · ' + dir);
+  return false;
+}
+
 /* ---------------- 静态页服务 ---------------- */
 
 const MIME = {
@@ -2138,7 +2160,61 @@ try {
       await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''")
     ]);
 
-  check('17.28 第十七节跑完后无未捕获的页面异常',
+  /* 渠道台账读不出来时：页面必须显示「待核实」，不能显示已退款，
+     学生端也不能多出一分钱；台账恢复后同一个按钮又能收敛。 */
+  const noEv = await studentOrderViaUI('');
+  await evalIn(sidM,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/merchant/orders/'+${JSON.stringify(noEv)}+'/reject',`
+    + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},`
+    + `body:JSON.stringify({reason:'台账待核实',simulate:'pending'})}).then(r=>r.status)`);
+
+  const storeBytes = fs.existsSync(MOCK_REFUND_STORE) ? fs.readFileSync(MOCK_REFUND_STORE) : null;
+  fs.writeFileSync(MOCK_REFUND_STORE, '{"records": {broken', 'utf8');
+  const corruptedBytes = fs.readFileSync(MOCK_REFUND_STORE);
+
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  await waitIn(sidM, `!!document.querySelector('#rrf-${noEv}')`, 8000);
+  await clickIn(sidM, `#rrf-${noEv}`);
+  {
+    const tagShown = await waitIn(sidM, `!!document.querySelector('#rfe-${noEv}')`, 8000);
+    const statusNow = await evalIn(sidM, `(document.querySelector('#rfd-${noEv}')||{}).dataset.refund || ''`);
+    const toastNow = await evalIn(sidM, `(document.querySelector('#toast')||{}).innerText || ''`);
+    check('17.29 台账坏掉时卡片仍是处理中，并标出「渠道记录待核实」',
+      tagShown && statusNow === 'processing',
+      JSON.stringify({ tagShown, statusNow, toastNow }));
+  }
+  check('17.30 台账文件没有被页面动作覆盖',
+    Buffer.compare(corruptedBytes, fs.readFileSync(MOCK_REFUND_STORE)) === 0);
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noEv)}`);
+  await waitIn(sidA, "!!document.querySelector('#rf-status')", 8000);
+  eq('17.31 学生端仍是处理中、已退 0、净收 25 元',
+    ['processing', '¥0.00', '¥25.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#pay-box-refund')||{}).dataset.refund || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''")
+    ]);
+
+  if (storeBytes) fs.writeFileSync(MOCK_REFUND_STORE, storeBytes);
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, `!!document.querySelector('#rrf-${noEv}')`, 8000);
+  await clickIn(sidM, `#rrf-${noEv}`);
+  check('17.32 台账恢复后同一个按钮把退款收敛成已退款',
+    await waitIn(sidM, `(document.querySelector('#rfd-${noEv}')||{}).dataset.refund === 'succeeded'`, 8000),
+    await evalIn(sidM, `(document.querySelector('#rfd-${noEv}')||{}).dataset.refund || ''`));
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noEv)}`);
+  await waitIn(sidA, "!!document.querySelector('#rf-status')", 8000);
+  eq('17.33 学生这时才看到已退款 25 元',
+    ['已退款', '¥25.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText.includes('已退款') ? '已退款' : ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''")
+    ]);
+
+  check('17.34 第十七节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */
@@ -2154,12 +2230,18 @@ try {
   console.error('\n[致命] ' + (e && e.stack || e));
 } finally {
   try { cdp && cdp.ws.close(); } catch {}
-  try { proc && proc.kill(); } catch {}
-  try { await stopApi(); } catch {}
-  staticServer.close();
-  await sleep(300);
-  if (profile) fs.rmSync(profile, { recursive: true, force: true });
-  fs.rmSync(DATA_TMP, { recursive: true, force: true });
+  if (proc) { try { proc.kill(); } catch {} }
+  /* 先确认浏览器进程真的退出，再删目录 —— 顺序颠倒就是 EPERM 的来源 */
+  const chromeGone = await waitProcExit(proc);
+  if (!chromeGone) {
+    console.log('[cleanup] 浏览器进程未在超时内退出，临时目录可能残留');
+    ok = false;
+  }
+  try { await stopApi(); } catch (e) { console.log('[cleanup] API 停止失败：' + e.message); ok = false; }
+  await new Promise(r => staticServer.close(() => r()));
+  const okProfile = await rmWithRetry(profile, '浏览器临时目录');
+  const okData = await rmWithRetry(DATA_TMP, '数据临时目录');
+  if (!okProfile || !okData) ok = false;
 }
 
 process.exit(ok ? 0 : 1);

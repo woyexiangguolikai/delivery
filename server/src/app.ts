@@ -10,7 +10,7 @@ import type { Db } from './db.ts';
 import { ApiError, bad, forbidden } from './errors.ts';
 import { isLoopbackOrigin, resolveMode, type Mode } from './mode.ts';
 import * as repo from './repo.ts';
-import { mockRefundRecords } from './payment.ts';
+import { mockRefundLedgerState, mockRefundRecords } from './payment.ts';
 import {
   ALLOW_LOOPBACK_ORIGIN, CORS_ORIGINS, PROTOTYPE_DIR, PUBLIC_DIR, SERVE_STATIC
 } from './config.ts';
@@ -442,6 +442,7 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     res.status(r.changed ? 201 : 200).json({
       order: r.order, action: r.action, changed: r.changed,
       previousStatus: r.previousStatus, refund: r.refund, queried: r.queried,
+      evidenceIssue: r.evidenceIssue,
       by: { staffId: m.id, staffName: m.name, shopId: m.shopId }
     });
   }));
@@ -454,6 +455,7 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     res.json({
       order: r.order, refund: r.refund,
       queried: r.queried, initiatedAfterQuery: r.initiatedAfterQuery,
+      evidenceIssue: r.evidenceIssue,
       by: { staffId: m.id, staffName: m.name, shopId: m.shopId }
     });
   }));
@@ -692,7 +694,7 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
   /* 本机测试用的站长清单：只在演示模式提供。 */
   /* 本地模拟渠道的退款受理台账：验收时用来核对「渠道到底收到过几次」 */
   app.get('/api/demo/mock-refunds', demoGate, wrap(async (_req, res) => {
-    res.json({ records: mockRefundRecords() });
+    res.json({ records: mockRefundRecords(), ledger: mockRefundLedgerState() });
   }));
 
   app.get('/api/demo/station-managers', demoGate, wrap(async (_req, res) => {
