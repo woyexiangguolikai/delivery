@@ -221,7 +221,7 @@ export function checkRefundRecord(rec: any, intent: RefundIntent): RecordCheck {
   if (!rec || typeof rec !== 'object') return { ok: false, reason: 'RECORD_MISSING' };
   if (rec.refundToken !== intent.refundToken) return { ok: false, reason: 'TOKEN_MISMATCH' };
   if (rec.orderNo !== intent.orderNo) return { ok: false, reason: 'ORDER_MISMATCH' };
-  if (Number(rec.amountCents) !== intent.amountCents) return { ok: false, reason: 'AMOUNT_MISMATCH' };
+  if (!Number.isSafeInteger(rec.amountCents) || rec.amountCents !== intent.amountCents) return { ok: false, reason: 'AMOUNT_MISMATCH' };
   if (typeof rec.originTxnNo !== 'string' || !rec.originTxnNo
       || rec.originTxnNo !== intent.originTxnNo) {
     return { ok: false, reason: 'TXN_MISMATCH' };
@@ -229,7 +229,7 @@ export function checkRefundRecord(rec: any, intent: RefundIntent): RecordCheck {
   if (!['pending', 'succeeded', 'failed'].includes(rec.status)) {
     return { ok: false, reason: 'STATUS_UNKNOWN' };
   }
-  if (typeof rec.requests !== 'number' || !Number.isFinite(rec.requests) || rec.requests < 0) {
+  if (!Number.isSafeInteger(rec.requests) || rec.requests < 1) {
     return { ok: false, reason: 'REQUESTS_INVALID' };
   }
   if (typeof rec.gatewayRef !== 'string' || !rec.gatewayRef.trim()) {
@@ -270,7 +270,7 @@ export const localMockRefundGateway: RefundGateway = {
 
       if (read.state === 'ok') {
         const existing = read.store.records[intent.refundToken];
-        if (existing) {
+        if (Object.prototype.hasOwnProperty.call(read.store.records, intent.refundToken)) {
           const chk = checkRefundRecord(existing, intent);
           if (!chk.ok) return unavailable(chk.reason);
           existing.requests += 1;
@@ -312,7 +312,7 @@ export const localMockRefundGateway: RefundGateway = {
       if (read.state === 'absent') return { kind: 'not_accepted' } as RefundResult;
 
       const record = read.store.records[intent.refundToken];
-      if (!record) return { kind: 'not_accepted' } as RefundResult;
+      if (!Object.prototype.hasOwnProperty.call(read.store.records, intent.refundToken)) return { kind: 'not_accepted' } as RefundResult;
 
       const chk = checkRefundRecord(record, intent);
       if (!chk.ok) return unavailable(chk.reason);

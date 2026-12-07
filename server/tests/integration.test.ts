@@ -3228,6 +3228,17 @@ try {
     try { await repo11.rejectOrder(db11, sess11, noC, { reason: '发送前中断' }, dropBefore); } catch {}
     const intentC = await intentOf(noC);
 
+    for (const value of [null, false, 0, '']) {
+      writeStore({ [intentC.refundToken]: value });
+      const original = fs.readFileSync(STORE11, 'utf8');
+      eq('已有退款号的空值待核实', 'unavailable', (await localMockRefundGateway.queryRefund(intentC)).kind);
+      eq('已有退款号的空值阻止补发', 'unavailable', (await localMockRefundGateway.refund(intentC)).kind);
+      eq('待核实的原文件保持不变', original, fs.readFileSync(STORE11, 'utf8'));
+    }
+    for (const delta of [{ requests: 0 }, { requests: 1.5 }, { amountCents: String(intentC.amountCents) }]) {
+      writeStore({ [intentC.refundToken]: { ...intentC, requests: 1, gatewayRef: 'review-ref', status: 'succeeded', ...delta } });
+      eq('受理次数或金额类型异常时待核实', 'unavailable', (await localMockRefundGateway.queryRefund(intentC)).kind);
+    }
     const incomplete = { refundToken: intentC.refundToken, requests: 0, status: 'succeeded' };
     writeStore({ [intentC.refundToken]: incomplete });
     const qC1 = await localMockRefundGateway.queryRefund(intentC);
@@ -3239,7 +3250,7 @@ try {
       [intentC.refundToken]: {
         ...incomplete, refundToken: intentC.refundToken, orderNo: intentC.orderNo,
         amountCents: intentC.amountCents, originTxnNo: intentC.originTxnNo,
-        status: 'succeeded', gatewayRef: ''
+        status: 'succeeded', requests: 1, gatewayRef: ''
       }
     });
     eq('38.16 状态对、字段齐但没有渠道流水号 → 仍不算成功', 'REF_MISSING',
