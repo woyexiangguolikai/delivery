@@ -119,9 +119,9 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（696 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（334 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
-npm run test:concurrency       # 真并发（40 项；临时起独立 PostgreSQL 19，两条连接同时登记实付）
+npm test                       # 接口级集成测试（715 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（339 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm run test:concurrency       # 真并发（54 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记与拒单退款）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -700,6 +700,31 @@ pending_acceptance ──接单──> preparing ──出餐──> ready → �
 「处理中」的退款再被提交（丢响应重试、另一名员工再点一次）时**只查不退**：
 `queryRefund` 拿原 `refund_no` 去问渠道，绝不发起第二笔。
 
+### 渠道受理台账：查不到就是「未受理」
+
+本地模拟渠道按**退款号**留受理记录，落在 `MOCK_REFUND_STORE` 指定的 JSON 文件里
+（默认数据目录下的 `mock-refunds.json`），**跨重启还在**。规则：
+
+| 渠道调用 | 渠道台账有记录 | 结果 |
+|---|---|---|
+| `refund` | 无 | 受理并落记录，按 `simulate` 给结论 |
+| `refund` | 有 | 不再受理第二笔，`requests+1` 后原样回既有结论（`replayed=true`） |
+| `queryRefund` | 无 | **`not_accepted`** —— 绝不返回成功 |
+| `queryRefund` | 有 | 回既有结论（`pending` 时按 `simulate` 收敛） |
+
+这一层是为了修掉一个真实的中断隐患：**业务提交了退款请求、服务在调用渠道前就停了**。
+没有台账时，下一次查询会返回成功，于是「一分钱没退」被记成「已退款」。
+现在查询拿到 `not_accepted`，业务**先补发同一个退款号**（渠道按号幂等，不会退两次），
+确认成功后才把退款记为 `succeeded`、计入对账、页面才显示「已退款」。
+
+`POST /api/merchant/orders/:no/refund/retry` 是显式恢复入口：已有拒单单据、退款还在
+`processing` 时用它把退款往前推（查 → 未受理则补发 → 有结论则落库）。
+已成功/已失败的退款不再打渠道 —— 重试不是重开。
+
+`GET /api/demo/mock-refunds`（仅演示模式）返回渠道台账，验收时用来核对
+「渠道到底收到过几次、受理了几笔」；业务侧的 `gateway_calls` 会按渠道实际收到的请求次数
+补记（只增不减），两边能对上。
+
 ### 对账口径
 
 `GET /api/orders/:no/payments` 返回 `reconciliation`：
@@ -738,6 +763,7 @@ curl -b /tmp/dsh-sid.txt http://127.0.0.1:5178/api/orders/SO20261207-0001/paymen
 | `ORDER_NOT_REJECTABLE` | 409 | 不是「已支付 · 待接单」（已接单、已出餐、已送达） |
 | `ORDER_NOT_PAID` | 409 | 未支付，或没有成功支付流水 |
 | `ORDER_STATE_CONFLICT` | 409 | 并发下状态已被别人推进 |
+| `REFUND_NOT_FOUND` | 409 | 这一单没有退款记录，无从恢复 |
 
 ## 错误响应
 
@@ -823,9 +849,9 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（696 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（334 项，CDP 真点击，多浏览器上下文）
-  tests/concurrency.pg.test.ts  真并发（40 项，独立 PostgreSQL 19 + 两条连接）
+  tests/integration.test.ts     接口级（715 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（339 项，CDP 真点击，多浏览器上下文）
+  tests/concurrency.pg.test.ts  真并发（54 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```

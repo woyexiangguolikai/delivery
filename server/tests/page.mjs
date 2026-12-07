@@ -29,12 +29,15 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 /* 页面测试用自己的一份数据库：临时目录 + 从空库迁移 + 导入演示数据。
    不碰 server/data/pg，也不依赖别人先跑过什么。 */
 const DATA_TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i6-db-'));
+/* 本地模拟渠道的退款受理台账：放在临时目录，重启后同一个文件还在，
+   这样「渠道已受理但业务没保存结果」的中断才能在页面上如实复现。 */
+const MOCK_REFUND_STORE = path.join(DATA_TMP, 'mock-refunds.json');
 
 function runScript(script) {
   return new Promise((res, rej) => {
     const p = spawn(process.execPath, ['--import', 'tsx', script], {
       cwd: SERVER_ROOT,
-      env: { ...process.env, PGLITE_DIR: DATA_TMP },
+      env: { ...process.env, PGLITE_DIR: DATA_TMP, MOCK_REFUND_STORE },
       stdio: ['ignore', 'ignore', 'inherit'],
       windowsHide: true
     });
@@ -54,6 +57,7 @@ function spawnApi() {
     env: {
       ...process.env,
       PGLITE_DIR: DATA_TMP,
+      MOCK_REFUND_STORE,
       PORT: String(API_PORT),
       SERVE_STATIC: '0',
       HOST: '127.0.0.1',
@@ -2101,7 +2105,40 @@ try {
       await evalIn(sidA, "(document.querySelector('#rec-refundable')||{}).innerText || ''")
     ]);
 
-  check('17.23 第十七节跑完后无未捕获的页面异常',
+  /* 退款停在处理中的单：卡片上要有「查询退款」，点一下才能收敛。
+     这条路径对应服务在发起/保存退款结果时中断之后的恢复。 */
+  const noRec = await studentOrderViaUI('');
+  const recStatus = await evalIn(sidM,
+    `fetch(${JSON.stringify(API_BASE)}+'/api/merchant/orders/'+${JSON.stringify(noRec)}+'/reject',`
+    + `{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},`
+    + `body:JSON.stringify({reason:'渠道没响应',simulate:'pending'})}).then(r=>r.status)`);
+  eq('17.23 制造一条处理中的退款', 201, recStatus);
+
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  await waitIn(sidM, `!!document.querySelector('#rrf-${noRec}')`, 8000);
+  check('17.24 处理中的卡片给的是「查询退款」而不是「已退款」',
+    (await evalIn(sidM, `(document.querySelector('#rrf-${noRec}')||{}).innerText || ''`)).includes('查询')
+    && (await evalIn(sidM, `(document.querySelector('#rfd-${noRec}')||{}).dataset.refund || ''`)) === 'processing',
+    await evalIn(sidM, `(document.querySelector('#rfd-${noRec}')||{}).dataset.refund || ''`));
+  await clickIn(sidM, `#rrf-${noRec}`);
+  check('17.25 点「查询退款」后收敛为已退款',
+    await waitIn(sidM, `(document.querySelector('#rfd-${noRec}')||{}).dataset.refund === 'succeeded'`, 8000),
+    await evalIn(sidM, `(document.querySelector('#rfd-${noRec}')||{}).dataset.refund || ''`));
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(noRec)}`);
+  await waitIn(sidA, "!!document.querySelector('#rf-status')", 8000);
+  check('17.26 学生这时才看到「已退款」',
+    (await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''")).includes('已退款'),
+    await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''"));
+  eq('17.27 学生端已退金额 25 元、净收 0',
+    ['¥25.00', '¥0.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''")
+    ]);
+
+  check('17.28 第十七节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */

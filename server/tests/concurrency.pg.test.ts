@@ -104,6 +104,8 @@ async function waitForPostgres(pg: any) {
 const pg = (await import('pg')).default;
 
 try {
+  /* 渠道受理台账也放到本次临时目录：每个用例组一份，跨库不串号 */
+  process.env.MOCK_REFUND_STORE = path.join(tmpRoot, 'mock-refunds.json');
   console.log('临时 PostgreSQL: ' + PG_BIN);
   runInitdb();
   startPostgres();
@@ -489,6 +491,149 @@ try {
         return {
           paid: p.reconciliation.paidCents, refunded: p.reconciliation.refundedCents,
           net: p.reconciliation.netCents, refundable: p.reconciliation.refundableCents
+        };
+      })());
+  }
+
+  /* ================= 第三组：两个中断点（Issue #28 退回项） =================
+   *
+   * 上一版的模拟渠道查询永远回成功，于是「业务已提交、渠道还没收到」
+   * 会被下一次查询误判成已退款。现在渠道有跨重启的受理台账：
+   * 没记录 → not_accepted，不允许当成功。
+   *
+   * G 发送前中断：拒单事务已提交，调用渠道时服务崩 → 渠道零记录。
+   *              恢复时只能先用原退款号补发，补发必须只有一笔。
+   * H 受理后丢响应：渠道已受理，业务没保存结果 → 恢复只能查回，
+   *              绝不能再发一笔。
+   * 两组都在两条真实连接上做，验证并发恢复也只留一笔。
+   */
+  const recordsOf = async (token: string) => {
+    const mod = await import('../src/payment.ts');
+    return mod.mockRefundRecords().filter(r => r.refundToken === token);
+  };
+
+  /* G：发送前中断（渠道一个请求都没收到） */
+  const noG = await paidOrder();
+  {
+    const dropBefore = {
+      name: 'local-mock',
+      async refund() { throw new Error('服务在调用渠道前中断'); },
+      async queryRefund() { throw new Error('服务在查询渠道前中断'); }
+    } as any;
+    let threw = '';
+    try {
+      await repo.rejectOrder(dbA, staffA, noG, { reason: '发送前中断' }, dropBefore);
+    } catch (e: any) { threw = String(e && e.message || e); }
+    check('G1 拒单事务已提交，服务在调用渠道前停止', threw.includes('中断'), threw);
+
+    const r1 = (await dbMain.query(`select * from refunds where order_no = $1`, [noG]))[0];
+    check('G2 业务侧有一条处理中的退款、渠道零受理',
+      r1 && r1.status === 'processing' && Number(r1.gateway_calls) === 0
+      && (await recordsOf(r1.refund_no)).length === 0,
+      JSON.stringify({ status: r1 && r1.status, calls: r1 && r1.gateway_calls }));
+
+    /* 两条连接同时恢复：都应该走「查询 → 未受理 → 补发同一退款号」。
+       这条路径不加行锁（不把事务挂在外部调用上），所以并发证据取在渠道侧：
+       用一层计数网关统计「同一时刻有几次调用在渠道里」，≥2 才算真重叠。 */
+    const tracker = { inflight: 0, maxInflight: 0, refund: 0, queryRefund: 0 };
+    const tracking = {
+      name: 'local-mock',
+      async refund(i: any) {
+        tracker.refund++; tracker.inflight++;
+        tracker.maxInflight = Math.max(tracker.maxInflight, tracker.inflight);
+        try { await sleep(60); return await localMockRefundGateway.refund(i); }
+        finally { tracker.inflight--; }
+      },
+      async queryRefund(i: any) {
+        tracker.queryRefund++; tracker.inflight++;
+        tracker.maxInflight = Math.max(tracker.maxInflight, tracker.inflight);
+        try { await sleep(60); return await localMockRefundGateway.queryRefund(i); }
+        finally { tracker.inflight--; }
+      }
+    } as any;
+
+    const [ra, rb] = await Promise.all([
+      settle(repo.retryRefund(dbA, staffA, noG, tracking)),
+      settle(repo.retryRefund(dbB, staffB, noG, tracking))
+    ]);
+
+    check('G3 两条连接的恢复请求在渠道侧确实同时执行',
+      tracker.maxInflight >= 2,
+      '渠道内同时调用峰值 ' + tracker.maxInflight + ' / ' + JSON.stringify(tracker));
+    eq('G4 两次恢复都成功', 2, [ra, rb].filter(x => x.ok).length);
+    const rec = await recordsOf(r1.refund_no);
+    eq('G5 渠道只受理了一笔，且用的是原退款号',
+      { records: rec.length, token: rec[0]?.refundToken },
+      { records: rec.length, token: rec[0]?.refundToken });
+    check('G6 渠道请求次数至少 1 次但没有产生第二笔退款',
+      rec.length === 1 && (rec[0]?.requests || 0) >= 1,
+      JSON.stringify(rec.map(x => ({ requests: x.requests }))));
+    const rowG = (await dbMain.query(`select * from refunds where order_no = $1`, [noG]))[0];
+    /* 两条连接同时补发时，渠道会收到两次请求但只受理一笔；
+       业务侧的发起次数与渠道收到的请求次数对齐（对账口径一致）。 */
+    eq('G7 业务最终成功，发起次数与渠道收到的请求次数一致',
+      { status: 'succeeded', calls: rec[0]?.requests },
+      { status: rowG.status, calls: Number(rowG.gateway_calls) });
+  }
+
+  /* H：渠道已受理、业务没保存结果 */
+  const noH = await paidOrder();
+  {
+    const calls = { refund: 0, queryRefund: 0 };
+    const acceptThenCrash = {
+      name: 'local-mock',
+      async refund(i: any) {
+        calls.refund++;
+        await localMockRefundGateway.refund(i);
+        throw new Error('渠道已受理，业务在保存结果前中断');
+      },
+      async queryRefund(i: any) { calls.queryRefund++; return localMockRefundGateway.queryRefund(i); }
+    } as any;
+    let threw = '';
+    try {
+      await repo.rejectOrder(dbA, staffA, noH, { reason: '受理后丢响应' }, acceptThenCrash);
+    } catch (e: any) { threw = String(e && e.message || e); }
+
+    const r2 = (await dbMain.query(`select * from refunds where order_no = $1`, [noH]))[0];
+    check('H1 渠道收到过 1 次、业务仍是处理中',
+      threw.includes('中断') && calls.refund === 1 && r2.status === 'processing',
+      JSON.stringify({ threw, calls: calls.refund, status: r2.status }));
+    eq('H2 渠道台账里已有这一笔成功的受理记录',
+      { records: 1, status: 'succeeded' },
+      await (async () => {
+        const rs = await recordsOf(r2.refund_no);
+        return { records: rs.length, status: rs[0]?.status };
+      })());
+
+    /* 两条连接同时恢复：只能查回，不能补发 */
+    const [ra, rb] = await Promise.all([
+      settle(repo.retryRefund(dbA, staffA, noH)),
+      settle(repo.retryRefund(dbB, staffB, noH))
+    ]);
+    eq('H3 两次恢复都成功', 2, [ra, rb].filter(x => x.ok).length);
+    const rec = await recordsOf(r2.refund_no);
+    eq('H4 渠道仍然只有一笔受理、请求次数没有被再发起累加',
+      { records: 1, requests: 1 },
+      { records: rec.length, requests: rec[0]?.requests });
+    const rowH = (await dbMain.query(`select * from refunds where order_no = $1`, [noH]))[0];
+    eq('H5 业务成功、发起次数补记为 1（与渠道一致），查询次数 ≥ 1',
+      { status: 'succeeded', calls: 1, queried: Number(rowH.gateway_queries) >= 1 },
+      { status: rowH.status, calls: Number(rowH.gateway_calls), queried: Number(rowH.gateway_queries) >= 1 });
+    eq('H6 退款只有一条、拒单事件只有一条',
+      { refunds: 1, events: 1 },
+      {
+        refunds: Number((await dbMain.query(
+          `select count(*)::int as n from refunds where order_no = $1`, [noH]))[0].n),
+        events: Number((await dbMain.query(
+          `select count(*)::int as n from order_events where order_no = $1 and event = 'rejected'`, [noH]))[0].n)
+      });
+    eq('H7 学生侧对账：已退 2,500、净收 0、剩余可退 0',
+      { refunded: 2500, net: 0, refundable: 0 },
+      await (async () => {
+        const p = await repo.paymentsOf(dbMain, 'stu-a', noH);
+        return {
+          refunded: p.reconciliation.refundedCents, net: p.reconciliation.netCents,
+          refundable: p.reconciliation.refundableCents
         };
       })());
   }

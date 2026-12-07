@@ -10,6 +10,7 @@ import type { Db } from './db.ts';
 import { ApiError, bad, forbidden } from './errors.ts';
 import { isLoopbackOrigin, resolveMode, type Mode } from './mode.ts';
 import * as repo from './repo.ts';
+import { mockRefundRecords } from './payment.ts';
 import {
   ALLOW_LOOPBACK_ORIGIN, CORS_ORIGINS, PROTOTYPE_DIR, PUBLIC_DIR, SERVE_STATIC
 } from './config.ts';
@@ -445,6 +446,18 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     });
   }));
 
+  /* 已有拒单单据的退款恢复：不改订单、不重写事件，只把那条退款往前推。
+     「渠道从没收到」→ 用原退款号补发；「渠道已受理」→ 查回结论，不再发第二笔。 */
+  app.post('/api/merchant/orders/:no/refund/retry', demoGate, wrap(async (req, res) => {
+    const m = await requireMerchant(req);
+    const r = await repo.retryRefund(db, m, need(req.params.no, 'no'));
+    res.json({
+      order: r.order, refund: r.refund,
+      queried: r.queried, initiatedAfterQuery: r.initiatedAfterQuery,
+      by: { staffId: m.id, staffName: m.name, shopId: m.shopId }
+    });
+  }));
+
   /* ---------------- 骑手履约 ----------------
    * 身份来自 dsh_rid 对应的骑手会话；站点与校区由会话推到骑手再推到站点。
    * 请求里带 riderId / stationId 都不参与授权（入站时选的中转站除外，
@@ -677,6 +690,11 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
   }));
 
   /* 本机测试用的站长清单：只在演示模式提供。 */
+  /* 本地模拟渠道的退款受理台账：验收时用来核对「渠道到底收到过几次」 */
+  app.get('/api/demo/mock-refunds', demoGate, wrap(async (_req, res) => {
+    res.json({ records: mockRefundRecords() });
+  }));
+
   app.get('/api/demo/station-managers', demoGate, wrap(async (_req, res) => {
     res.json({ managers: await repo.listStationManagers(db) });
   }));

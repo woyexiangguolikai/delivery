@@ -174,3 +174,99 @@ npm run test:startup     # 57/57
 
 cd ../prototype           # 原型五套：60 / 88 / 28 / 39 / 25
 ```
+
+---
+
+## 十一、修复 1：渠道从未收到退款，查询却返回成功（Codex 退回项）
+
+Codex 复验 `3fa668d` 时直接调本地渠道验证：**全新退款号，`refund` 调用 0 次、`queryRefund` 1 次，
+返回 `succeeded`**。也就是说「业务提交了退款请求、服务在调用渠道前中断」这种情形，
+会被下一次查询误判成已退款 —— 而渠道一分钱都没收到过。
+
+### 根因
+
+原来的 `localMockRefundGateway.queryRefund` 不看任何受理凭据，直接按 `simulate`
+（默认 `success`）给结论。它既不知道这笔退款有没有发出去过，也没有跨重启的记忆。
+`refund` 与 `queryRefund` 之间没有任何共享状态。
+
+### 改法：渠道按退款号留一份跨重启的受理台账
+
+本地模拟渠道现在是「有状态的」：受理记录写在 `MOCK_REFUND_STORE` 指定的 JSON 文件里
+（默认数据目录 `mock-refunds.json`；测试与页面验收指到临时文件，跨库不串号）。
+写入用「临时文件 + 改名」，中途崩溃不会留下半个 JSON。
+
+```
+records[refundNo] = { orderNo, amountCents, originTxnNo, status, gatewayRef,
+                      requests, failureCode, failureMessage, acceptedAt, updatedAt }
+```
+
+| 调用 | 台账状态 | 结果 |
+|---|---|---|
+| `refund` | 没有 | 落受理记录（`requests=1`），按 `simulate` 给结论，`replayed=false` |
+| `refund` | 已有 | **不受理第二笔**，`requests+1`，原样回既有结论，`replayed=true` |
+| `queryRefund` | 没有 | `not_accepted`（新增的结果类型，绝不等于成功） |
+| `queryRefund` | 已有 | 回既有结论；`pending` 时按 `simulate` 收敛 |
+
+`RefundResult` 因此多了 `not_accepted` 与 `replayed` / `channelCalls` 三个信息，
+与支付侧的 `ChargeResult` **分开定义** —— 免得支付查询误吃「未受理」。
+
+业务侧的处理（`driveRefund`）：
+
+```
+首次（这次拒单刚落下退款行）→ refund(原退款号)
+重试（已有退款行仍 processing）→ query(原退款号)
+        ├ 有结论            → 落库，绝不再发一笔
+        └ not_accepted      → refund(同一个退款号) 补发，确认成功后才记成功
+```
+
+### 两个中断点
+
+**发送前中断**：拒单事务已提交（`refunds.status='processing'`），服务在调用渠道前停止。
+- 渠道台账 0 条记录，`gateway_calls=0`；
+- 重启后按原退款号查询 → `not_accepted`；学生仍看到「退款处理中」，已退 0、剩余可退 25；
+- 恢复：用**原退款号**补发，渠道只受理一笔；确认成功后才显示「已退款 25 元」。
+
+**受理后丢响应**：渠道已受理，业务没保存结果。
+- 渠道台账已有一条 `succeeded`，业务仍 `processing`；
+- 重启后重复点拒单 / 两名员工同时操作 → 都走查询，读回同一条结论；
+- 渠道受理记录始终 1 笔、请求次数不再增长；业务退款 1 条、拒单事件 1 条；
+- 业务 `gateway_calls` 按渠道实际收到的请求次数补记（`greatest`，只增不减），两边能对上。
+
+### 新增的恢复入口与诊断
+
+| 接口 | 用途 |
+|---|---|
+| `POST /api/merchant/orders/:no/refund/retry` | 已有拒单单据的恢复：查 → 未受理则补发 → 有结论则落库；已成功/失败的退款不再打渠道 |
+| `GET /api/demo/mock-refunds` | 仅演示模式，返回渠道受理台账，用来核对「渠道到底收到过几次、受理了几笔」 |
+
+页面：退款停在处理中的「已拒单」卡片上给一个「查询退款」按钮（失败态给「重试退款」），
+点一下才收敛；学生端在对账确认成功前始终看不到「已退款」。
+
+### 独立断言
+
+- **全新退款号查询只回「未受理」**（37.6、G2）——这是本轮修复的直接反例，先证伪再证明。
+- 渠道受理记录数、渠道请求次数、业务 `gateway_calls`、业务状态、学生页面金额五处互校
+  （37.9–37.11、37.16–37.19、G5–G7、H4–H7、页面 17.24–17.27）。
+
+### 修复后测试
+
+```bash
+cd server
+npm run typecheck        # 退出码 0
+npm test                 # 715/715（新增第三十七节 19 项）
+npm run test:page        # 339/339（第十七节扩到 28 项）
+npm run test:concurrency # 54/54（新增第三组 G/H 14 项）
+npm run test:startup     # 57/57
+
+cd ../prototype           # 原型五套：60 / 88 / 28 / 39 / 25
+```
+
+### 修复后仍存在的限制
+
+1. **渠道台账是 JSON 文件**：单进程内串行化写，多进程/多实例同时跑时会互相覆盖；
+   真渠道由对方保证幂等，不需要这份台账。
+2. **台账不会自动清理**：长期运行会一直增长，需要按时间归档（本轮不做）。
+3. **`requests` 与 `gateway_calls` 的口径**：并发补发时渠道会收到不止一次请求、只受理一笔；
+   业务记的是「收到几次请求」，不是「退了几笔」。退款笔数看 `refunds` 行数（恒为 1）。
+4. **恢复仍需人工触发**（商家点「查询退款」），没有定时轮询。
+5. 其余沿用第九节：只有整单全退、失败不自动重试、无真实渠道、已接单售后不在本轮。

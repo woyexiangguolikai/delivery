@@ -2647,6 +2647,9 @@ try {
   console.log('\n三十六、商家拒单与本地模拟全额退款');
   {
     const tmp9 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i28-'));
+    /* 每个用例组一份独立的渠道受理台账，避免跨库串号：
+       退款号是「日期 + 序号」，新库又是从 7001 开始，台账不隔离就会互相认领。 */
+    process.env.MOCK_REFUND_STORE = path.join(tmp9, 'mock-refunds.json');
     const db9 = await openDb({ dataDir: tmp9 });
     await migrate(db9);
     await seed(db9);
@@ -2870,6 +2873,212 @@ try {
     await new Promise<void>(r => srv9.close(() => r()));
     await db9.close();
     fs.rmSync(tmp9, { recursive: true, force: true });
+  }
+
+  /* ================= 第三十七节 · 退款中断点：发送前 / 受理后 =================
+   *
+   * 上一版本地模拟渠道没有受理台账：查询永远返回成功。
+   * 于是「业务已提交退款、服务在调用渠道前就停了」这种中断，
+   * 会被下一次查询判成「已退款」—— 钱其实一分没退。
+   *
+   * 现在渠道按退款号留受理记录（落文件、跨重启），查询没记录就返回 not_accepted。
+   * 本节用「抛错的网关」精确模拟两个中断点。
+   */
+  console.log('\n三十七、退款中断点：发送前中断与受理后丢响应');
+  {
+    const tmp10 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i28b-'));
+    const STORE10 = path.join(tmp10, 'mock-refunds.json');
+    process.env.MOCK_REFUND_STORE = STORE10;
+    const db10 = await openDb({ dataDir: tmp10 });
+    await migrate(db10);
+    await seed(db10);
+
+    let srv10 = createApp(db10, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base10 = await baseOf(srv10);
+
+    const stu10 = cookieOf(await openSession(base10, 'stu-a'));
+    const m10 = cookieOf(await openMerchant(base10, 'staff-xiang-1'));
+
+    const pay10 = (no: string, token: string) =>
+      postAt(base10, `/api/orders/${no}/pay`, { clientToken: token }, stu10);
+    async function paidOrder10(tag: string): Promise<string> {
+      const made = await postAt(base10, '/api/orders', orderBody('tok-37-' + tag), stu10);
+      const no = made.body.order.no;
+      await pay10(no, 'pay-37-' + tag);
+      return no;
+    }
+    const payView10 = async (no: string) =>
+      (await getAt(base10, `/api/orders/${no}/payments`, stu10)).body.payment;
+    const mockRecords10 = async () =>
+      (await getAt(base10, '/api/demo/mock-refunds')).body.records as any[];
+    const shopSess10 = (await import('../src/repo.ts')).merchantSession(
+      db10, (m10 as any).Cookie.replace('dsh_mid=', ''));
+
+    /* 这一节直接调 repo，才能把「渠道抛错」精确插在指定位置 */
+    const repo10 = await import('../src/repo.ts');
+    const sess10 = (await shopSess10)!;
+
+    /** 调用即抛错：渠道一个请求都没收到 */
+    const droppingBeforeCall = {
+      name: 'local-mock',
+      calls: { refund: 0, queryRefund: 0 },
+      async refund() { this.calls.refund++; throw new Error('服务在调用渠道前中断'); },
+      async queryRefund() { this.calls.queryRefund++; throw new Error('服务在查询渠道前中断'); }
+    } as any;
+
+    /** 渠道已受理，然后服务崩掉（结果没保存） */
+    const acceptingThenCrash = (calls: { refund: number; queryRefund: number }) => ({
+      name: 'local-mock',
+      async refund(i: any) {
+        calls.refund++;
+        await localMockRefundGateway.refund(i);   // 渠道真的受理了
+        throw new Error('渠道已受理，业务在保存结果前中断');
+      },
+      async queryRefund(i: any) { calls.queryRefund++; return localMockRefundGateway.queryRefund(i); }
+    } as any);
+
+    /* ---------- 中断点 1：发送前中断 ---------- */
+    const noSend = await paidOrder10('send');
+    let thrown1 = '';
+    try {
+      await repo10.rejectOrder(db10, sess10, noSend,
+        { reason: '发送前中断' }, droppingBeforeCall);
+    } catch (e: any) { thrown1 = String(e && e.message || e); }
+    check('37.1 发送前中断：拒单事务已提交、服务在调用渠道前停止',
+      thrown1.includes('中断'), thrown1);
+
+    const row1 = (await db10.query(
+      `select * from refunds where order_no = $1`, [noSend]))[0];
+    check('37.2 业务侧已有退款单据（处理中）', !!row1 && row1.status === 'processing',
+      JSON.stringify(row1 && row1.status));
+    eq('37.3 渠道一次都没收到（调用次数 0、受理记录 0）',
+      { calls: 0, records: 0 },
+      { calls: Number(row1.gateway_calls), records: (await mockRecords10()).length });
+    eq('37.4 学生此时看到退款处理中、已退 0、剩余可退 25 元',
+      { status: 'processing', refunded: 0, refundable: 2500 },
+      await (async () => {
+        const p = await payView10(noSend);
+        return {
+          status: p.refund.status, refunded: p.reconciliation.refundedCents,
+          refundable: p.reconciliation.refundableCents
+        };
+      })());
+
+    /* 重启：新进程只共享同一个渠道台账文件 */
+    await new Promise<void>(r => srv10.close(() => r()));
+    srv10 = createApp(db10, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base10 = await baseOf(srv10);
+
+    const refundNo1 = row1.refund_no;
+    eq('37.5 重启后按原退款号查询 → 渠道说「未受理」',
+      'not_accepted',
+      (await localMockRefundGateway.queryRefund({
+        orderNo: noSend, amountCents: Number(row1.amount_cents),
+        refundToken: refundNo1, originTxnNo: 'x'
+      })).kind);
+    eq('37.6 独立断言：全新退款号查询同样只回「未受理」，不会返回成功',
+      'not_accepted',
+      (await localMockRefundGateway.queryRefund({
+        orderNo: noSend, amountCents: 2500,
+        refundToken: 'RF-NEVER-SENT-' + Date.now(), originTxnNo: 'x'
+      })).kind);
+    eq('37.7 重启后学生仍看到处理中（没有被误记成已退）',
+      { status: 'processing', refunded: 0 },
+      await (async () => {
+        const p = await payView10(noSend);
+        return { status: p.refund.status, refunded: p.reconciliation.refundedCents };
+      })());
+
+    /* 恢复：用同一个退款号补发 —— 这才是第一次真正发起 */
+    const rec1 = await postAt(base10, `/api/merchant/orders/${noSend}/refund/retry`, {}, m10);
+    eq('37.8 恢复后确认成功，且仍是原退款号',
+      { status: 200, refund: 'succeeded', sameNo: true },
+      { status: rec1.status, refund: rec1.body.refund?.status,
+        sameNo: rec1.body.refund?.refundNo === refundNo1 });
+    eq('37.9 渠道只受理了一笔、且用的是原退款号',
+      { records: 1, token: refundNo1, requests: 1 },
+      await (async () => {
+        const rs = await mockRecords10();
+        return { records: rs.length, token: rs[0]?.refundToken, requests: rs[0]?.requests };
+      })());
+    eq('37.10 业务侧的发起次数与渠道一致（都是 1 次）',
+      { business: 1, channel: 1 },
+      { business: (await payView10(noSend)).refund.gatewayCalls, channel: 1 });
+    eq('37.11 确认成功后学生才看到已退款 25 元、已退金额 25 元、剩余可退 0',
+      { label: '已退款', refunded: 2500, refundable: 0 },
+      await (async () => {
+        const p = await payView10(noSend);
+        return {
+          label: p.refund.statusLabel, refunded: p.reconciliation.refundedCents,
+          refundable: p.reconciliation.refundableCents
+        };
+      })());
+
+    /* ---------- 中断点 2：渠道已受理、业务没保存结果 ---------- */
+    const noAck = await paidOrder10('ack');
+    const crashCalls = { refund: 0, queryRefund: 0 };
+    let thrown2 = '';
+    try {
+      await repo10.rejectOrder(db10, sess10, noAck,
+        { reason: '受理后丢响应' }, acceptingThenCrash(crashCalls));
+    } catch (e: any) { thrown2 = String(e && e.message || e); }
+    check('37.12 受理后丢失响应：渠道收到过 1 次、业务仍是处理中',
+      thrown2.includes('中断') && crashCalls.refund === 1
+      && (await db10.query(`select status from refunds where order_no=$1`, [noAck]))[0].status === 'processing',
+      JSON.stringify({ thrown2, calls: crashCalls }));
+
+    const row2 = (await db10.query(`select * from refunds where order_no = $1`, [noAck]))[0];
+    eq('37.13 渠道台账里已有这一笔成功受理记录',
+      { records: 1, status: 'succeeded', token: row2.refund_no },
+      await (async () => {
+        const rs = (await mockRecords10()).filter((r: any) => r.refundToken === row2.refund_no);
+        return { records: rs.length, status: rs[0]?.status, token: rs[0]?.refundToken };
+      })());
+
+    /* 重启 + 重复点拒单 + 两名员工同时操作：都只能查回原结果 */
+    await new Promise<void>(r => srv10.close(() => r()));
+    srv10 = createApp(db10, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base10 = await baseOf(srv10);
+
+    const [r1, r2] = await Promise.all([
+      postAt(base10, `/api/merchant/orders/${noAck}/refund/retry`, {}, m10),
+      postAt(base10, `/api/merchant/orders/${noAck}/reject`, { reason: '重复拒单' }, m10)
+    ]);
+    eq('37.14 重启后两次恢复请求都成功', { a: 200, b: 200 }, { a: r1.status, b: r2.status });
+    eq('37.15 两次都读到同一条退款、状态已是 succeeded',
+      { no: row2.refund_no, status: 'succeeded', status2: 'succeeded' },
+      { no: r1.body.refund?.refundNo, status: r1.body.refund?.status, status2: r2.body.refund?.status });
+    eq('37.16 渠道受理记录仍只有一笔、请求次数没有变成第二次退款',
+      { records: 1, requests: 1 },
+      await (async () => {
+        const rs = (await mockRecords10()).filter((x: any) => x.refundToken === row2.refund_no);
+        return { records: rs.length, requests: rs[0]?.requests };
+      })());
+    eq('37.17 业务退款只有一条、拒单事件只有一条、订单仍是已拒单',
+      { refunds: 1, events: 1, status: 'rejected' },
+      {
+        refunds: Number((await db10.query(
+          `select count(*)::int as n from refunds where order_no=$1`, [noAck]))[0].n),
+        events: Number((await db10.query(
+          `select count(*)::int as n from order_events where order_no=$1 and event='rejected'`, [noAck]))[0].n),
+        status: (await db10.query(`select status from orders where no=$1`, [noAck]))[0].status
+      });
+    eq('37.18 业务侧发起次数补记为 1，与渠道一致；查询次数被记录',
+      { calls: 1, queriesAtLeast: true },
+      await (async () => {
+        const rf = (await payView10(noAck)).refund;
+        return { calls: rf.gatewayCalls, queriesAtLeast: rf.gatewayQueries >= 1 };
+      })());
+    eq('37.19 学生看到已退款 25 元、对账净收 0',
+      { label: '已退款', refunded: 2500, net: 0 },
+      await (async () => {
+        const p = await payView10(noAck);
+        return { label: p.refund.statusLabel, refunded: p.reconciliation.refundedCents, net: p.reconciliation.netCents };
+      })());
+
+    await new Promise<void>(r => srv10.close(() => r()));
+    await db10.close();
+    fs.rmSync(tmp10, { recursive: true, force: true });
   }
 
   /* ---------------- 汇总 ---------------- */

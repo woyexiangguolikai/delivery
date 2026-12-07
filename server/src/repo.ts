@@ -9,7 +9,7 @@ import { ApiError, bad, conflict, forbidden, notFound } from './errors.ts';
 import {
   localMockGateway, localMockRefundGateway,
   type ChargeIntent, type ChargeResult, type MockOutcome,
-  type PaymentGateway, type RefundGateway, type RefundIntent
+  type PaymentGateway, type RefundGateway, type RefundIntent, type RefundResult
 } from './payment.ts';
 
 export type ShopStatus = 'open' | 'paused' | 'closed';
@@ -2784,10 +2784,20 @@ export interface RejectResult {
   refund: RefundView | null;
   /** 结果未知的退款又查了一次原尝试（没有发起第二笔退款） */
   queried: boolean;
+  /** 查了之后发现渠道从没受理，用原退款号补发了首次请求 */
+  initiatedAfterQuery: boolean;
+  /** 这次查询的结论是「渠道没收到」（仍留在处理中，不算已退） */
+  notAccepted: boolean;
 }
 
-/** 渠道给了结论之后落库：只动 refunds，不动原收款流水 */
-async function applyRefundResult(db: Db, orderNo: string, res: ChargeResult) {
+/** 渠道给了结论之后落库：只动 refunds，不动原收款流水。
+ *
+ * `not_accepted` 什么都不改 —— 渠道从没收到这笔退款，业务状态必须留在
+ * 「处理中」，不能因为查了一次就变成已退。
+ */
+async function applyRefundResult(db: Db, orderNo: string, res: RefundResult) {
+  if (res.kind === 'not_accepted') return;
+
   if (res.kind === 'succeeded') {
     await db.query(
       `update refunds
@@ -2807,6 +2817,77 @@ async function applyRefundResult(db: Db, orderNo: string, res: ChargeResult) {
   await db.query(
     `update refunds set gateway_ref = $2, updated_at = now()
       where order_no = $1 and status = 'processing'`, [orderNo, res.gatewayRef]);
+}
+
+/** 把渠道实际收到过的退款请求次数补记到业务侧，便于两边对账（只增不减） */
+async function noteChannelCalls(db: Db, orderNo: string, res: RefundResult) {
+  const n = (res as any).channelCalls;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return;
+  await db.query(
+    `update refunds set gateway_calls = greatest(gateway_calls, $2), updated_at = now()
+      where order_no = $1`, [orderNo, Math.floor(n)]);
+}
+
+/**
+ * 推进一条「处理中」的退款。
+ *
+ *   first  —— 这次拒单刚落下退款行，直接发起：refund(同一退款号)
+ *   retry  —— 已有退款行但状态还是处理中：先 query(同一退款号)
+ *              · 渠道说「从没受理」→ 用同一个退款号补发（安全：渠道按号幂等）
+ *              · 渠道给了结论 → 落库，绝不二次发起
+ *
+ * 两种情况都不允许「再用一个新退款号」。渠道给的 channelCalls 会补记到业务侧，
+ * 保证「渠道受理了几次」与「业务记了几次」能对上。
+ */
+async function driveRefund(
+  db: Db, orderNo: string, refund: RefundView, mode: 'first' | 'retry',
+  simulate: MockOutcome | undefined, gateway: RefundGateway
+): Promise<{ refund: RefundView | null; queried: boolean; initiatedAfterQuery: boolean; notAccepted: boolean }> {
+  const intent: RefundIntent = {
+    orderNo,
+    amountCents: refund.amountCents,
+    refundToken: refund.refundNo,
+    originTxnNo: refund.originTxnNo,
+    simulate
+  };
+
+  if (mode === 'first') {
+    const res = await gateway.refund(intent);
+    /* 渠道真的受理了才记一次「发起」：抛错（服务在调用前后中断）不算，
+       否则业务侧会记下一次渠道从没收到过的退款。 */
+    if (res.kind !== 'not_accepted' && !res.replayed) {
+      await db.query(
+        `update refunds set gateway_calls = gateway_calls + 1, updated_at = now()
+          where order_no = $1`, [orderNo]);
+    }
+    await noteChannelCalls(db, orderNo, res);
+    await applyRefundResult(db, orderNo, res);
+    return { refund: await refundOf(db, orderNo), queried: false, initiatedAfterQuery: false, notAccepted: false };
+  }
+
+  await db.query(
+    `update refunds
+        set gateway_queries = gateway_queries + 1,
+            reused_count = reused_count + 1, updated_at = now()
+      where order_no = $1`, [orderNo]);
+
+  const seen = await gateway.queryRefund(intent);
+  if (seen.kind !== 'not_accepted') {
+    await noteChannelCalls(db, orderNo, seen);
+    await applyRefundResult(db, orderNo, seen);
+    return { refund: await refundOf(db, orderNo), queried: true, initiatedAfterQuery: false, notAccepted: false };
+  }
+
+  /* 渠道从没收到这笔退款（发送前中断）：用原退款号补发，必然是新的一次受理 */
+  const res = await gateway.refund(intent);
+  if (res.kind !== 'not_accepted' && !res.replayed) {
+    await db.query(
+      `update refunds set gateway_calls = gateway_calls + 1, updated_at = now()
+        where order_no = $1`, [orderNo]);
+  }
+  await noteChannelCalls(db, orderNo, res);
+  await applyRefundResult(db, orderNo, res);
+  return { refund: await refundOf(db, orderNo), queried: true, initiatedAfterQuery: true, notAccepted: true };
 }
 
 export async function rejectOrder(
@@ -2894,35 +2975,21 @@ export async function rejectOrder(
 
   /* 第二步：资金动作在事务外
    *
-   *   created      → 这一次真的发起退款（gateway.refund）
-   *   已处理中     → 只能查原尝试（gateway.queryRefund），绝不发起第二笔
-   * 渠道抛错时不静默：状态留在「处理中」，由下一次查询收敛。 */
+   *   这一次刚落下退款行 → first：发起退款（同一个退款号）
+   *   已有退款行且仍在处理 → retry：先查；渠道说「没收到」才补发
+   * 渠道抛错不静默：状态留在处理中，由下一次查询/重试收敛。 */
   let refund = prep.refund;
   let queried = false;
+  let initiatedAfterQuery = false;
+  let notAccepted = false;
 
   if (refund && refund.status === 'processing') {
-    const intent: RefundIntent = {
-      orderNo,
-      amountCents: refund.amountCents,
-      refundToken: refund.refundNo,
-      originTxnNo: refund.originTxnNo,
-      simulate: input.simulate
-    };
-    if (prep.created) {
-      await db.query(
-        `update refunds set gateway_calls = gateway_calls + 1, updated_at = now()
-          where order_no = $1`, [orderNo]);
-      await applyRefundResult(db, orderNo, await gateway.refund(intent));
-    } else {
-      queried = true;
-      await db.query(
-        `update refunds
-            set gateway_queries = gateway_queries + 1,
-                reused_count = reused_count + 1, updated_at = now()
-          where order_no = $1`, [orderNo]);
-      await applyRefundResult(db, orderNo, await gateway.queryRefund(intent));
-    }
-    refund = await refundOf(db, orderNo);
+    const r = await driveRefund(
+      db, orderNo, refund, prep.created ? 'first' : 'retry', input.simulate, gateway);
+    refund = r.refund;
+    queried = r.queried;
+    initiatedAfterQuery = r.initiatedAfterQuery;
+    notAccepted = r.notAccepted;
   }
 
   const fresh = (await db.query(`select * from orders where no = $1`, [orderNo]))[0];
@@ -2932,7 +2999,47 @@ export async function rejectOrder(
     changed: prep.kind === 'created',
     previousStatus: prep.previousStatus,
     refund,
-    queried
+    queried,
+    initiatedAfterQuery,
+    notAccepted
+  };
+}
+
+/**
+ * 已有拒单单据的恢复入口：不改订单、不重写事件，只把那条退款往前推。
+ * 用于「服务在发起渠道之前 / 之后中断」的两种情况：
+ *   · 渠道从没收到 → 用原退款号补发
+ *   · 渠道已受理 → 查回既有结论，不再发第二笔
+ */
+export async function retryRefund(
+  db: Db, sess: MerchantSessionInfo, orderNo: string,
+  gateway: RefundGateway = localMockRefundGateway
+): Promise<{ refund: RefundView; order: OrderView; queried: boolean; initiatedAfterQuery: boolean }> {
+  const row = (await db.query(
+    `select * from orders where no = $1 and shop_id = $2`, [orderNo, sess.shopId]))[0];
+  if (!row) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于本店');
+  if (row.status !== 'rejected') {
+    throw conflict('ORDER_NOT_REJECTABLE', '这一单还没有拒单，没有可恢复的退款',
+      { orderNo, status: row.status });
+  }
+
+  const before = await refundOf(db, orderNo);
+  if (!before) {
+    throw conflict('REFUND_NOT_FOUND', '这一单没有退款记录', { orderNo });
+  }
+
+  /* 已经有结论（成功/失败）就不再打渠道：重试不是重开 */
+  if (before.status !== 'processing') {
+    return {
+      refund: before, order: await buildOrderView(db, row, 'merchant'),
+      queried: false, initiatedAfterQuery: false
+    };
+  }
+
+  const r = await driveRefund(db, orderNo, before, 'retry', undefined, gateway);
+  return {
+    refund: r.refund!, order: await buildOrderView(db, row, 'merchant'),
+    queried: r.queried, initiatedAfterQuery: r.initiatedAfterQuery
   };
 }
 

@@ -302,6 +302,25 @@
     failed: { label: '退款失败', cls: 'tag--signal' }
   };
 
+  /* 退款卡住的单：给一个显式的「查询退款」入口。
+     服务如果在发起渠道前后中断，这一单的退款会停在「处理中」——
+     点这里会先查渠道，渠道从没收到才用原退款号补发，绝不退第二次。 */
+  async function retryRefund(no) {
+    if (S.busy) return;
+    S.busy = true;
+    render();
+    try {
+      var r = await Api.post('/api/merchant/orders/' + encodeURIComponent(no) + '/refund/retry', {});
+      var rf = r.refund || {};
+      UI.toast('退款状态：' + (rf.statusLabel || '未知'));
+    } catch (e) {
+      UI.toast(e.message || '查询退款没有完成');
+    } finally {
+      S.busy = false;
+      await load();
+    }
+  }
+
   function rejectedCardHTML(o) {
     var rj = (o.events || []).filter(function (e) { return e.event === 'rejected'; })[0];
     var rf = o.refund || {};
@@ -314,8 +333,15 @@
       (rj ? '<div class="note" id="rjwhy-' + esc(o.no) + '"><b>原因</b>' + esc(rj.reason || '') +
         (rj.actorName ? ' · ' + esc(rj.actorName) + ' ' + esc(clock(rj.at)) : '') + '</div>' : '') +
       '<div class="ft"><div class="sum">实付<b>' + money(o.amounts.totalCents) + '</b></div>' +
-        '<span class="tag ' + tag.cls + '" id="rfd-' + esc(o.no) + '" data-refund="' + esc(rf.status || '') + '">' +
-          esc(tag.label) + (rf.amountCents ? ' ' + money(rf.amountCents) : '') + '</span></div>' +
+        (rf.status === 'succeeded'
+          ? '<span class="tag ' + tag.cls + '" id="rfd-' + esc(o.no) + '" data-refund="' + esc(rf.status || '') + '">' +
+              esc(tag.label) + (rf.amountCents ? ' ' + money(rf.amountCents) : '') + '</span>'
+          : '<button class="btn btn--sm btn--ghost" id="rrf-' + esc(o.no) + '"' +
+              (S.busy ? ' disabled' : '') + ' onclick="retryRefund(\'' + esc(o.no) + '\')">' +
+              (rf.status === 'failed' ? '重试退款' : '查询退款') + '</button>' +
+            '<span class="tag ' + tag.cls + '" id="rfd-' + esc(o.no) + '" data-refund="' + esc(rf.status || '') + '">' +
+              esc(tag.label) + (rf.amountCents ? ' ' + money(rf.amountCents) : '') + '</span>') +
+      '</div>' +
       (rf.status === 'failed' && rf.failureMessage
         ? '<div class="evt">' + esc(rf.failureMessage) + '</div>' : '') +
       '</article>';
@@ -409,6 +435,7 @@
   g.closeReject = closeReject;
   g.onRejectReason = onReasonInput;
   g.submitReject = submitReject;
+  g.retryRefund = retryRefund;
   g.refreshQueue = refreshQueue;
 
   /* 切回标签页时刷新一次：手机上没有轮询，也不能靠一直开着的定时器 */
