@@ -3096,6 +3096,572 @@ export async function retryRefund(
   };
 }
 
+/* ---------------- 已送达订单的少餐售后（部分退款） ----------------
+ *
+ * 与拒单全退是两条独立链路：这里的订单仍然是 delivered，不改履约状态、
+ * 不动 delivery_tasks，因此骑手已完成的那一段应付一分不减。
+ *
+ * 钱的算法（全部基于下单快照，与现菜单无关）：
+ *   1. 商品实付池 = subtotal_cents − discount_cents（包装费与配送费不退）
+ *   2. 用最大余数法把池子分到各行：按 line_total_cents 占比取整，
+ *      余下的分依次给小数部分最大的行；小数部分相同时行号小的优先
+ *   3. 每行的份额再用同一个办法分到每一份：先取整，余下的分给编号小的份
+ *   4. 一次申请消耗「最前面的若干份」，金额就是这几份的和
+ * 于是「三份各 10 元、整单优惠 1 元」时：池 29 元 → 每份 967/967/966 分，
+ * 分三次退分别得 9.67 / 9.67 / 9.66，合计恰好 29.00 元。
+ *
+ * 占用与并发：
+ *   after_sales_units 以 (line_id, unit_index) 为主键，先插先得；
+ *   同一订单的创建一律先锁订单行，再算可用份数 —— 两个人抢最后一份时，
+ *   一个成功、另一个拿到 409，不存在「都成功、都退款」。
+ *   驳回会删掉占用行（额度释放），退款失败不释放（钱没回来，仍需跟进）。
+ */
+
+export type AfterSalesStatus = 'pending' | 'rejected' | 'processing' | 'succeeded' | 'failed';
+
+const AS_LABEL: Record<AfterSalesStatus, string> = {
+  pending: '待商家审核',
+  rejected: '已驳回',
+  processing: '退款处理中',
+  succeeded: '已退款',
+  failed: '退款失败'
+};
+
+/** 最大余数法：结果的每一项都是整数，且合计恰好等于 total */
+export function allocateCents(total: number, weights: number[]): number[] {
+  const n = weights.length;
+  if (!n) return [];
+  const sum = weights.reduce((a, b) => a + b, 0);
+  if (sum <= 0) {
+    /* 没有权重（理论上级别不会发生）：均分，余数给前面的项 */
+    const base = Math.floor(total / n);
+    const out = new Array(n).fill(base);
+    for (let i = 0; i < total - base * n; i++) out[i] += 1;
+    return out;
+  }
+  const raw = weights.map(w => (total * w) / sum);
+  const out = raw.map(v => Math.floor(v));
+  let left = total - out.reduce((a, b) => a + b, 0);
+  const order = raw
+    .map((v, i) => ({ i, frac: v - Math.floor(v) }))
+    .sort((a, b) => (b.frac - a.frac) || (a.i - b.i));
+  for (let k = 0; left > 0; k++, left--) out[order[k % n].i] += 1;
+  return out;
+}
+
+/** 把一行的份额分到每一份：先取整，余下的分给编号小的份 */
+export function unitSplit(amount: number, qty: number): number[] {
+  const base = Math.floor(amount / qty);
+  const extra = amount - base * qty;
+  return Array.from({ length: qty }, (_, i) => base + (i < extra ? 1 : 0));
+}
+
+export interface AfterSalesLineView {
+  lineId: number;
+  dishId: string;
+  name: string;
+  qty: number;
+  unitPriceCents: number;
+  lineTotalCents: number;
+  /** 这一行分到的商品实付 */
+  allocatedCents: number;
+  /** 每一份各应退多少（编号 1 起的顺序） */
+  unitAmounts: number[];
+  refundedQty: number;
+  occupiedQty: number;
+  refundableQty: number;
+  refundedCents: number;
+  occupiedCents: number;
+  refundableCents: number;
+}
+
+export interface AfterSalesSummary {
+  orderNo: string;
+  /** 商品实付 = 商品小计 − 整单优惠（包装费、配送费不含） */
+  itemPaidCents: number;
+  refundedCents: number;
+  occupiedCents: number;
+  remainingCents: number;
+  lines: AfterSalesLineView[];
+}
+
+export interface AfterSalesItemView {
+  lineId: number; dishId: string; name: string; qty: number;
+  units: number[]; amountCents: number;
+}
+
+export interface AfterSalesRefundView {
+  refundNo: string;
+  status: 'processing' | 'succeeded' | 'failed';
+  statusLabel: string;
+  amountCents: number;
+  gatewayRef: string | null;
+  failureMessage: string | null;
+  gatewayCalls: number;
+  gatewayQueries: number;
+  evidenceIssue: string;
+  settled: boolean;
+}
+
+export interface AfterSalesRequestView {
+  requestNo: string;
+  orderNo: string;
+  status: AfterSalesStatus;
+  statusLabel: string;
+  reason: string;
+  amountCents: number;
+  qtyTotal: number;
+  createdAt: string;
+  decidedAt: string | null;
+  decidedBy: string | null;
+  decidedName: string | null;
+  items: AfterSalesItemView[];
+  refund: AfterSalesRefundView | null;
+}
+
+export interface AfterSalesView {
+  summary: AfterSalesSummary;
+  requests: AfterSalesRequestView[];
+}
+
+const AS_REFUND_SQL = `
+  select ar.*, pt.txn_no as origin_txn_no
+    from after_sales_refunds ar join payment_transactions pt on pt.id = ar.txn_id`;
+
+const toAsRefundView = (r: any): AfterSalesRefundView => ({
+  refundNo: r.refund_no,
+  status: r.status,
+  statusLabel: r.status === 'succeeded' ? '已退款' : r.status === 'failed' ? '退款失败' : '退款处理中',
+  amountCents: Number(r.amount_cents),
+  gatewayRef: r.gateway_ref ?? null,
+  failureMessage: r.failure_message ?? null,
+  gatewayCalls: Number(r.gateway_calls ?? 0),
+  gatewayQueries: Number(r.gateway_queries ?? 0),
+  evidenceIssue: r.evidence_issue || '',
+  settled: r.status === 'succeeded'
+});
+
+/** 一行明细的份额与单元金额，以及哪些单元已经被占用 */
+async function afterSalesLines(db: Db | Tx, order: any): Promise<AfterSalesLineView[]> {
+  const lines = await db.query(
+    `select id, dish_id, name, qty, unit_price_cents, line_total_cents
+       from order_items where order_id = $1 order by sort, id`, [order.id]);
+
+  const pool = Math.max(0, Number(order.subtotal_cents) - Number(order.discount_cents));
+  const alloc = allocateCents(pool, lines.map((l: any) => Number(l.line_total_cents)));
+
+  const claims = await db.query(
+    `select u.line_id, u.unit_index, r.status
+       from after_sales_units u
+       join after_sales_requests r on r.id = u.request_id
+      where r.order_no = $1`, [order.no]);
+
+  return lines.map((l: any, idx: number) => {
+    const qty = Number(l.qty);
+    const units = unitSplit(alloc[idx], qty);
+    const mine = claims.filter((c: any) => Number(c.line_id) === Number(l.id));
+    /* 已成功退款的那部分算「已退」，不再算占用；占用只包括还没退成的
+       （待审核 / 处理中 / 退款失败——失败的钱没回来，额度不能放） */
+    const occupied = mine.filter((c: any) =>
+      c.status === 'pending' || c.status === 'processing' || c.status === 'failed');
+    const refunded = mine.filter((c: any) => c.status === 'succeeded');
+    const sumUnits = (rows: any[]) => rows.reduce(
+      (a: number, c: any) => a + (units[Number(c.unit_index) - 1] || 0), 0);
+    return {
+      lineId: Number(l.id),
+      dishId: l.dish_id,
+      name: l.name,
+      qty,
+      unitPriceCents: Number(l.unit_price_cents),
+      lineTotalCents: Number(l.line_total_cents),
+      allocatedCents: alloc[idx],
+      unitAmounts: units,
+      refundedQty: refunded.length,
+      occupiedQty: occupied.length,
+      refundableQty: qty - refunded.length - occupied.length,
+      refundedCents: sumUnits(refunded),
+      occupiedCents: sumUnits(occupied),
+      refundableCents: units.reduce((a, b) => a + b, 0) - sumUnits(occupied)
+    };
+  });
+}
+
+function summaryOf(order: any, lines: AfterSalesLineView[]): AfterSalesSummary {
+  const itemPaidCents = lines.reduce((a, l) => a + l.allocatedCents, 0);
+  const refundedCents = lines.reduce((a, l) => a + l.refundedCents, 0);
+  const occupiedCents = lines.reduce((a, l) => a + l.occupiedCents, 0);
+  return {
+    orderNo: order.no,
+    itemPaidCents,
+    refundedCents,
+    occupiedCents,
+    remainingCents: itemPaidCents - refundedCents - occupiedCents,
+    lines
+  };
+}
+
+async function requestsOf(db: Db | Tx, orderNo: string): Promise<AfterSalesRequestView[]> {
+  const rows = await db.query(
+    `select * from after_sales_requests where order_no = $1 order by created_at, id`, [orderNo]);
+  const out: AfterSalesRequestView[] = [];
+  for (const r of rows) {
+    const items = await db.query(
+      `select line_id, dish_id, dish_name, qty, units, amount_cents
+         from after_sales_items where request_id = $1 order by id`, [r.id]);
+    const refund = (await db.query(`${AS_REFUND_SQL} where ar.request_id = $1`, [r.id]))[0];
+    out.push({
+      requestNo: r.request_no,
+      orderNo: r.order_no,
+      status: r.status,
+      statusLabel: AS_LABEL[r.status as AfterSalesStatus],
+      reason: r.reason,
+      amountCents: Number(r.amount_cents),
+      qtyTotal: Number(r.qty_total),
+      createdAt: new Date(r.created_at).toISOString(),
+      decidedAt: r.decided_at ? new Date(r.decided_at).toISOString() : null,
+      decidedBy: r.decided_by || null,
+      decidedName: r.decided_name || null,
+      items: items.map((i: any) => ({
+        lineId: Number(i.line_id), dishId: i.dish_id,
+        name: i.dish_name, qty: Number(i.qty),
+        units: Array.isArray(i.units) ? i.units.map(Number) : JSON.parse(i.units || '[]'),
+        amountCents: Number(i.amount_cents)
+      })),
+      refund: refund ? toAsRefundView(refund) : null
+    });
+  }
+  return out;
+}
+
+export interface AfterSalesInput {
+  items: { lineId: number; qty: number }[];
+  reason: string;
+}
+
+/** 学生提交售后申请。金额当场按下单快照算好并冻结。 */
+export async function createAfterSales(
+  db: Db, studentId: string, orderNo: string, input: AfterSalesInput
+): Promise<AfterSalesView> {
+  const reason = (input.reason || '').trim();
+  if (!reason) throw bad('AFTER_SALES_REASON_REQUIRED', '请写一句售后原因');
+  if (reason.length > 200) throw bad('BAD_REASON', '售后原因最多 200 个字');
+
+  const wanted = new Map<number, number>();
+  for (const it of input.items || []) {
+    const lineId = Number(it?.lineId);
+    const qty = Number(it?.qty);
+    if (!Number.isInteger(lineId) || lineId <= 0) throw bad('BAD_PARAM', 'lineId 必须是正整数');
+    if (!Number.isInteger(qty) || qty <= 0) throw bad('BAD_QTY', '数量必须是正整数');
+    wanted.set(lineId, (wanted.get(lineId) || 0) + qty);
+  }
+  if (!wanted.size) throw bad('AFTER_SALES_EMPTY', '至少选择一件商品');
+
+  const created = await db.withTransaction(async (tx) => {
+    const order = (await tx.query(
+      `select * from orders where no = $1 and student_id = $2 for update`,
+      [orderNo, studentId]))[0];
+    if (!order) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于当前学生');
+    if (order.status !== 'delivered') {
+      throw conflict('AFTER_SALES_NOT_DELIVERED', '只有已送达的订单可以申请少餐售后',
+        { orderNo, status: order.status });
+    }
+
+    const lines = await afterSalesLines(tx, order);
+    const chosen: { line: AfterSalesLineView; units: number[]; amount: number }[] = [];
+
+    for (const [lineId, qty] of wanted) {
+      const line = lines.find(l => l.lineId === lineId);
+      if (!line) throw bad('AFTER_SALES_LINE_NOT_FOUND', '这三件商品里没有这一行', { lineId });
+
+      const taken = await tx.query(
+        `select u.unit_index from after_sales_units u
+           join after_sales_requests r on r.id = u.request_id
+          where u.line_id = $1 and r.status <> 'rejected'`, [lineId]);
+      const takenSet = new Set(taken.map((t: any) => Number(t.unit_index)));
+      const free: number[] = [];
+      for (let i = 1; i <= line.qty; i++) if (!takenSet.has(i)) free.push(i);
+      if (qty > free.length) {
+        throw conflict('AFTER_SALES_QTY_TAKEN', '这一行的可退份数不够了',
+          { lineId, want: qty, available: free.length });
+      }
+      const units = free.slice(0, qty);
+      const amount = units.reduce((a, u) => a + line.unitAmounts[u - 1], 0);
+      chosen.push({ line, units, amount });
+    }
+
+    const amountCents = chosen.reduce((a, c) => a + c.amount, 0);
+    if (amountCents <= 0) throw conflict('AFTER_SALES_ZERO_AMOUNT', '这几份分摊到的商品实付为 0');
+
+    const seq = (await tx.query(`select nextval('after_sales_seq')::int as n`))[0].n;
+    const requestNo = `AS${beijingDate()}-${String(seq).padStart(4, '0')}`;
+    const qtyTotal = chosen.reduce((a, c) => a + c.units.length, 0);
+
+    const row = (await tx.query(
+      `insert into after_sales_requests
+         (request_no, order_no, student_id, shop_id, status, reason, amount_cents, qty_total)
+       values ($1,$2,$3,$4,'pending',$5,$6,$7) returning *`,
+      [requestNo, order.no, studentId, order.shop_id, reason, amountCents, qtyTotal]))[0];
+
+    for (const c of chosen) {
+      await tx.query(
+        `insert into after_sales_items
+           (request_id, line_id, dish_id, dish_name, qty, units, amount_cents)
+         values ($1,$2,$3,$4,$5,$6,$7)`,
+        [row.id, c.line.lineId, c.line.dishId, c.line.name, c.units.length,
+          JSON.stringify(c.units), c.amount]);
+      for (const u of c.units) {
+        await tx.query(
+          `insert into after_sales_units (line_id, unit_index, request_id)
+           values ($1,$2,$3)`, [c.line.lineId, u, row.id]);
+      }
+    }
+
+    return { orderId: row.id, orderNo: order.no };
+  });
+
+  return afterSalesForStudent(db, studentId, orderNo);
+}
+
+/** 学生看自己的售后：摘要 + 全部申请 */
+export async function afterSalesForStudent(
+  db: Db, studentId: string, orderNo: string
+): Promise<AfterSalesView> {
+  const order = (await db.query(
+    `select * from orders where no = $1 and student_id = $2`, [orderNo, studentId]))[0];
+  if (!order) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于当前学生');
+  const lines = await afterSalesLines(db, order);
+  return {
+    summary: summaryOf(order, lines),
+    requests: await requestsOf(db, orderNo)
+  };
+}
+
+/** 本店看某一单的售后（别家店 404） */
+export async function merchantAfterSales(
+  db: Db, sess: MerchantSessionInfo, orderNo: string
+): Promise<AfterSalesView> {
+  const order = (await db.query(
+    `select * from orders where no = $1 and shop_id = $2`, [orderNo, sess.shopId]))[0];
+  if (!order) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于本店');
+  const lines = await afterSalesLines(db, order);
+  return { summary: summaryOf(order, lines), requests: await requestsOf(db, orderNo) };
+}
+
+/** 本店待处理与处理中的售后（接单台用） */
+export async function merchantAfterSalesInbox(db: Db, sess: MerchantSessionInfo) {
+  const rows = await db.query(
+    `select * from after_sales_requests
+      where shop_id = $1
+        and status in ('pending','processing','succeeded','failed','rejected')
+      order by created_at desc limit 50`, [sess.shopId]);
+  const out = [];
+  for (const r of rows) {
+    const order = (await db.query(`select * from orders where no = $1`, [r.order_no]))[0];
+    const all = await requestsOf(db, r.order_no);
+    out.push({
+      request: all.find(x => x.requestNo === r.request_no)!,
+      order: {
+        no: order.no,
+        status: order.status,
+        statusLabel: publicStatusLabel(order.status),
+        buildingName: order.building_name,
+        totalCents: Number(order.total_cents),
+        createdAt: new Date(order.created_at).toISOString()
+      }
+    });
+  }
+  return { shop: { id: sess.shopId, name: sess.shopName }, items: out };
+}
+
+/** 渠道结论落到部分退款上（不碰订单状态、不碰其它退款） */
+async function applyAsRefundResult(db: Db, requestId: number, res: RefundResult): Promise<string | null> {
+  if (res.kind === 'not_accepted') return null;
+
+  if (res.kind === 'unavailable') {
+    await db.query(
+      `update after_sales_refunds set evidence_issue = $2, updated_at = now()
+        where request_id = $1 and status = 'processing'`, [requestId, res.reason]);
+    return res.reason;
+  }
+
+  await db.query(
+    `update after_sales_refunds set evidence_issue = '', updated_at = now() where request_id = $1`,
+    [requestId]);
+
+  if (res.kind === 'succeeded') {
+    await db.query(
+      `update after_sales_refunds
+          set status = 'succeeded', gateway_ref = $2,
+              failure_code = null, failure_message = null, updated_at = now()
+        where request_id = $1 and status = 'processing'`, [requestId, res.gatewayRef]);
+    await db.query(
+      `update after_sales_requests set status = 'succeeded', updated_at = now()
+        where id = $1 and status = 'processing'`, [requestId]);
+    return null;
+  }
+  if (res.kind === 'failed') {
+    await db.query(
+      `update after_sales_refunds
+          set status = 'failed', failure_code = $2, failure_message = $3, updated_at = now()
+        where request_id = $1 and status = 'processing'`,
+      [requestId, res.code, res.message]);
+    await db.query(
+      `update after_sales_requests set status = 'failed', updated_at = now()
+        where id = $1 and status = 'processing'`, [requestId]);
+    return null;
+  }
+  await db.query(
+    `update after_sales_refunds set gateway_ref = $2, updated_at = now()
+      where request_id = $1 and status = 'processing'`, [requestId, res.gatewayRef]);
+  return null;
+}
+
+async function noteAsChannelCalls(db: Db, requestId: number, res: RefundResult) {
+  const n = (res as any).channelCalls;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return;
+  await db.query(
+    `update after_sales_refunds set gateway_calls = greatest(gateway_calls, $2), updated_at = now()
+      where request_id = $1`, [requestId, Math.floor(n)]);
+}
+
+/** 推进一笔部分退款：首次直发；重复则先查，只有可信台账说「没收到」才补发 */
+async function driveAsRefund(
+  db: Db, requestId: number, mode: 'first' | 'retry',
+  simulate: MockOutcome | undefined, gateway: RefundGateway
+): Promise<{ refund: AfterSalesRefundView | null; evidenceIssue: string | null }> {
+  const row = (await db.query(`${AS_REFUND_SQL} where ar.request_id = $1`, [requestId]))[0];
+  if (!row || row.status !== 'processing') {
+    return { refund: row ? toAsRefundView(row) : null, evidenceIssue: null };
+  }
+
+  const intent: RefundIntent = {
+    orderNo: row.order_no,
+    amountCents: Number(row.amount_cents),
+    refundToken: row.refund_no,
+    originTxnNo: row.origin_txn_no,
+    simulate
+  };
+
+  const record = async (res: RefundResult, counted: boolean) => {
+    if (counted && res.kind !== 'not_accepted' && res.kind !== 'unavailable' && !res.replayed) {
+      await db.query(
+        `update after_sales_refunds set gateway_calls = gateway_calls + 1, updated_at = now()
+          where request_id = $1`, [requestId]);
+    }
+    await noteAsChannelCalls(db, requestId, res);
+    const issue = await applyAsRefundResult(db, requestId, res);
+    return { refund: toAsRefundView((await db.query(
+      `${AS_REFUND_SQL} where ar.request_id = $1`, [requestId]))[0]), evidenceIssue: issue };
+  };
+
+  if (mode === 'first') {
+    return record(await gateway.refund(intent), true);
+  }
+
+  await db.query(
+    `update after_sales_refunds
+        set gateway_queries = gateway_queries + 1, reused_count = reused_count + 1, updated_at = now()
+      where request_id = $1`, [requestId]);
+
+  const seen = await gateway.queryRefund(intent);
+  if (seen.kind === 'unavailable') {
+    const issue = await applyAsRefundResult(db, requestId, seen);
+    return { refund: toAsRefundView((await db.query(
+      `${AS_REFUND_SQL} where ar.request_id = $1`, [requestId]))[0]), evidenceIssue: issue };
+  }
+  if (seen.kind !== 'not_accepted') {
+    await noteAsChannelCalls(db, requestId, seen);
+    const issue = await applyAsRefundResult(db, requestId, seen);
+    return { refund: toAsRefundView((await db.query(
+      `${AS_REFUND_SQL} where ar.request_id = $1`, [requestId]))[0]), evidenceIssue: issue };
+  }
+  return record(await gateway.refund(intent), true);
+}
+
+export interface AfterSalesDecisionResult {
+  request: AfterSalesRequestView;
+  changed: boolean;
+  evidenceIssue: string | null;
+}
+
+/** 商家同意或驳回。同意后立即发起部分退款；重复请求幂等，不会退第二笔。 */
+export async function decideAfterSales(
+  db: Db, sess: MerchantSessionInfo, requestNo: string,
+  decision: 'approve' | 'reject', gateway: RefundGateway = localMockRefundGateway
+): Promise<AfterSalesDecisionResult> {
+  const prep = await db.withTransaction(async (tx) => {
+    const row = (await tx.query(
+      `select r.* from after_sales_requests r
+         join orders o on o.no = r.order_no
+        where r.request_no = $1 and o.shop_id = $2
+        for update of r`, [requestNo, sess.shopId]))[0];
+    if (!row) throw notFound('AFTER_SALES_NOT_FOUND', '售后申请不存在，或者不属于本店');
+
+    if (decision === 'reject') {
+      if (row.status === 'rejected') {
+        return { id: row.id, orderNo: row.order_no, changed: false, action: 'reject' as const };
+      }
+      if (row.status !== 'pending') {
+        throw conflict('AFTER_SALES_NOT_PENDING', '这一笔售后已经处理过，不能驳回',
+          { status: row.status });
+      }
+      await tx.query(
+        `update after_sales_requests
+            set status = 'rejected', decided_by = $2, decided_name = $3, decided_at = now(), updated_at = now()
+          where id = $1`, [row.id, sess.id, sess.name]);
+      /* 驳回即释放占用 */
+      await tx.query(`delete from after_sales_units where request_id = $1`, [row.id]);
+      return { id: row.id, orderNo: row.order_no, changed: true, action: 'reject' as const };
+    }
+
+    if (row.status === 'pending') {
+      const txn = (await tx.query(
+        `select * from payment_transactions where order_no = $1`, [row.order_no]))[0];
+      if (!txn) throw conflict('ORDER_NOT_PAID', '这一单没有成功支付流水，无法退款', { orderNo: row.order_no });
+
+      await tx.query(
+        `update after_sales_requests
+            set status = 'processing', decided_by = $2, decided_name = $3, decided_at = now(), updated_at = now()
+          where id = $1`, [row.id, sess.id, sess.name]);
+
+      const seq = (await tx.query(`select nextval('after_sales_refund_seq')::int as n`))[0].n;
+      const refundNo = `ASR${beijingDate()}-${String(seq).padStart(4, '0')}`;
+      await tx.query(
+        `insert into after_sales_refunds
+           (refund_no, request_id, order_no, txn_id, amount_cents, status, gateway)
+         values ($1,$2,$3,$4,$5,'processing',$6)
+         on conflict (request_id) do nothing`,
+        [refundNo, row.id, row.order_no, txn.id, Number(row.amount_cents), gateway.name]);
+      return { id: row.id, orderNo: row.order_no, changed: true, action: 'approve' as const };
+    }
+
+    if (row.status === 'rejected') {
+      throw conflict('AFTER_SALES_NOT_PENDING', '这一笔售后已经驳回，不能再同意',
+        { status: row.status });
+    }
+
+    /* 已经同意过：只把当前退款状态读回去；仍是处理中就走查询（不再发一笔） */
+    return { id: row.id, orderNo: row.order_no, changed: false, action: 'approve' as const };
+  });
+
+  let evidenceIssue: string | null = null;
+  if (prep.action === 'approve') {
+    const current = (await db.query(
+      `select status from after_sales_refunds where request_id = $1`, [prep.id]))[0];
+    if (current && current.status === 'processing') {
+      const r = await driveAsRefund(db, prep.id, prep.changed ? 'first' : 'retry', undefined, gateway);
+      evidenceIssue = r.evidenceIssue;
+    }
+  }
+
+  const all = await requestsOf(db, prep.orderNo);
+  return {
+    request: all.find(x => x.requestNo === requestNo)!,
+    changed: prep.changed,
+    evidenceIssue
+  };
+}
+
 /* ---------------- 演示数据操作（仅供验收，不含权限体系） ---------------- */
 
 export async function setShopStatus(db: Db, shopId: string, status: string): Promise<{ id: string; status: ShopStatus }> {

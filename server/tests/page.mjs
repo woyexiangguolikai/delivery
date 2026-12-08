@@ -240,6 +240,8 @@ try {
   console.log('[setup] 从空库迁移 + 导入演示数据（' + DATA_TMP + '）');
   await runScript('src/migrate.ts');
   await runScript('src/seed.ts');
+  /* 售后退款验收要一笔能手算的固定订单（3 份 × 10 元、优惠 1 元、已送达） */
+  await runScript('tests/fixtures/after_sales_demo.ts');
   await startApi();
   await new Promise(r => staticServer.listen(0, '127.0.0.1', r));
   const WEB = `http://127.0.0.1:${staticServer.address().port}`;
@@ -2216,6 +2218,136 @@ try {
 
   check('17.34 第十七节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
+  /* ============ 十八、少餐售后：已送达订单的分次部分退款 ============
+   *
+   * 固定订单：3 份 × 10 元、整单优惠 1 元 → 商品实付 29 元。
+   * 三份分摊 9.67 / 9.67 / 9.66，分三次申请后退款合计恰好 29 元。
+   */
+  console.log('\n十八、少餐售后：学生申请、商家处理与分次退款');
+
+  const AS1 = 'SO20261208-9001';
+  const AS2 = 'SO20261208-9002';
+
+  async function asLineId(sid) {
+    return evalIn(sid, "(()=>{var e=document.querySelector('[id^=\"as-line-\"]');return e?e.id.replace('as-line-',''):''})()");
+  }
+  async function pickQty(sid, lineId, n) {
+    await evalIn(sid, `(()=>{var e=document.querySelector('#as-qty-${lineId}');` +
+      `e.value='${n}';e.dispatchEvent(new Event('input',{bubbles:true}));return 1})()`);
+  }
+  async function setReason(sid, text) {
+    await evalIn(sid, `(()=>{var e=document.querySelector('#as-reason');` +
+      `e.value=${JSON.stringify(text)};e.dispatchEvent(new Event('input',{bubbles:true}));return 1})()`);
+  }
+  const asMoney = (sid, id) => evalIn(sid, `(document.querySelector('#${id}')||{}).innerText || ''`);
+
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(AS1)}`);
+  await waitIn(sidA, "!!document.querySelector('#as-box')", 10000);
+  eq('18.1 已送达订单出现售后区，四项初始值正确',
+    ['¥29.00', '¥0.00', '¥0.00', '¥29.00'],
+    [await asMoney(sidA, 'as-item-paid'), await asMoney(sidA, 'as-refunded'),
+      await asMoney(sidA, 'as-occupied'), await asMoney(sidA, 'as-remaining')]);
+  eq('18.2 这一行显示还能退 3 份', '3',
+    await evalIn(sidA, "(document.querySelector('[id^=\"as-line-\"]')||{dataset:{}}).dataset.max || ''"));
+
+  const lineA = await asLineId(sidA);
+  await pickQty(sidA, lineA, 1);
+  await setReason(sidA, '只收到两份');
+  await clickIn(sidA, '#as-submit');
+  check('18.3 提交后出现「待商家审核」的申请',
+    await waitIn(sidA, "!!document.querySelector('#as-reqs .qrow[data-status=\"pending\"]')", 10000),
+    await evalIn(sidA, "(document.querySelector('#as-reqs')||{}).innerText || ''"));
+  eq('18.4 申请中的金额先占住额度：申请中 ¥9.67、可申请 ¥19.33',
+    ['¥9.67', '¥19.33'],
+    [await asMoney(sidA, 'as-occupied'), await asMoney(sidA, 'as-remaining')]);
+
+  /* 商家：独立会话的接单台里出现这笔售后 */
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#as-head')", 10000);
+  const cardAs1 = await evalIn(sidM,
+    `(()=>{var c=[...document.querySelectorAll('#as-head ~ article')].find(a=>a.innerText.includes(${JSON.stringify(AS1)}));return c?c.id:''})()`);
+  check('18.5 本店接单台能看到这笔售后', !!cardAs1, cardAs1);
+  await clickIn(sidM, `#${cardAs1} [id^="as-ok-"]`);
+  check('18.6 点「同意退款」后这笔变成已退款',
+    await waitIn(sidM, `document.querySelector('#${cardAs1}').dataset.status === 'succeeded'`, 10000),
+    await evalIn(sidM, `(document.querySelector('#${cardAs1}')||{}).dataset.status || ''`));
+
+  /* 学生：已退 9.67，可申请 19.33 */
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(AS1)}`);
+  await waitIn(sidA, "!!document.querySelector('#as-reqs')", 8000);
+  eq('18.7 学生看到已退 ¥9.67、可申请 ¥19.33',
+    ['¥9.67', '¥19.33'],
+    [await asMoney(sidA, 'as-refunded'), await asMoney(sidA, 'as-remaining')]);
+  eq('18.8 申请记录显示「已退款」', 'succeeded',
+    await evalIn(sidA, "(document.querySelector('#as-reqs .qrow')||{}).dataset.status || ''"));
+
+  /* 第二、三次 */
+  async function submitOnce(n, reason) {
+    const lid = await asLineId(sidA);
+    await pickQty(sidA, lid, 1);
+    await setReason(sidA, reason);
+    await clickIn(sidA, '#as-submit');
+    await waitIn(sidA, "!!document.querySelector('#as-reqs .qrow[data-status=\"pending\"]')", 10000);
+    await gotoIn(sidM, WEB + '/merchant.html');
+    await waitIn(sidM, "!!document.querySelector('#as-head')", 10000);
+    const card = await evalIn(sidM,
+      `(()=>{var c=[...document.querySelectorAll('#as-head ~ article')].find(a=>a.dataset.status==='pending');return c?c.id:''})()`);
+    if (!card) return false;
+    await clickIn(sidM, `#${card} [id^="as-ok-"]`);
+    await waitIn(sidM, `document.querySelector('#${card}').dataset.status === 'succeeded'`, 10000);
+    await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(AS1)}`);
+    await waitIn(sidA, "!!document.querySelector('#as-box')", 10000);
+    return true;
+  }
+
+  check('18.9 第二份提交并同意成功', await submitOnce(1, '第二份也少'));
+  eq('18.10 两笔之后已退 ¥19.34', '¥19.34', await asMoney(sidA, 'as-refunded'));
+  check('18.11 第三份提交并同意成功', await submitOnce(1, '第三份也少'));
+  eq('18.12 三笔合计恰好 ¥29.00、可申请 ¥0.00',
+    ['¥29.00', '¥0.00'],
+    [await asMoney(sidA, 'as-refunded'), await asMoney(sidA, 'as-remaining')]);
+  eq('18.13 三条申请都在，状态都是已退款', 3,
+    await evalIn(sidA, "document.querySelectorAll('#as-reqs .qrow[data-status=\"succeeded\"]').length"));
+  check('18.14 退完之后不再显示份数输入',
+    await evalIn(sidA, `!document.querySelector('#as-qty-${lineA}')`));
+  await shotIn(sidA, '49-after-sales-refunded.png');
+
+  /* 驳回：占用释放 */
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(AS2)}`);
+  await waitIn(sidA, "!!document.querySelector('#as-box')", 10000);
+  const lineB = await asLineId(sidA);
+  await pickQty(sidA, lineB, 1);
+  await setReason(sidA, '想试一下');
+  await clickIn(sidA, '#as-submit');
+  await waitIn(sidA, "!!document.querySelector('#as-reqs .qrow[data-status=\"pending\"]')", 10000);
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#as-head')", 10000);
+  /* 列表里可能还挂着别的已完成申请：等到「订单是 AS2 且仍是待审核」的那张卡再点 */
+  await waitIn(sidM,
+    `[...document.querySelectorAll('#as-head ~ article')].some(a => a.dataset.status === 'pending' && a.innerText.includes(${JSON.stringify(AS2)}))`,
+    10000);
+  const cardB = await evalIn(sidM,
+    `(()=>{var c=[...document.querySelectorAll('#as-head ~ article')].find(a=>a.dataset.status==='pending' && a.innerText.includes(${JSON.stringify(AS2)}));return c?c.id:''})()`);
+  await clickIn(sidM, `#${cardB} [id^="as-no-"]`);
+  check('18.15 商家驳回后状态变「已驳回」',
+    await waitIn(sidM, `document.querySelector('#${cardB}').dataset.status === 'rejected'`, 10000));
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(AS2)}`);
+  await waitIn(sidA, "!!document.querySelector('#as-box')", 10000);
+  eq('18.16 学生看到已驳回，占用释放（可申请回到 ¥29.00）',
+    ['rejected', '¥29.00'],
+    [await evalIn(sidA, "(document.querySelector('#as-reqs .qrow')||{}).dataset.status || ''"),
+      await asMoney(sidA, 'as-remaining')]);
+
+  /* 另一家店看不到这笔售后 */
+  await gotoIn(sidMai, WEB + '/merchant.html');
+  await waitIn(sidMai, "!!document.querySelector('#mq-head')", 10000);
+  check('18.17 别家店的接单台没有这笔售后',
+    await evalIn(sidMai, "!document.querySelector('#as-head')"));
+
+  check('18.18 第十八节跑完后无未捕获的页面异常',
+    pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
 
   /* ---------------- 汇总 ---------------- */
 

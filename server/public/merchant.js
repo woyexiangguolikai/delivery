@@ -22,6 +22,8 @@
     rejectNo: null,
     rejectReason: '',
     rejectBusy: false,
+    afterSales: null,
+    asBusy: false,
     error: null
   };
 
@@ -78,6 +80,9 @@
     if (S.phase !== 'ready') { S.phase = 'loading'; render(); }
     try {
       S.queue = await Api.call('/api/merchant/queue');
+      S.afterSales = await Api.call('/api/merchant/after-sales')
+        .then(function (r) { return r; })
+        .catch(function () { return { items: [] }; });
       S.error = null;
       S.phase = 'ready';
       /* 还没选分段，或选中的分段已经空了：落到第一个有单的分段 */
@@ -297,6 +302,67 @@
       '</article>';
   }
 
+  /* ---------------- 少餐售后 ----------------
+   * 只处理「已送达」订单的部分退款：同意就按申请金额发起一笔部分退款，
+   * 驳回则释放占用的份数。金额是学生提交时按下单快照算好的，商家只能同意或驳回。
+   */
+  async function decideAfterSales(requestNo, decision) {
+    if (S.asBusy) return;
+    S.asBusy = true;
+    render();
+    try {
+      var r = await Api.post('/api/merchant/after-sales/' + encodeURIComponent(requestNo) + '/' + decision, {});
+      var st = (r.request && r.request.status) || '';
+      if (decision === 'reject') UI.toast('已驳回，占用已释放');
+      else if (r.evidenceIssue) UI.toast('已同意；渠道记录待核实，退款处理中');
+      else UI.toast('已同意，退款状态：' + (((r.request || {}).refund || {}).statusLabel || st));
+    } catch (e) {
+      UI.toast(e.message || '处理没有完成');
+    } finally {
+      S.asBusy = false;
+      await load();
+    }
+  }
+
+  var AS_TAG = {
+    pending: { label: '待审核', cls: 'tag--signal' },
+    rejected: { label: '已驳回', cls: '' },
+    processing: { label: '退款处理中', cls: 'tag--warn' },
+    succeeded: { label: '已退款', cls: 'tag--jade' },
+    failed: { label: '退款失败', cls: 'tag--signal' }
+  };
+
+  function afterSalesHTML() {
+    var inbox = S.afterSales || { items: [] };
+    var list = inbox.items || [];
+    if (!list.length) return '';
+    return '<div class="sec-t" id="as-head"><h2>售后申请</h2><span>' + list.length + ' 笔</span></div>' +
+      list.map(function (row) {
+        var q = row.request, o = row.order;
+        var tag = AS_TAG[q.status] || { label: q.status, cls: '' };
+        var items = (q.items || []).map(function (i) {
+          return esc(i.name) + ' ×' + i.qty;
+        }).join('、');
+        return '<article class="mq" id="as-' + esc(q.requestNo) + '" data-status="' + esc(q.status) + '">' +
+          '<div class="top"><span class="no">' + esc(q.requestNo) + '</span>' +
+            '<span class="tag ' + tag.cls + '">' + esc(tag.label) + '</span>' +
+            '<span class="at">' + esc(dayClock(q.createdAt)) + '</span></div>' +
+          '<div class="items"><div class="li"><span class="n">' + esc(items) + '</span>' +
+            '<span class="q">' + money(q.amountCents) + '</span></div></div>' +
+          '<div class="note"><b>原因</b>' + esc(q.reason) +
+            '<br>订单 ' + esc(o.no) + ' · 送到 ' + esc(o.buildingName) + '</div>' +
+          '<div class="ft"><div class="sum">应退<b>' + money(q.amountCents) + '</b></div>' +
+            (q.status === 'pending'
+              ? '<button class="btn btn--sm btn--ghost" id="as-no-' + esc(q.requestNo) + '"' +
+                  (S.asBusy ? ' disabled' : '') + ' onclick="decideAfterSales(\'' + esc(q.requestNo) + '\',\'reject\')">驳回</button>' +
+                '<button class="btn btn--sm btn--signal" id="as-ok-' + esc(q.requestNo) + '"' +
+                  (S.asBusy ? ' disabled' : '') + ' onclick="decideAfterSales(\'' + esc(q.requestNo) + '\',\'approve\')">同意退款</button>'
+              : '<span class="small muted">' + esc((q.refund && q.refund.statusLabel) || tag.label) +
+                (q.refund && q.refund.evidenceIssue ? ' · 渠道记录待核实' : '') + '</span>') +
+          '</div></article>';
+      }).join('');
+  }
+
   /* 已拒单的单：不进四个在办分段，单列在下面。
      卡片上只写履约结果与退款结果两件事 —— 两者是独立的，
      不能因为「已拒单」就写成「已退款」。 */
@@ -415,6 +481,7 @@
         '拒单只对「已支付 · 待接单」的单开放：拒单后不再制作、不派骑手，' +
         '并按学生实付金额发起全额退款，退款结果单独显示。' +
         '本轮不做部分退款、真实汇付与商户分账。</p>' +
+      afterSalesHTML() +
       rejectedHTML();
   }
 
@@ -445,6 +512,7 @@
   g.onRejectReason = onReasonInput;
   g.submitReject = submitReject;
   g.retryRefund = retryRefund;
+  g.decideAfterSales = decideAfterSales;
   g.refreshQueue = refreshQueue;
 
   /* 切回标签页时刷新一次：手机上没有轮询，也不能靠一直开着的定时器 */

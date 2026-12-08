@@ -119,9 +119,9 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（738 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（344 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
-npm run test:concurrency       # 真并发（59 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记与拒单退款）
+npm test                       # 接口级集成测试（783 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（362 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm run test:concurrency       # 真并发（71 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记、拒单退款与售后部分退款）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -186,6 +186,10 @@ manager_sessions 站长会话（id / manager_id / 时间戳），站长身份的
 payroll_payouts  线下实付登记（rider_id / period / amount_cents / paid_at /
                  handler_id / handler_name / station_id / voucher_no / note）
                  voucher_no 唯一 → 同一张凭证只能登记一次
+after_sales_requests 售后申请（request_no / order_no / status / reason / amount_cents）
+after_sales_items    申请明细（line_id / qty / units / amount_cents）
+after_sales_units    份数占用（line_id + unit_index 主键，一份只能被一条申请占用）
+after_sales_refunds  部分退款（refund_no / request_id 唯一 / status / 渠道计数 / evidence_issue）
 refunds          退款（refund_no / order_no / txn_id / amount_cents / status /
                  gateway / gateway_calls / gateway_queries / requested_by）
                  order_no 唯一 → 一个订单最多一条退款；金额取原成功流水
@@ -781,6 +785,69 @@ curl -b /tmp/dsh-sid.txt http://127.0.0.1:5178/api/orders/SO20261207-0001/paymen
 | `ORDER_STATE_CONFLICT` | 409 | 并发下状态已被别人推进 |
 | `REFUND_NOT_FOUND` | 409 | 这一单没有退款记录，无从恢复 |
 
+## 少餐售后：已送达订单的部分退款
+
+与「接单前拒单」是两条独立链路：售后不改订单状态（仍是 `delivered`）、不动 `delivery_tasks`，
+所以骑手已经完成的那一段应付一分不减。一次售后可以退一件或多件商品的若干份，
+每个订单可以有多笔售后，与拒单那条「一单一退款」互不影响。
+
+### 金额：按快照分摊，不按现价重算
+
+```
+商品实付池 = 下单快照 subtotal_cents − discount_cents      （包装费、配送费不退）
+        ↓ 最大余数法，按 line_total_cents 占比
+每一行分到的实付
+        ↓ 同一个办法，按份均分
+每一份应退多少（余下的分给编号小的份）
+```
+
+验收用的固定订单：3 份 × 10 元 = 30 元，整单优惠 1 元 → 商品实付 29 元。
+分摊结果 **967 / 967 / 966 分**，分三次申请分别退 **¥9.67 / ¥9.67 / ¥9.66**，
+合计恰好 **¥29.00**。规则是稳定的：第 1、2 份多出的那一分固定给编号小的份，
+不看申请顺序、不看菜单现价（这道菜现价 26 元也不影响）。
+
+### 占用：按「份」记账，驳回才释放
+
+`after_sales_units` 以 `(line_id, unit_index)` 为主键，一份只能被一条申请占用。
+提交时先锁订单行，再算可用份数并占用最前面的空位：
+
+| 状态 | 占用额度 | 计入「已退」 |
+|---|---|---|
+| 待商家审核 `pending` | 是 | 否 |
+| 退款处理中 `processing` | 是 | 否 |
+| 已退款 `succeeded` | 否（已计入已退） | 是 |
+| 退款失败 `failed` | 是（钱没回来，仍需跟进） | 否 |
+| 已驳回 `rejected` | 否（占用行删除） | 否 |
+
+两个人同时抢最后一份：都先锁同一张订单行，一个成功、另一个 409 `AFTER_SALES_QTY_TAKEN`；
+数据库主键是最后一道防线。重复审批只推进一次（`changed:false`），不会退第二笔。
+
+### 接口
+
+| 接口 | 谁 | 说明 |
+|---|---|---|
+| `POST /api/orders/:no/after-sales` | 下单学生 | 选 `lineId` + 份数 + 原因；金额当场算好并冻结 |
+| `GET /api/orders/:no/after-sales` | 下单学生 | 四条口径：商品实付 / 已退 / 申请中 / 可申请 |
+| `GET /api/merchant/orders/:no/after-sales` | 本店商家 | 别家店 404 |
+| `GET /api/merchant/after-sales` | 本店商家 | 接单台的售后列表（含已驳回） |
+| `POST /api/merchant/after-sales/:requestNo/approve` | 本店商家 | 同意并立即发起部分退款（演示闸门） |
+| `POST /api/merchant/after-sales/:requestNo/reject` | 本店商家 | 驳回并释放占用 |
+
+### 退款与渠道证据
+
+部分退款复用 #28 的本地模拟渠道与同一套证据规则：退款号是 `ASR...`，
+台账里没有该号才允许补发，台账读不出或记录不完整一律 `processing` + `待核实`，
+学生端只有 `succeeded` 才显示「已退款」。`after_sales_refunds` 单独记账，
+与 `refunds`（整单退款）互不覆盖，原支付流水只读。
+
+| code | HTTP | 触发 |
+|---|---|---|
+| `AFTER_SALES_REASON_REQUIRED` / `BAD_REASON` | 400 | 没写原因 / 超过 200 字 |
+| `AFTER_SALES_NOT_DELIVERED` | 409 | 订单还不是已送达 |
+| `AFTER_SALES_QTY_TAKEN` | 409 | 这一行可退份数不够（含并发抢最后一份） |
+| `AFTER_SALES_NOT_PENDING` | 409 | 已处理过的申请再同意/驳回 |
+| `AFTER_SALES_ZERO_AMOUNT` | 409 | 分摊金额为 0 |
+
 ## 错误响应
 
 对外统一是 `{ "error": { "code": "...", "message": "...", "details": {...} } }`：
@@ -851,6 +918,7 @@ server/
   migrations/010_rider_employment.sql 骑手任职起止（全职月薪按在职期间出账）
   migrations/011_merchant_reject_refund.sql 商家拒单状态 / 事件原因 / 退款表
   migrations/012_refund_evidence.sql    退款证据状态（渠道证据不可用时标「待核实」）
+  migrations/013_after_sales.sql        售后申请 / 申请明细 / 份数占用 / 部分退款
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
   seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   seed/003_students.sql         两个本地测试学生
@@ -866,9 +934,9 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（738 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（344 项，CDP 真点击，多浏览器上下文）
-  tests/concurrency.pg.test.ts  真并发（59 项，独立 PostgreSQL 19 + 两条连接）
+  tests/integration.test.ts     接口级（783 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（362 项，CDP 真点击，多浏览器上下文）
+  tests/concurrency.pg.test.ts  真并发（71 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```

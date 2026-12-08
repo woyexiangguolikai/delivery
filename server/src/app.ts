@@ -460,6 +460,46 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     });
   }));
 
+  /* ---------------- 少餐售后（已送达订单的部分退款） ----------------
+   * 学生只对自己的单发起；商家只能处理本店的单（别家店 404）。
+   * 同意会真的发起一笔部分退款，所以挂在演示闸门后面。
+   */
+  app.post('/api/orders/:no/after-sales', wrap(async (req, res) => {
+    const sess = await requireSession(req);
+    const r = await repo.createAfterSales(db, sess.studentId, need(req.params.no, 'no'), {
+      items: Array.isArray(req.body?.items) ? req.body.items : [],
+      reason: typeof req.body?.reason === 'string' ? req.body.reason : ''
+    });
+    res.status(201).json(r);
+  }));
+
+  app.get('/api/orders/:no/after-sales', wrap(async (req, res) => {
+    const sess = await requireSession(req);
+    res.json(await repo.afterSalesForStudent(db, sess.studentId, need(req.params.no, 'no')));
+  }));
+
+  app.get('/api/merchant/after-sales', wrap(async (req, res) => {
+    const m = await requireMerchant(req);
+    res.json(await repo.merchantAfterSalesInbox(db, m));
+  }));
+
+  app.get('/api/merchant/orders/:no/after-sales', wrap(async (req, res) => {
+    const m = await requireMerchant(req);
+    res.json(await repo.merchantAfterSales(db, m, need(req.params.no, 'no')));
+  }));
+
+  app.post('/api/merchant/after-sales/:requestNo/approve', demoGate, wrap(async (req, res) => {
+    const m = await requireMerchant(req);
+    const r = await repo.decideAfterSales(db, m, need(req.params.requestNo, 'requestNo'), 'approve');
+    res.json({ request: r.request, changed: r.changed, evidenceIssue: r.evidenceIssue });
+  }));
+
+  app.post('/api/merchant/after-sales/:requestNo/reject', wrap(async (req, res) => {
+    const m = await requireMerchant(req);
+    const r = await repo.decideAfterSales(db, m, need(req.params.requestNo, 'requestNo'), 'reject');
+    res.json({ request: r.request, changed: r.changed });
+  }));
+
   /* ---------------- 骑手履约 ----------------
    * 身份来自 dsh_rid 对应的骑手会话；站点与校区由会话推到骑手再推到站点。
    * 请求里带 riderId / stationId 都不参与授权（入站时选的中转站除外，
