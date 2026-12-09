@@ -2345,7 +2345,48 @@ try {
   check('18.17 别家店的接单台没有这笔售后',
     await evalIn(sidMai, "!document.querySelector('#as-head')"));
 
-  check('18.18 第十八节跑完后无未捕获的页面异常',
+  /* 行 / 汇总 / 支付三处对齐（同一笔原收款聚合） */
+  const payAS1 = await fetchIn(sidA, `/api/orders/${AS1}/payments`);
+  eq('18.18 支付查询：原收款 ¥29.00、累计已退 ¥29.00、净收 ¥0.00',
+    { paid: 2900, refunded: 2900, net: 0 },
+    { paid: payAS1.body.payment.reconciliation.paidCents,
+      refunded: payAS1.body.payment.reconciliation.refundedCents,
+      net: payAS1.body.payment.reconciliation.netCents });
+
+  const as2 = await fetchIn(sidA, `/api/orders/${AS2}/after-sales`);
+  const payAS2 = await fetchIn(sidA, `/api/orders/${AS2}/payments`);
+  eq('18.19 驳回的那笔：支付口径仍是已退 0、净收 29 元',
+    { refunded: 0, net: 2900 },
+    { refunded: payAS2.body.payment.reconciliation.refundedCents,
+      net: payAS2.body.payment.reconciliation.netCents });
+
+  /* 非零包装费与配送费：商品全部退完，净收恰好留下这两项 */
+  const AS3 = 'SO20261208-9004';
+  const as3 = await fetchIn(sidA, `/api/orders/${AS3}/after-sales`);
+  const line3 = as3.body.summary.lines[0].lineId;
+  for (let i = 0; i < 3; i++) {
+    const made = await fetchIn(sidA, `/api/orders/${AS3}/after-sales`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: [{ lineId: line3, qty: 1 }], reason: '费用单少一份 ' + (i + 1) })
+    });
+    const reqNo = made.body.requests.slice(-1)[0].requestNo;
+    await fetchIn(sidM, `/api/merchant/after-sales/${reqNo}/approve`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+  }
+  await gotoIn(sidA, `${WEB}/order.html?no=${encodeURIComponent(AS3)}`);
+  await waitIn(sidA, "!!document.querySelector('#as-box')", 10000);
+  eq('18.20 费用单退完后页面：商品实付 ¥29.00、可申请 ¥0.00',
+    ['¥29.00', '¥0.00'],
+    [await asMoney(sidA, 'as-item-paid'), await asMoney(sidA, 'as-remaining')]);
+  const payAS3 = await fetchIn(sidA, `/api/orders/${AS3}/payments`);
+  eq('18.21 费用单净收恰好等于包装 ¥2.00 + 配送 ¥3.00',
+    { paid: 3400, refunded: 2900, net: 500 },
+    { paid: payAS3.body.payment.reconciliation.paidCents,
+      refunded: payAS3.body.payment.reconciliation.refundedCents,
+      net: payAS3.body.payment.reconciliation.netCents });
+
+  check('18.22 第十八节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
 

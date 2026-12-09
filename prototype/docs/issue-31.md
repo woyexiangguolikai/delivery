@@ -141,3 +141,84 @@ npm run test:page        # 362/362（新增第十八节 18 项）
 npm run test:concurrency # 71/71（新增第四组 J 12 项）
 npm run test:startup     # 57/57
 ```
+
+---
+
+## 九、修复 1：对账口径与退款终态（Codex 退回项）
+
+Codex 复验 `2539a31` 在临时库实测：商品退了 967 分，售后 `remainingCents=1933`，
+但**同一商品行 `refundableCents` 仍是 2900**，**支付查询 reconciliation 显示已退 0、净收 2900**；
+另外在「写退款结果」与「写申请状态」之间注入中断后，再审批会出现
+「退款记录 succeeded、申请仍 processing」。
+
+三处都是同一类问题：**同一笔原收款被三套口径各算一遍**，且终态分两步写。
+
+### 1. 行级可申请金额少减了已退部分
+
+```ts
+// 之前：只减占用
+refundableCents: units.reduce(...) - sumUnits(occupied)
+// 现在：减已退、再减占用
+refundableCents: alloc[idx] - sumUnits(refunded) - sumUnits(occupied)
+```
+
+`refundableQty` 早就是对的（`qty - refunded - occupied`），问题只在金额上。
+
+### 2. 支付对账没有聚合售后部分退款
+
+`paymentsOf` 原来只把 `refunds`（整单拒单退款）算进 `refundedCents`，
+售后走的 `after_sales_refunds` 完全没进对账。现在按同一订单聚合：
+
+```
+refundedCents = 整单退款(succeeded) + Σ 售后部分退款(succeeded)
+netCents      = 原收款 − refundedCents
+refundPending = 整单退款处理中 或 存在售后退款处理中
+```
+
+包装费与配送费不参与退款，所以它们自然留在净收里 —— 非零费用订单全退后
+`净收 = 包装费 + 配送费`，这正好可以当作一条独立的算术校验。
+
+### 3. 退款终态与申请终态两步写 → 一个事务
+
+原来的 `applyAsRefundResult` 先 `update after_sales_refunds`，再
+`update after_sales_requests`，中间崩溃就会留下「退款成功、申请处理中」。
+
+现在两步在同一个 `withTransaction` 里，并在两步之间留了一个**测试专用**的注入点
+（`setAfterSalesWriteHook`）：注入抛错后事务整体回滚，申请与退款都还在 `processing`，
+渠道那边已经受理过 —— 重启后再审批只会去查原退款号，不会退第二次。
+
+对**已经存在**的旧分歧记录，不靠人工修：`healAfterSalesState` 以退款行为准把申请状态对齐，
+读入口（学生视图、商家视图、商家售后列表）与审批入口都会先跑一次。
+重复执行无副作用，也不会产生第二次渠道受理。
+
+### 4. 修复后的实测
+
+| 场景 | 结果 |
+|---|---|
+| 第一份退成功后 | 行：剩余 2 份 / 可申请 1,933；汇总：967 / 0 / 1,933；支付：2,900 / 967 / 1,933 |
+| 三份全退完 | 行 0/0；汇总 2,900/0/0；支付 2,900/2,900/0 |
+| 非零费用单（3,400 = 商品 2,900 + 包装 200 + 配送 300） | 商品可申请 0，支付净收 **500** |
+| #28 整单拒单全退 | 收款 2,500 / 退款 2,500 / 净收 0（回归不变） |
+| 两步之间注入故障 | 请求 500，事务回滚，申请与退款都 `processing` |
+| 关闭并重开数据库与服务 | 仍是 `processing`（没有自动判成功） |
+| 重启后再审批 | 按原退款号查回 `succeeded`，渠道受理仍 1 次，金额从占用转入已退 |
+| 旧记录（退款 succeeded、申请 processing） | 读一次即对齐为 `succeeded`，渠道受理仍 1 次 |
+| 明确失败 | 申请与退款都 `failed`，失败码可追溯，仍占额度 |
+| 证据不可用 | 两者都 `processing`，带待核实代号 |
+
+### 5. 修复后测试
+
+```bash
+cd server
+npm run typecheck        # 0
+npm test                 # 803/803（新增第四十节 20 项）
+npm run test:page        # 366/366（第十八节扩到 22 项）
+npm run test:concurrency # 71/71
+npm run test:startup     # 57/57
+```
+
+### 6. 修复后仍保留的限制
+
+沿用第七节：只做整份退、包装费配送费不退、失败不自动重试且仍占额度、
+无售后时效与次数上限、无换货与补偿券、无自动审批、本地模拟退款、
+JSON 台账不保证多进程并发写。

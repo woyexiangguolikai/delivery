@@ -2288,15 +2288,25 @@ export async function refundOf(db: Db | Tx, orderNo: string): Promise<RefundView
   return row ? toRefundView(row) : null;
 }
 
-function reconciliationOf(txn: any, refund: RefundView | null): Reconciliation {
+/**
+ * 订单级对账：把「整单退款」与「少餐部分退款」按同一笔原收款聚合。
+ *
+ *   refundedCents  只算渠道确认成功的：整单退款 + 所有成功的售后部分退款
+ *   netCents       原收款 − 累计已退（包装费/配送费不退，自然留在净收里）
+ *   refundableCents 原收款 − 累计已退（整单全退的场景恒为 0）
+ */
+function reconciliationOf(
+  txn: any, refund: RefundView | null, afterSalesRefundedCents = 0, afterSalesPending = false
+): Reconciliation {
   const paidCents = txn ? Number(txn.amount_cents) : 0;
-  const refundedCents = refund && refund.status === 'succeeded' ? refund.amountCents : 0;
+  const full = refund && refund.status === 'succeeded' ? refund.amountCents : 0;
+  const refundedCents = full + afterSalesRefundedCents;
   return {
     paidCents,
     refundedCents,
     netCents: paidCents - refundedCents,
     refundableCents: paidCents - refundedCents,
-    refundPending: !!refund && refund.status === 'processing'
+    refundPending: (!!refund && refund.status === 'processing') || afterSalesPending
   };
 }
 
@@ -2314,6 +2324,11 @@ export async function paymentsOf(db: Db, studentId: string, orderNo: string): Pr
   const txns = await db.query(
     `select * from payment_transactions where order_no = $1`, [orderNo]);
   const refund = await refundOf(db, orderNo);
+  /* 部分退款要算进同一笔原收款的对账里，否则「已退」永远显示 0 */
+  const asAgg = (await db.query(
+    `select coalesce(sum(case when status = 'succeeded' then amount_cents else 0 end), 0)::int as refunded,
+            count(*) filter (where status = 'processing')::int as pending
+       from after_sales_refunds where order_no = $1`, [orderNo]))[0];
 
   return {
     orderNo: order.no,
@@ -2324,7 +2339,8 @@ export async function paymentsOf(db: Db, studentId: string, orderNo: string): Pr
     attempts: attempts.map(toAttemptView),
     transaction: txns[0] ? toTxnView(txns[0]) : null,
     refund,
-    reconciliation: reconciliationOf(txns[0], refund)
+    reconciliation: reconciliationOf(
+      txns[0], refund, Number(asAgg.refunded), Number(asAgg.pending) > 0)
   };
 }
 
@@ -3281,7 +3297,8 @@ async function afterSalesLines(db: Db | Tx, order: any): Promise<AfterSalesLineV
       refundableQty: qty - refunded.length - occupied.length,
       refundedCents: sumUnits(refunded),
       occupiedCents: sumUnits(occupied),
-      refundableCents: units.reduce((a, b) => a + b, 0) - sumUnits(occupied)
+      /* 可申请 = 这一行的商品实付 − 已退成 − 仍被占用（失败也占） */
+      refundableCents: alloc[idx] - sumUnits(refunded) - sumUnits(occupied)
     };
   });
 }
@@ -3426,6 +3443,7 @@ export async function createAfterSales(
 export async function afterSalesForStudent(
   db: Db, studentId: string, orderNo: string
 ): Promise<AfterSalesView> {
+  await healAfterSalesState(db, orderNo);
   const order = (await db.query(
     `select * from orders where no = $1 and student_id = $2`, [orderNo, studentId]))[0];
   if (!order) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于当前学生');
@@ -3440,6 +3458,7 @@ export async function afterSalesForStudent(
 export async function merchantAfterSales(
   db: Db, sess: MerchantSessionInfo, orderNo: string
 ): Promise<AfterSalesView> {
+  await healAfterSalesState(db, orderNo);
   const order = (await db.query(
     `select * from orders where no = $1 and shop_id = $2`, [orderNo, sess.shopId]))[0];
   if (!order) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于本店');
@@ -3449,6 +3468,7 @@ export async function merchantAfterSales(
 
 /** 本店待处理与处理中的售后（接单台用） */
 export async function merchantAfterSalesInbox(db: Db, sess: MerchantSessionInfo) {
+  await healAfterSalesState(db);
   const rows = await db.query(
     `select * from after_sales_requests
       where shop_id = $1
@@ -3474,6 +3494,15 @@ export async function merchantAfterSalesInbox(db: Db, sess: MerchantSessionInfo)
 }
 
 /** 渠道结论落到部分退款上（不碰订单状态、不碰其它退款） */
+/* 仅测试用：在「写退款结果」与「写申请状态」之间注入一次故障，
+   用来证明这两步在同一个事务里，不会出现「退款成功、申请还处理中」。 */
+export type AfterSalesWriteStage = 'refund' | 'request';
+let afterSalesWriteHook: ((stage: AfterSalesWriteStage) => void) | null = null;
+export function setAfterSalesWriteHook(fn: ((stage: AfterSalesWriteStage) => void) | null) {
+  afterSalesWriteHook = fn;
+}
+
+/** 渠道结论落到部分退款上：退款行与申请状态在同一个事务里改 */
 async function applyAsRefundResult(db: Db, requestId: number, res: RefundResult): Promise<string | null> {
   if (res.kind === 'not_accepted') return null;
 
@@ -3484,36 +3513,67 @@ async function applyAsRefundResult(db: Db, requestId: number, res: RefundResult)
     return res.reason;
   }
 
-  await db.query(
-    `update after_sales_refunds set evidence_issue = '', updated_at = now() where request_id = $1`,
-    [requestId]);
+  await db.withTransaction(async (tx) => {
+    await tx.query(
+      `update after_sales_refunds set evidence_issue = '', updated_at = now() where request_id = $1`,
+      [requestId]);
 
-  if (res.kind === 'succeeded') {
-    await db.query(
-      `update after_sales_refunds
-          set status = 'succeeded', gateway_ref = $2,
-              failure_code = null, failure_message = null, updated_at = now()
+    if (res.kind === 'succeeded') {
+      await tx.query(
+        `update after_sales_refunds
+            set status = 'succeeded', gateway_ref = $2,
+                failure_code = null, failure_message = null, updated_at = now()
+          where request_id = $1 and status = 'processing'`, [requestId, res.gatewayRef]);
+      afterSalesWriteHook?.('refund');
+      await tx.query(
+        `update after_sales_requests set status = 'succeeded', updated_at = now()
+          where id = $1 and status = 'processing'`, [requestId]);
+      afterSalesWriteHook?.('request');
+      return;
+    }
+
+    if (res.kind === 'failed') {
+      await tx.query(
+        `update after_sales_refunds
+            set status = 'failed', failure_code = $2, failure_message = $3, updated_at = now()
+          where request_id = $1 and status = 'processing'`,
+        [requestId, res.code, res.message]);
+      afterSalesWriteHook?.('refund');
+      await tx.query(
+        `update after_sales_requests set status = 'failed', updated_at = now()
+          where id = $1 and status = 'processing'`, [requestId]);
+      afterSalesWriteHook?.('request');
+      return;
+    }
+
+    await tx.query(
+      `update after_sales_refunds set gateway_ref = $2, updated_at = now()
         where request_id = $1 and status = 'processing'`, [requestId, res.gatewayRef]);
-    await db.query(
-      `update after_sales_requests set status = 'succeeded', updated_at = now()
-        where id = $1 and status = 'processing'`, [requestId]);
-    return null;
-  }
-  if (res.kind === 'failed') {
-    await db.query(
-      `update after_sales_refunds
-          set status = 'failed', failure_code = $2, failure_message = $3, updated_at = now()
-        where request_id = $1 and status = 'processing'`,
-      [requestId, res.code, res.message]);
-    await db.query(
-      `update after_sales_requests set status = 'failed', updated_at = now()
-        where id = $1 and status = 'processing'`, [requestId]);
-    return null;
-  }
-  await db.query(
-    `update after_sales_refunds set gateway_ref = $2, updated_at = now()
-      where request_id = $1 and status = 'processing'`, [requestId, res.gatewayRef]);
+  });
   return null;
+}
+
+/**
+ * 修复「退款已成功/失败、申请还停在处理中」的分歧记录。
+ *
+ * 这类记录是旧版本两步写、中途崩溃留下的：渠道结论已落、申请状态没跟上。
+ * 现在写入是一个事务，不会再产生新的分歧；但对已经存在的旧记录，
+ * 读写入口都先跑一次这个修复 —— 结果完全由退款行推导，重复执行无副作用。
+ */
+export async function healAfterSalesState(db: Db, orderNo?: string): Promise<number> {
+  const rows = await db.withTransaction(async (tx) => {
+    const sql = `
+      update after_sales_requests r
+         set status = ar.status, updated_at = now()
+        from after_sales_refunds ar
+       where ar.request_id = r.id
+         and r.status = 'processing'
+         and ar.status in ('succeeded', 'failed')
+         ${orderNo ? 'and r.order_no = $1' : ''}
+      returning r.id`;
+    return tx.query(sql, orderNo ? [orderNo] : []);
+  });
+  return rows.length;
 }
 
 async function noteAsChannelCalls(db: Db, requestId: number, res: RefundResult) {
@@ -3590,6 +3650,14 @@ export async function decideAfterSales(
   decision: 'approve' | 'reject', gateway: RefundGateway = localMockRefundGateway
 ): Promise<AfterSalesDecisionResult> {
   const prep = await db.withTransaction(async (tx) => {
+    /* 旧的「退款成功、申请还处理中」记录先按退款行对齐，再决定这次该做什么 */
+    await tx.query(
+      `update after_sales_requests r
+          set status = ar.status, updated_at = now()
+         from after_sales_refunds ar
+        where ar.request_id = r.id and r.request_no = $1
+          and r.status = 'processing' and ar.status in ('succeeded','failed')`, [requestNo]);
+
     const row = (await tx.query(
       `select r.* from after_sales_requests r
          join orders o on o.no = r.order_no

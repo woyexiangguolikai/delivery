@@ -119,8 +119,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（783 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（362 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm test                       # 接口级集成测试（803 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（366 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
 npm run test:concurrency       # 真并发（71 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记、拒单退款与售后部分退款）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
@@ -833,6 +833,28 @@ curl -b /tmp/dsh-sid.txt http://127.0.0.1:5178/api/orders/SO20261207-0001/paymen
 | `POST /api/merchant/after-sales/:requestNo/approve` | 本店商家 | 同意并立即发起部分退款（演示闸门） |
 | `POST /api/merchant/after-sales/:requestNo/reject` | 本店商家 | 驳回并释放占用 |
 
+### 三处口径必须对齐
+
+同一笔原收款有三个观察面，任何一处只算自己那部分都会出现「对不上」：
+
+| 观察面 | 字段 | 第一份退成功后（29 元订单） |
+|---|---|---|
+| 商品行 | `refundableQty` / `refundableCents` | 剩余 2 份 / 可申请 1,933 分 |
+| 售后汇总 | `refundedCents` / `occupiedCents` / `remainingCents` | 967 / 0 / 1,933 |
+| 支付对账 | `reconciliation.refundedCents` / `netCents` | 967 / 1,933 |
+
+支付对账把**整单退款与售后部分退款按同一笔原收款聚合**（只算渠道确认成功的）。
+包装费与配送费不参与退款，所以它们会自然留在净收里：
+一笔 3,400 分（商品 3,000 − 优惠 100 + 包装 200 + 配送 300）的订单，
+商品三份全部退完后 `净收 = 500 = 包装 200 + 配送 300`。
+
+### 终态原子性：退款行与申请状态同一个事务
+
+渠道确认成功后，「写退款结果」和「把申请改为 succeeded」在**同一个事务**里提交；
+中途失败两边都不落库，不会出现“退款成功、申请还处理中”。
+判断依据只有一条：**申请状态由退款行推导**，读入口与审批入口都会先跑一次对齐
+（`healAfterSalesState`），把旧版本留下的分歧记录修回来，不产生第二次渠道受理。
+
 ### 退款与渠道证据
 
 部分退款复用 #28 的本地模拟渠道与同一套证据规则：退款号是 `ASR...`，
@@ -934,8 +956,8 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（783 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（362 项，CDP 真点击，多浏览器上下文）
+  tests/integration.test.ts     接口级（803 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（366 项，CDP 真点击，多浏览器上下文）
   tests/concurrency.pg.test.ts  真并发（71 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图

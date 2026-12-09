@@ -12,10 +12,15 @@ export const AFTER_SALES_ORDER_NO = 'SO20261208-9001';
 export const AFTER_SALES_PERIOD = '2026-01';
 
 export async function seedAfterSalesDemo(
-  db: any, orderNo: string = AFTER_SALES_ORDER_NO, suffix = '9001'
+  db: any, orderNo: string = AFTER_SALES_ORDER_NO, suffix = '9001',
+  fees: { packingCents?: number; deliveryCents?: number } = {}
 ): Promise<string> {
   const no = orderNo;
   const txnNo = `PT20260115-${suffix}`;
+  /* 商品 3,000 − 优惠 100 = 2,900 的商品实付；包装费与配送费单独加总 */
+  const packing = fees.packingCents ?? 0;
+  const delivery = fees.deliveryCents ?? 0;
+  const total = 3000 + packing + delivery - 100;
   await db.query(`delete from after_sales_units where request_id in (select id from after_sales_requests where order_no = $1)`, [no]);
   await db.query(`delete from after_sales_items where request_id in (select id from after_sales_requests where order_no = $1)`, [no]);
   await db.query(`delete from after_sales_refunds where order_no = $1`, [no]);
@@ -33,9 +38,9 @@ export async function seedAfterSalesDemo(
         subtotal_cents, packing_cents, delivery_cents, discount_cents, total_cents,
         status, discount_rule_id, discount_rule_name, note, quote_snapshot, created_at)
      values ($1,$2,'stu-a','xh','星湖校区','xh-b7','7号楼','xh-xiang','湘里小炒',
-             3000, 0, 0, 100, 2900, 'delivered', 'p-manual-30-1', '满 30 减 1（验收快照）',
+             3000, $3, $4, 100, $5, 'delivered', 'p-manual-30-1', '满 30 减 1（验收快照）',
              '售后验收用', '{"fixture":"after-sales"}', '2026-01-15T11:40:00+08:00')`,
-    [no, 'fixture-after-sales-' + suffix]);
+    [no, 'fixture-after-sales-' + suffix, packing, delivery, total]);
 
   await db.query(
     `insert into order_items (order_id, dish_id, name, spec, qty, unit_price_cents, line_total_cents, sort)
@@ -44,12 +49,12 @@ export async function seedAfterSalesDemo(
 
   const att = (await db.query(
     `insert into payment_attempts (order_no, student_id, client_token, status, amount_cents, gateway, gateway_ref)
-     values ($1,'stu-a',$2,'succeeded',2900,'local-mock',$3)
-     returning id`, [no, 'fixture-after-sales-' + suffix, 'mock-fixture-' + suffix]))[0];
+     values ($1,'stu-a',$2,'succeeded',$4,'local-mock',$3)
+     returning id`, [no, 'fixture-after-sales-' + suffix, 'mock-fixture-' + suffix, total]))[0];
   await db.query(
     `insert into payment_transactions (txn_no, order_no, student_id, amount_cents, attempt_id, gateway, created_at)
-     values ($3,$1,'stu-a',2900,$2,'local-mock','2026-01-15T11:41:00+08:00')`,
-    [no, att.id, txnNo]);
+     values ($3,$1,'stu-a',$4,$2,'local-mock','2026-01-15T11:41:00+08:00')`,
+    [no, att.id, txnNo, total]);
 
   const task = (await db.query(
     `insert into delivery_tasks
@@ -77,7 +82,8 @@ if (process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('fixtures/af
   const nos = [
     await seedAfterSalesDemo(db, 'SO20261208-9001', '9001'),
     await seedAfterSalesDemo(db, 'SO20261208-9002', '9002'),
-    await seedAfterSalesDemo(db, 'SO20261208-9003', '9003')
+    await seedAfterSalesDemo(db, 'SO20261208-9003', '9003'),
+    await seedAfterSalesDemo(db, 'SO20261208-9004', '9004', { packingCents: 200, deliveryCents: 300 })
   ];
   console.log('[fixture] 售后验收订单 ' + nos.join(', '));
   await db.close();

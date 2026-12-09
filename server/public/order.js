@@ -377,7 +377,9 @@
             var cur = Math.min(picked[l.lineId] || 0, max);
             return '<div class="as-line" id="as-line-' + l.lineId + '" data-max="' + max + '">' +
               '<div class="g"><b>' + esc(l.name) + '</b>' +
-                '<div class="sp">下单单价 ' + money(l.unitPriceCents) + '/份 · 还能退 ' + max + ' 份</div></div>' +
+                '<div class="sp" id="as-line-meta-' + l.lineId + '" data-left="' + max + '"' +
+                  ' data-refundable="' + l.refundableCents + '">下单单价 ' + money(l.unitPriceCents) +
+                  '/份 · 剩余 ' + max + ' 份 · 可申请 ' + money(l.refundableCents) + '</div></div>' +
               '<input class="as-qty" id="as-qty-' + l.lineId + '" type="number" min="0" max="' + max + '"' +
                 ' value="' + cur + '" oninput="onAfterSalesQty(' + l.lineId + ', this.value)">' +
             '</div>';
