@@ -2389,6 +2389,34 @@ try {
   check('18.22 第十八节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
+  /* ============ 十九、历史校正只发生在授权范围内 ============
+   * 越权访问在页面上必须表现为「看不到」，而不是顺手把别人的记录修好。
+   */
+  console.log('\n十九、历史售后校正的授权边界（页面）');
+
+  const beforeForeign = await fetchIn(sidA, `/api/orders/${AS1}/after-sales`);
+  const foreignState = JSON.stringify(beforeForeign.body.requests.map((r) => [r.requestNo, r.status]));
+
+  await gotoIn(sidB, `${WEB}/order.html?no=${encodeURIComponent(AS1)}`);
+  check('19.1 别的学生打开 A 的订单只看到「看不到这个订单」',
+    await waitIn(sidB, "!!document.querySelector('#order-not-found')", 10000)
+    && (await evalIn(sidB, "document.body.innerText")).includes('看不到'),
+    await evalIn(sidB, "(document.body.innerText||'').slice(0,80)"));
+
+  await gotoIn(sidMai, `${WEB}/merchant.html`);
+  await waitIn(sidMai, "!!document.querySelector('#mq-head')", 10000);
+  check('19.2 别家店的接单台没有 A 店的售后',
+    await evalIn(sidMai, "!document.querySelector('#as-head')"));
+  eq('19.3 别家店读 A 的售后接口是 404', 404,
+    (await fetchIn(sidMai, `/api/merchant/orders/${AS1}/after-sales`)).status);
+
+  const afterForeign = await fetchIn(sidA, `/api/orders/${AS1}/after-sales`);
+  eq('19.4 越权访问前后，A 的售后状态完全一致', foreignState,
+    JSON.stringify(afterForeign.body.requests.map((r) => [r.requestNo, r.status])));
+
+  check('19.5 第十九节跑完后无未捕获的页面异常',
+    pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
 
   /* ---------------- 汇总 ---------------- */
 

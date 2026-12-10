@@ -3443,10 +3443,11 @@ export async function createAfterSales(
 export async function afterSalesForStudent(
   db: Db, studentId: string, orderNo: string
 ): Promise<AfterSalesView> {
-  await healAfterSalesState(db, orderNo);
+  /* 授权先于写入：不属于这个学生的单，连校正都不做，直接 404 */
   const order = (await db.query(
     `select * from orders where no = $1 and student_id = $2`, [orderNo, studentId]))[0];
   if (!order) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于当前学生');
+  await healAfterSalesState(db, { orderNo });
   const lines = await afterSalesLines(db, order);
   return {
     summary: summaryOf(order, lines),
@@ -3458,17 +3459,18 @@ export async function afterSalesForStudent(
 export async function merchantAfterSales(
   db: Db, sess: MerchantSessionInfo, orderNo: string
 ): Promise<AfterSalesView> {
-  await healAfterSalesState(db, orderNo);
   const order = (await db.query(
     `select * from orders where no = $1 and shop_id = $2`, [orderNo, sess.shopId]))[0];
   if (!order) throw notFound('ORDER_NOT_FOUND', '订单不存在，或者不属于本店');
+  await healAfterSalesState(db, { orderNo, shopId: sess.shopId });
   const lines = await afterSalesLines(db, order);
   return { summary: summaryOf(order, lines), requests: await requestsOf(db, orderNo) };
 }
 
 /** 本店待处理与处理中的售后（接单台用） */
 export async function merchantAfterSalesInbox(db: Db, sess: MerchantSessionInfo) {
-  await healAfterSalesState(db);
+  /* 列表的校正范围就是这家店 —— 别家店的旧记录不允许被这里的任何一次访问改到 */
+  await healAfterSalesState(db, { shopId: sess.shopId });
   const rows = await db.query(
     `select * from after_sales_requests
       where shop_id = $1
@@ -3556,23 +3558,43 @@ async function applyAsRefundResult(db: Db, requestId: number, res: RefundResult)
 /**
  * 修复「退款已成功/失败、申请还停在处理中」的分歧记录。
  *
- * 这类记录是旧版本两步写、中途崩溃留下的：渠道结论已落、申请状态没跟上。
- * 现在写入是一个事务，不会再产生新的分歧；但对已经存在的旧记录，
- * 读写入口都先跑一次这个修复 —— 结果完全由退款行推导，重复执行无副作用。
+ * 这是**写操作**，必须与调用方已通过授权的那一次读取同域：
+ *   · 学生看自己的单 → 只能修这一张单（orderNo）
+ *   · 商家看本店的单 → 只能修这一张单（orderNo，且已确认属于本店）
+ *   · 商家看售后列表 → 只能修本店的单（shopId）
+ *   · 审批重试 → 只能修本店这一条申请（requestNo + shopId）
+ *
+ * 因此这里**不接受「什么都不传」**：没有明确范围时一行都不改。
+ * 否则一个越权请求在返回 404 之前就把别人家的数据修正了 —— 状态看起来没差，
+ * 但更新时间与渠道计数会被改，属于越权写入。
  */
-export async function healAfterSalesState(db: Db, orderNo?: string): Promise<number> {
-  const rows = await db.withTransaction(async (tx) => {
-    const sql = `
-      update after_sales_requests r
-         set status = ar.status, updated_at = now()
-        from after_sales_refunds ar
-       where ar.request_id = r.id
-         and r.status = 'processing'
-         and ar.status in ('succeeded', 'failed')
-         ${orderNo ? 'and r.order_no = $1' : ''}
-      returning r.id`;
-    return tx.query(sql, orderNo ? [orderNo] : []);
-  });
+export async function healAfterSalesState(
+  db: Db, scope: { orderNo?: string; shopId?: string; requestNo?: string }
+): Promise<number> {
+  const { orderNo, shopId, requestNo } = scope || {};
+  const where: string[] = [
+    `ar.request_id = r.id`,
+    `r.status = 'processing'`,
+    `ar.status in ('succeeded','failed')`
+  ];
+  const params: any[] = [];
+
+  if (orderNo) { params.push(orderNo); where.push(`r.order_no = $${params.length}`); }
+  if (shopId) {
+    params.push(shopId);
+    where.push(`exists (select 1 from orders o where o.no = r.order_no and o.shop_id = $${params.length})`);
+  }
+  if (requestNo) { params.push(requestNo); where.push(`r.request_no = $${params.length}`); }
+
+  /* 没有任何限定条件就什么都不做：修复必须落在已授权的范围内 */
+  if (!orderNo && !shopId && !requestNo) return 0;
+
+  const rows = await db.withTransaction(async (tx) => tx.query(
+    `update after_sales_requests r
+        set status = ar.status, updated_at = now()
+       from after_sales_refunds ar
+      where ${where.join(' and ')}
+     returning r.id`, params));
   return rows.length;
 }
 
@@ -3610,8 +3632,10 @@ async function driveAsRefund(
     }
     await noteAsChannelCalls(db, requestId, res);
     const issue = await applyAsRefundResult(db, requestId, res);
-    return { refund: toAsRefundView((await db.query(
-      `${AS_REFUND_SQL} where ar.request_id = $1`, [requestId]))[0]), evidenceIssue: issue };
+    return {
+      refund: toAsRefundView((await db.query(`${AS_REFUND_SQL} where ar.request_id = $1`, [requestId]))[0]),
+      evidenceIssue: issue
+    };
   };
 
   if (mode === 'first') {
@@ -3626,14 +3650,18 @@ async function driveAsRefund(
   const seen = await gateway.queryRefund(intent);
   if (seen.kind === 'unavailable') {
     const issue = await applyAsRefundResult(db, requestId, seen);
-    return { refund: toAsRefundView((await db.query(
-      `${AS_REFUND_SQL} where ar.request_id = $1`, [requestId]))[0]), evidenceIssue: issue };
+    return {
+      refund: toAsRefundView((await db.query(`${AS_REFUND_SQL} where ar.request_id = $1`, [requestId]))[0]),
+      evidenceIssue: issue
+    };
   }
   if (seen.kind !== 'not_accepted') {
     await noteAsChannelCalls(db, requestId, seen);
     const issue = await applyAsRefundResult(db, requestId, seen);
-    return { refund: toAsRefundView((await db.query(
-      `${AS_REFUND_SQL} where ar.request_id = $1`, [requestId]))[0]), evidenceIssue: issue };
+    return {
+      refund: toAsRefundView((await db.query(`${AS_REFUND_SQL} where ar.request_id = $1`, [requestId]))[0]),
+      evidenceIssue: issue
+    };
   }
   return record(await gateway.refund(intent), true);
 }
@@ -3656,7 +3684,9 @@ export async function decideAfterSales(
           set status = ar.status, updated_at = now()
          from after_sales_refunds ar
         where ar.request_id = r.id and r.request_no = $1
-          and r.status = 'processing' and ar.status in ('succeeded','failed')`, [requestNo]);
+          and r.status = 'processing' and ar.status in ('succeeded','failed')
+          and exists (select 1 from orders o where o.no = r.order_no and o.shop_id = $2)`,
+      [requestNo, sess.shopId]);
 
     const row = (await tx.query(
       `select r.* from after_sales_requests r
