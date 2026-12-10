@@ -1,7 +1,8 @@
 # Issue #36 交付说明：学生在商家接单前取消与按原实付模拟退款
 
 分支 `feat/issue-36-student-cancel`，基线 `331c896`（集成分支
-`fix/issue-5-rider-segments-payroll`）。PR base 为集成分支，**保持开放供独立验收**。
+`fix/issue-5-rider-segments-payroll`）。
+PR [#37](https://github.com/woyexiangguolikai/delivery/pull/37)，base 为集成分支，**保持开放供独立验收**。
 
 本轮只处理一种订单：**学生本人的、已支付成功、商家还没接单**（`pending_acceptance`）。
 商家接单之后就进入制作，那条路属于售后（#31），退款口径也不是全额。
