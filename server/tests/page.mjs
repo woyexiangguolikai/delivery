@@ -242,6 +242,8 @@ try {
   await runScript('src/seed.ts');
   /* 售后退款验收要一笔能手算的固定订单（3 份 × 10 元、优惠 1 元、已送达） */
   await runScript('tests/fixtures/after_sales_demo.ts');
+  /* 日终对账要两天、两站、七个资金动作的固定数据（见 fixtures/daily_close_demo.ts） */
+  await runScript('tests/fixtures/daily_close_demo.ts');
   await startApi();
   await new Promise(r => staticServer.listen(0, '127.0.0.1', r));
   const WEB = `http://127.0.0.1:${staticServer.address().port}`;
@@ -2415,6 +2417,135 @@ try {
     JSON.stringify(afterForeign.body.requests.map((r) => [r.requestNo, r.status])));
 
   check('19.5 第十九节跑完后无未捕获的页面异常',
+    pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
+
+  /* ============ 二十、站长日终对账：两天、两站、负净收 ============
+   *
+   * 数据来自 fixtures/daily_close_demo.ts：
+   *   第一天 12-01：收款 34.00
+   *   第二天 12-02：收款 25.00、整单退款 25.00、部分退款 9.67、净收 −9.67
+   * 页面只负责把这些数字照实显示出来，并且能点回每一笔流水。
+   */
+  console.log('\n二十、站长日终对账：北京时间归日、负净收与站点隔离');
+
+  const DCD1 = '2026-12-01';
+  const DCD2 = '2026-12-02';
+  const sidDC = await newContextPage(WEB + '/daily-close.html');
+  const sidDCz2 = await newContextPage(WEB + '/daily-close.html');
+  const sidDCstu = await newContextPage(WEB + '/daily-close.html');
+
+  async function managerSessionIn(sid, managerId) {
+    return await evalIn(sid, `fetch(${JSON.stringify(API_BASE)}+'/api/manager/session',{method:'POST',`
+      + `credentials:'include',headers:{'Content-Type':'application/json'},`
+      + `body:JSON.stringify({managerId:${JSON.stringify(managerId)}})}).then(x=>x.status)`);
+  }
+  eq('20.1 建立东门站站长会话', 201, await managerSessionIn(sidDC, 'mgr-z1'));
+  eq('20.2 建立南门站站长会话', 201, await managerSessionIn(sidDCz2, 'mgr-z2'));
+  await evalIn(sidDCstu, `fetch(${JSON.stringify(API_BASE)}+'/api/session',{method:'POST',`
+    + `credentials:'include',headers:{'Content-Type':'application/json'},`
+    + `body:JSON.stringify({studentId:'stu-a'})}).then(x=>x.status)`);
+
+  await gotoIn(sidDC, WEB + '/daily-close.html');
+  await waitIn(sidDC, "!!document.querySelector('#dc-totals')", 10000);
+
+  /* 前后一天的按钮：先用真点击验一次，再把日期直接设到验收那两天 */
+  const todayLabel = await evalIn(sidDC, "document.querySelector('#dc-date-label').textContent");
+  await clickIn(sidDC, '#dc-prev');
+  await waitIn(sidDC, `document.querySelector('#dc-date-label').textContent !== ${JSON.stringify(todayLabel)}`, 8000);
+  check('20.3 「前一天」按钮真的换了一天',
+    (await evalIn(sidDC, "document.querySelector('#dc-date-label').textContent")) !== todayLabel,
+    await evalIn(sidDC, "document.querySelector('#dc-date-label').textContent"));
+
+  async function showDay(sid, day) {
+    await evalIn(sid, `(()=>{const i=document.querySelector('#dc-date');i.value=${JSON.stringify(day)};`
+      + `i.dispatchEvent(new Event('change',{bubbles:true}));return i.value})()`);
+    await waitIn(sid, `document.querySelector('#dc-date-label').textContent === ${JSON.stringify(day)}`, 8000);
+    await waitIn(sid, `!!document.querySelector('#dc-totals')`, 8000);
+  }
+
+  async function totalsOf(sid) {
+    return await evalIn(sid, `(()=>{const e=document.querySelector('#dc-totals');if(!e)return null;`
+      + `return {date:e.dataset.date,received:Number(e.dataset.received),full:Number(e.dataset.full),`
+      + `partial:Number(e.dataset.partial),net:Number(e.dataset.net),`
+      + `netText:(document.querySelector('#dc-net b')||{}).textContent,`
+      + `neg:!!document.querySelector('#dc-net.neg')}})()`);
+  }
+
+  await showDay(sidDC, DCD1);
+  const day1 = await totalsOf(sidDC);
+  eq('20.4 第一天页面上：收款 34.00、整单退款 0、部分退款 0、净收 34.00', {
+    received: 3400, full: 0, partial: 0, net: 3400, netText: '¥34.00', neg: false
+  }, {
+    received: day1.received, full: day1.full, partial: day1.partial,
+    net: day1.net, netText: day1.netText, neg: day1.neg
+  });
+  eq('20.5 第一天的收款行能点回订单号与流水号', true,
+    await evalIn(sidDC, `(()=>{const r=document.querySelector('#dc-received-sec .dc-row');`
+      + `return !!r && r.dataset.no==='SO20261201-7001' && r.textContent.includes('PT20261201-7001')})()`));
+  eq('20.6 第一天没有这笔跨日退款（退款只归第二天）', 0,
+    Number(await evalIn(sidDC, "document.querySelectorAll('#dc-partial-sec .dc-row').length")));
+  await shotIn(sidDC, '50-daily-close-day1.png');
+
+  await showDay(sidDC, DCD2);
+  const day2 = await totalsOf(sidDC);
+  eq('20.7 第二天页面上：收款 25.00、整单退款 25.00、部分退款 9.67', {
+    received: 2500, full: 2500, partial: 967
+  }, { received: day2.received, full: day2.full, partial: day2.partial });
+  eq('20.8 第二天净收显示为 −¥9.67（负号保留，不截零）',
+    { net: -967, text: '-¥9.67', neg: true },
+    { net: day2.net, text: day2.netText, neg: day2.neg });
+  check('20.9 跨日退款显示在第二天的部分退款里，时间 00:05',
+    await evalIn(sidDC, `(()=>{const r=document.querySelector('#dc-partial-sec .dc-row');`
+      + `return !!r && r.dataset.ref==='RF20261202-7001' && r.textContent.includes('00:05')})()`));
+  await shotIn(sidDC, '51-daily-close-day2-negative.png');
+
+  /* 点一行 → 这一单的全部资金动作 */
+  await clickIn(sidDC, '#dc-partial-sec .dc-row');
+  await waitIn(sidDC, "!!document.querySelector('#dc-detail')", 8000);
+  const detailText = await evalIn(sidDC, "document.querySelector('#dc-detail').innerText");
+  check('20.10 点开的部分退款能看到原收款与退款两笔流水',
+    detailText.includes('PT20261201-7001') && detailText.includes('RF20261202-7001'), detailText.slice(0, 200));
+  check('20.11 明细里的时间都是北京时间（收款 23:58 / 退款 00:05）',
+    detailText.includes('12-01 23:58') && detailText.includes('12-02 00:05'), detailText.slice(0, 240));
+  await sleep(300);
+  await shotIn(sidDC, '52-daily-close-detail.png');
+
+  /* 不计入净收 */
+  /* 这一页的库里还有前面章节留下的退款单，所以不数「一共几笔」，
+     只认这四笔验收单据各自的状态 —— 数量随别的用例变化，状态不会。 */
+  const openRows = await evalIn(sidDC,
+    "Array.from(document.querySelectorAll('#dc-open-sec .dc-row')).map(r=>({ref:r.dataset.ref,status:r.dataset.status}))");
+  const openStatus = {};
+  for (const r of openRows) openStatus[r.ref] = r.status;
+  eq('20.12 处理中 / 失败 / 缺成功时间 / 证据待核实 四笔都在未计入净收里',
+    { d: 'processing', e: 'failed', f: 'succeeded', g: 'succeeded' },
+    { d: openStatus['RF20261202-7004'], e: openStatus['RF20261202-7005'],
+      f: openStatus['RF20261120-7006'], g: openStatus['RF20261202-7007'] });
+  check('20.13 已成功且有成功时间的退款不会出现在「未计入净收」里',
+    !openStatus['RF20261202-7001'] && !openStatus['RF20261202-7002'], JSON.stringify(openStatus));
+  check('20.14 处理中那笔写清了「不会提前扣减」',
+    (await evalIn(sidDC, "document.querySelector('#dc-open-sec').innerText")).includes('渠道还没确认成功'));
+
+  /* 站点隔离 */
+  await gotoIn(sidDCz2, WEB + '/daily-close.html');
+  await waitIn(sidDCz2, "!!document.querySelector('#dc-totals')", 10000);
+  await showDay(sidDCz2, DCD2);
+  const z2 = await totalsOf(sidDCz2);
+  eq('20.15 南门站只看到自己那笔 18.00', { received: 1800, full: 0, partial: 0 },
+    { received: z2.received, full: z2.full, partial: z2.partial });
+  check('20.16 东门站的订单号在南门站页面上根本不出现',
+    !(await evalIn(sidDCz2, 'document.body.innerText')).includes('SO20261201-7001'));
+  await shotIn(sidDCz2, '53-daily-close-other-station.png');
+
+  /* 学生打不开站长日报 */
+  await gotoIn(sidDCstu, WEB + '/daily-close.html');
+  await sleep(600);
+  check('20.17 学生打开日报页看不到任何金额',
+    !(await evalIn(sidDCstu, "!!document.querySelector('#dc-totals')")),
+    await evalIn(sidDCstu, '(document.body.innerText||"").slice(0,120)'));
+
+  check('20.18 第二十节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
 
