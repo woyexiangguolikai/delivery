@@ -759,6 +759,85 @@ try {
       Number((await dbMain.query(
         `select amount_cents from after_sales_refunds where order_no = $1`, [AS_NO]))[0].amount_cents));
   }
+  /* ================= 第五组：学生取消与商家接单（Issue #36） =================
+   *
+   * 与 #28 的 D/E/F 同一套办法：外部连接先锁订单行，两条连接同时阻塞在同一把锁上，
+   * 释放后才有先后 —— 这正是「学生点取消」和「商家点接单」撞在一起的交错。
+   *
+   * 要证的是：状态只有一个推进生效；成功退款只受理一笔；原收款一分不变。
+   */
+  {
+    /* K：学生取消 vs 商家接单 */
+    const noK = await paidOrder();
+    const cgK = counting();
+    const { waiters: waitK, ra: raK, rb: rbK } = await raceOnOrder(noK,
+      async () => settle(repo.cancelOrder(dbA, 'stu-a', noK, { reason: '学生点取消' }, cgK.gateway)),
+      async () => settle(repo.merchantTransition(dbB, staffB, noK, 'accept')));
+
+    check('K1 两条连接确实同时在等同一把订单行锁', waitK >= 2, '实测同时等锁的后端数 ' + waitK);
+    eq('K2 取消与接单只有一个成功', 1, [raK, rbK].filter(x => x.ok).length);
+    const loserK = [raK, rbK].find(x => !x.ok);
+    /* 谁先抢到锁决定落败方报什么码：
+       接单先赢 → 取消方读到 preparing → ORDER_NOT_CANCELLABLE；
+       取消先赢 → 接单方读到 cancelled → ORDER_STATE_CONFLICT。
+       两者都是 409 的明确拒绝，不是静默成功。 */
+    check('K3 落败方是明确冲突（409 + 可分支的错误码）',
+      !!loserK && loserK.status === 409 &&
+      ['ORDER_NOT_CANCELLABLE', 'ORDER_STATE_CONFLICT'].includes(String(loserK.code)),
+      JSON.stringify({ status: loserK && loserK.status, code: loserK && loserK.code }));
+
+    const rowK = (await dbMain.query(`select status from orders where no = $1`, [noK]))[0];
+    check('K4 订单最终只有确定的一种状态', ['preparing', 'cancelled'].includes(rowK.status), rowK.status);
+    const refundsK = Number((await dbMain.query(
+      `select count(*)::int as n from refunds where order_no = $1`, [noK]))[0].n);
+    eq('K5 取消生效才有一条退款、接单生效没有', rowK.status === 'cancelled' ? 1 : 0, refundsK);
+    eq('K6 渠道发起退款的次数与结果一致', rowK.status === 'cancelled' ? 1 : 0, cgK.calls.refund);
+    eq('K7 两种结果都不产生配送任务（接单也不出餐）', 0, Number((await dbMain.query(
+      `select count(*)::int as n from delivery_tasks where order_no = $1`, [noK]))[0].n));
+    eq('K8 取消事件与订单终态一致', rowK.status === 'cancelled' ? 1 : 0, Number((await dbMain.query(
+      `select count(*)::int as n from order_events where order_no = $1 and event = 'cancelled'`, [noK]))[0].n));
+    /* 原收款流水一条不动：并发下也没有被改写或新增 */
+    eq('K9 原收款流水仍是一条、金额没变', { rows: 1, amount: 2500 },
+      await (async () => {
+        const r = (await dbMain.query(
+          `select count(*)::int as n, coalesce(max(amount_cents),0)::int as a
+             from payment_transactions where order_no = $1`, [noK]))[0];
+        return { rows: Number(r.n), amount: Number(r.a) };
+      })());
+
+    /* L：同一订单并发取消 */
+    const noL = await paidOrder();
+    const cgL = counting();
+    const { waiters: waitL, ra: raL, rb: rbL } = await raceOnOrder(noL,
+      async () => settle(repo.cancelOrder(dbA, 'stu-a', noL, { reason: '并发一' }, cgL.gateway)),
+      async () => settle(repo.cancelOrder(dbB, 'stu-a', noL, { reason: '并发二' }, cgL.gateway)));
+
+    check('L1 两条连接确实同时在等同一把订单行锁', waitL >= 2, '实测同时等锁的后端数 ' + waitL);
+    eq('L2 两次都成功（一次新建、一次幂等）', 2, [raL, rbL].filter(x => x.ok).length);
+    eq('L3 只有一次真的改了订单', 1, [raL, rbL].filter(x => x.ok && x.value.changed).length);
+    eq('L4 库里只有一条退款', 1, Number((await dbMain.query(
+      `select count(*)::int as n from refunds where order_no = $1`, [noL]))[0].n));
+    eq('L5 渠道只发起过一次退款', 1, cgL.calls.refund);
+    eq('L6 取消事件只留一条', 1, Number((await dbMain.query(
+      `select count(*)::int as n from order_events where order_no = $1 and event = 'cancelled'`, [noL]))[0].n));
+    const rfL = (await dbMain.query(`select * from refunds where order_no = $1`, [noL]))[0];
+    eq('L7 退款金额是原流水金额、只记了 1 次渠道调用',
+      { amount: 2500, calls: 1 }, { amount: Number(rfL.amount_cents), calls: Number(rfL.gateway_calls) });
+    eq('L8 退款关联的是原成功支付流水',
+      (await dbMain.query(`select txn_no from payment_transactions where order_no = $1`, [noL]))[0].txn_no,
+      (await dbMain.query(
+        `select p.txn_no from refunds r join payment_transactions p on p.id = r.txn_id
+          where r.order_no = $1`, [noL]))[0].txn_no);
+    eq('L9 对账：收款 2,500、退款 2,500、净收 0、剩余可退 0',
+      { paid: 2500, refunded: 2500, net: 0, refundable: 0 },
+      await (async () => {
+        const p = await repo.paymentsOf(dbMain, 'stu-a', noL);
+        return {
+          paid: p.reconciliation.paidCents, refunded: p.reconciliation.refundedCents,
+          net: p.reconciliation.netCents, refundable: p.reconciliation.refundableCents
+        };
+      })());
+  }
 } catch (e: any) {
   check('致命错误', false, e && e.stack || String(e));
 } finally {

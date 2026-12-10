@@ -248,6 +248,12 @@ body.console-body{margin:0;background:var(--page);color:var(--ink-1);font-size:1
 .paybox .rec .l b{margin-left:auto;display:inline;font-family:var(--mono);font-size:12.5px;color:var(--ink-1)}
 .payacts{display:flex;gap:8px;margin-top:10px}
 .payacts .btn{flex:1;margin-top:0}
+/* 取消确认块：只在「已支付 · 待商家接单」时出现。
+   它是两步动作的第一步 —— 展开后必须再点「确认取消并退款」才真的提交。 */
+.cancel-box{margin-top:11px;padding-top:10px;border-top:1px dashed var(--border-2)}
+.cancel-box>b{font-size:13px}
+.cancel-box .rj-lb{margin-top:8px}
+.cancel-box .payacts .btn{--h:38px;border-radius:10px;font-size:12.5px}
 
 /* ---------- 商家工作台（Issue #21） ----------
    沿用原型 merchant.html 里已确认的接单台语言：

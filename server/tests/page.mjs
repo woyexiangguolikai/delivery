@@ -921,14 +921,21 @@ try {
   }
   /* keepSheets=true 时不要顺手关弹层：截图本身不该改变页面状态，
      否则「弹层开着」的断言刚过，下一句点击就点了个已经关掉的弹层。 */
-  async function shotIn(sid, name, keepSheets) {
+  /* 订单详情页的内容比一屏长，要拍底部（退款块）就先滚到底再截 ——
+     截图本身不该改变状态，所以滚动到位后再等一帧 */
+  async function scrollToBottomIn(sid) {
+    await evalIn(sid, "(()=>{var p=document.querySelector('#page');if(p)p.scrollTop=p.scrollHeight;return 1})()");
+    await sleep(260);
+  }
+
+  async function shotIn(sid, name, keepSheets, height = 844) {
     await evalIn(sid, "(()=>{var t=document.getElementById('toast');if(t)t.classList.remove('on');"
       + (keepSheets ? '' : "document.querySelectorAll('.sheet').forEach(function(s){s.classList.remove('on')});")
       + "window.scrollTo(0,0);})()");
     await sleep(240);
     const { data } = await browserCdp.send('Page.captureScreenshot', {
       format: 'png', captureBeyondViewport: true,
-      clip: { x: 0, y: 0, width: 390, height: 844, scale: 2 }
+      clip: { x: 0, y: 0, width: 390, height: height, scale: 2 }
     }, sid);
     await fsp.writeFile(path.join(SHOTS, name), Buffer.from(data, 'base64'));
   }
@@ -2546,6 +2553,227 @@ try {
     await evalIn(sidDCstu, '(document.body.innerText||"").slice(0,120)'));
 
   check('20.18 第二十节跑完后无未捕获的页面异常',
+    pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
+
+  /* ============ 二十一、学生在商家接单前取消：一笔 27 元订单走完整页面 ============
+   *
+   * 商品 26 元 + 包装 2 元 + 配送 2 元 − 优惠 3 元 = 实付 27 元。
+   * 页面要证明三件事：
+   *   1. 取消是两步动作（先展开确认，再点「确认取消并退款」），不是误触即生效；
+   *   2. 取消之后商家真的不能接单，学生看到「已取消」，退款按 27 元全额；
+   *   3. 处理中不写「已退款」，失败的也不写；四点都能分别看到。
+   */
+  console.log('\n二十一、学生在商家接单前取消');
+
+  async function studentOrder27(note) {
+    /* 3 号楼：配送费 2 元（7 号楼免配送费，看不出「含配送费」）。
+       结算页的楼栋以 URL 为准（带 building 参数时优先于购物车里的），
+       所以这里必须用 3 号楼自己的地址。 */
+    const CHECKOUT3 = WEB + '/checkout.html?site=xh&building=xh-b3&shop=xh-xiang';
+    await evalIn(sidA, "localStorage.setItem('dshServerCart', JSON.stringify({"
+      + "shopId:'xh-xiang',siteId:'xh',buildingId:'xh-b3',items:{'xh-xiang-beef':1}}))");
+    await gotoIn(sidA, CHECKOUT3);
+    await waitIn(sidA, "!!document.querySelector('#confirm-btn')");
+    if (note) {
+      await evalIn(sidA, "(()=>{var e=document.querySelector('#order-note');e.focus();return 1})()");
+      await browserCdp.send('Input.insertText', { text: note }, sidA);
+    }
+    await clickIn(sidA, '#confirm-btn');
+    await waitIn(sidA, "location.pathname === '/order.html'", 10000);
+    await waitIn(sidA,
+      "((document.querySelector('#order-no')||{}).innerText||'').trim().length > 0", 10000);
+    const no = String(await evalIn(sidA,
+      "(document.querySelector('#order-no')||{}).innerText || ''")).trim();
+    await evalIn(sidA, "(()=>{var b=document.querySelector('#pay-btn');if(b)b.click();return 1})()");
+    await waitIn(sidA, payStateIs('paid'), 10000);
+    return no;
+  }
+
+  const noCx = await studentOrder27('取消用');
+  check('21.1 学生下单并支付完成', /^SO\d{8}-\d{4}$/.test(noCx), noCx);
+  await gotoIn(sidA, orderUrl(noCx));
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('21.2 订单金额是「含包装费、配送费、优惠」的 27 元',
+    { total: '¥27.00', packing: '¥2.00', delivery: '¥2.00', discount: '−¥3.00' },
+    {
+      total: await evalIn(sidA, "(document.querySelector('#order-total')||{}).innerText || ''"),
+      packing: await evalIn(sidA,
+        "(()=>{var a=document.querySelectorAll('#order-amounts .bill .l b');return a[1]?a[1].innerText:''})()"),
+      delivery: await evalIn(sidA,
+        "(()=>{var a=document.querySelectorAll('#order-amounts .bill .l b');return a[2]?a[2].innerText:''})()"),
+      discount: await evalIn(sidA,
+        "(()=>{var a=document.querySelectorAll('#order-amounts .bill .l.disc b');return a[0]?a[0].innerText:''})()")
+    });
+  eq('21.3 支付后是「已支付 · 待商家接单」、还没有退款块',
+    { pub: 'pending_acceptance', refund: false },
+    {
+      pub: await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"),
+      refund: await evalIn(sidA, "!!document.querySelector('#rf-status')")
+    });
+  check('21.4 待接单时详情页有「取消订单」按钮',
+    await evalIn(sidA, "!!document.querySelector('#cancel-btn')"));
+
+  /* 商家这边：这一单确实在待接单里 */
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  check('21.5 商家待接单里能看到这一单',
+    await waitIn(sidM, `!!document.querySelector('#acc-${noCx}')`, 8000));
+
+  /* 第一步：展开确认，不会立刻生效 */
+  await gotoIn(sidA, orderUrl(noCx));
+  await waitIn(sidA, "!!document.querySelector('#cancel-btn')", 8000);
+  await clickIn(sidA, '#cancel-btn');
+  check('21.6 点「取消订单」先展开确认面板',
+    await waitIn(sidA, "!!document.querySelector('#cancel-sheet') && !!document.querySelector('#cancel-confirm')"));
+  const cancelText = await evalIn(sidA, "(document.querySelector('#cancel-sheet')||{}).innerText || ''");
+  check('21.7 面板写明「全额退回」与金额 27 元',
+    cancelText.includes('全额退回') && cancelText.includes('¥27.00'), cancelText.replace(/\n/g, ' | '));
+  await scrollToBottomIn(sidA);
+  await shotIn(sidA, '54-student-cancel-confirm.png');
+
+  await clickIn(sidA, '#cancel-giveup');
+  check('21.8 点「再想想」收起面板，订单一点没变',
+    await waitIn(sidA, "!document.querySelector('#cancel-sheet')") &&
+    (await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''")) === 'pending_acceptance');
+
+  /* 第二步：真的确认取消 */
+  await clickIn(sidA, '#cancel-btn');
+  await waitIn(sidA, "!!document.querySelector('#cancel-confirm')");
+  await clickIn(sidA, '#cancel-reason');
+  await browserCdp.send('Input.insertText', { text: '点错了，不想要了' }, sidA);
+  await sleep(150);
+  await clickIn(sidA, '#cancel-confirm');
+  check('21.9 确认后订单变成「已取消」',
+    await waitIn(sidA,
+      "(document.querySelector('#order-hero')||{}).dataset.public === 'cancelled'", 10000),
+    await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"));
+  eq('21.10 页面标题写「已取消」', '已取消',
+    await evalIn(sidA, "(document.querySelector('#order-status-label')||{}).innerText || ''"));
+  eq('21.11 退款块写「已退款 · ¥27.00」', { status: 'succeeded', text: '已退款 · ¥27.00' },
+    {
+      status: await evalIn(sidA, "(document.querySelector('#pay-box-refund')||{}).dataset.refund || ''"),
+      text: await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''")
+    });
+  eq('21.12 对账四项：收款 27 / 退款 27 / 净收 0 / 剩余可退 0',
+    ['¥27.00', '¥27.00', '¥0.00', '¥0.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rec-paid')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refundable')||{}).innerText || ''")
+    ]);
+  eq('21.13 时间线停在「支付成功」，接单那一步没打勾',
+    { current: 'paid', accepted: false },
+    {
+      current: await evalIn(sidA, "(document.querySelector('#order-steps')||{}).dataset.current || ''"),
+      accepted: await evalIn(sidA,
+        "(()=>{var e=document.querySelector('#order-steps [data-step=\"accepted\"]');"
+        + "return e?e.classList.contains('done'):true})()")
+    });
+  check('21.14 取消后没有任何付款入口',
+    await evalIn(sidA, "!document.querySelector('#pay-btn')"));
+  await shotIn(sidA, '55-student-cancelled.png');
+  await scrollToBottomIn(sidA);
+  await shotIn(sidA, '57-student-cancel-refunded.png');
+
+  /* 商家：这一单离开待接单，点不到了 */
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  await sleep(400);
+  check('21.15 商家待接单里不再有这一单（取消与接单互斥）',
+    await evalIn(sidM, `!document.querySelector('#acc-${noCx}') && !document.querySelector('#rej-${noCx}')`));
+  const acceptAfter = await fetchIn(sidM, `/api/merchant/orders/${noCx}/accept`, { method: 'POST' });
+  eq('21.16 商家绕过页面直接调接单接口也是 409', 409, acceptAfter.status);
+  const serveAfter = await fetchIn(sidM, `/api/merchant/orders/${noCx}/serve`, { method: 'POST' });
+  eq('21.17 绕过页面直接调出餐接口也是 409', 409, serveAfter.status);
+
+  /* 别的学生：看不到这一单 */
+  await gotoIn(sidB, orderUrl(noCx));
+  await waitIn(sidB, "!!document.querySelector('#order-not-found') || !!document.querySelector('#order-hero')", 10000);
+  check('21.18 别的学生打开只看到「看不到这个订单」',
+    await evalIn(sidB,
+      "((document.querySelector('#order-not-found')||{}).innerText||'').includes('看不到这个订单')"),
+    await evalIn(sidB, "((document.querySelector('#order-not-found')||{}).innerText||'').slice(0,80)"));
+  const otherCancel = await fetchIn(sidB, `/api/orders/${noCx}/cancel`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+  });
+  eq('21.19 别的学生调取消接口 → 404', 404, otherCancel.status);
+
+  /* 处理中：渠道还没结论，页面不许写「已退款」 */
+  const noPendCx = await studentOrder27('');
+  const pendCxStatus = await fetchIn(sidA, `/api/orders/${noPendCx}/cancel`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ simulate: 'pending' })
+  });
+  eq('21.20 结果未知的取消也是 201', 201, pendCxStatus.status);
+  await gotoIn(sidA, orderUrl(noPendCx));
+  await waitIn(sidA, "!!document.querySelector('#pay-box-refund')", 8000);
+  eq('21.21 处理中：学生看到「退款处理中」且不是已退款',
+    { status: 'processing', text: '退款处理中 · ¥27.00' },
+    {
+      status: await evalIn(sidA, "(document.querySelector('#pay-box-refund')||{}).dataset.refund || ''"),
+      text: await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''")
+    });
+  eq('21.22 处理中净收仍是 27 元、已退 0',
+    ['¥27.00', '¥0.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''")
+    ]);
+  check('21.23 处理中给出「重新核对退款」而不是「已退款」',
+    await evalIn(sidA, "!!document.querySelector('#rf-query')"));
+  await clickIn(sidA, '#rf-query');
+  check('21.24 点「重新核对退款」后按原退款号收敛为已退款',
+    await waitIn(sidA,
+      "(document.querySelector('#pay-box-refund')||{}).dataset.refund === 'succeeded'", 10000),
+    await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''"));
+  eq('21.25 收敛后已退 27 元、净收 0',
+    ['¥27.00', '¥0.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''")
+    ]);
+
+  /* 明确失败：页面写「退款失败」，也不许写「已退款」 */
+  const noFailCx = await studentOrder27('');
+  await fetchIn(sidA, `/api/orders/${noFailCx}/cancel`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ simulate: 'failure' })
+  });
+  await gotoIn(sidA, orderUrl(noFailCx));
+  await waitIn(sidA, "!!document.querySelector('#pay-box-refund')", 8000);
+  eq('21.26 失败：学生看到「退款失败」',
+    { status: 'failed', text: '退款失败 · ¥27.00' },
+    {
+      status: await evalIn(sidA, "(document.querySelector('#pay-box-refund')||{}).dataset.refund || ''"),
+      text: await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''")
+    });
+  eq('21.27 失败时净收仍 27 元、已退 0',
+    ['¥27.00', '¥0.00'],
+    [
+      await evalIn(sidA, "(document.querySelector('#rec-net')||{}).innerText || ''"),
+      await evalIn(sidA, "(document.querySelector('#rec-refunded')||{}).innerText || ''")
+    ]);
+  check('21.28 失败时没有「重新核对」按钮（失败是终态，不自动重试）',
+    await evalIn(sidA, "!document.querySelector('#rf-query')"));
+  await scrollToBottomIn(sidA);
+  await shotIn(sidA, '56-student-cancel-failed.png');
+
+  /* 重启服务：已取消与已退款都还在，金额不变 */
+  await stopApi();
+  await startApi();
+  await gotoIn(sidA, orderUrl(noCx));
+  await waitIn(sidA, "!!document.querySelector('#pay-box-refund')", 12000);
+  eq('21.29 重启后仍是已取消 + 已退款 27 元',
+    { pub: 'cancelled', refund: 'succeeded', text: '已退款 · ¥27.00' },
+    {
+      pub: await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"),
+      refund: await evalIn(sidA, "(document.querySelector('#pay-box-refund')||{}).dataset.refund || ''"),
+      text: await evalIn(sidA, "(document.querySelector('#rf-status')||{}).innerText || ''")
+    });
+
+  check('21.30 第二十一节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
 

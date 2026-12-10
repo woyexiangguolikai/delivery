@@ -14,7 +14,10 @@
     phase: 'boot', order: null, error: null,
     session: null, demoEnabled: false,
     payments: null,     // 本单的支付尝试与有效流水
-    paying: false       // 正在提交，防连点
+    paying: false,      // 正在提交，防连点
+    cancelOpen: false,  // 取消确认面板是否展开
+    cancelReason: '',
+    cancelling: false
   };
 
   var $ = UI.$, esc = UI.esc, money = Api.money;
@@ -73,7 +76,9 @@
   var PAID = {
     pending_acceptance: 1, preparing: 1, ready: 1, delivering: 1, delivered: 1,
     /* 拒单后钱也收过了：退款是另一件事，这里不能再给付款入口 */
-    rejected: 1
+    rejected: 1,
+    /* 取消后同样如此：钱收过、退款另有状态，页面不能再出现付款入口 */
+    cancelled: 1
   };
 
   /* 履约进度：下单 → 支付 → 商家接单 → 已出餐待取 → 配送中 → 已送达。
@@ -255,7 +260,8 @@
       ready: '已出餐，等待骑手取餐。',
       delivering: '骑手已从商家取餐，正在送往你的楼栋。',
       delivered: '餐已送到，请及时取用。',
-      rejected: '商家已拒单，这一单不再制作，退款进度见下方。'
+      rejected: '商家已拒单，这一单不再制作，退款进度见下方。',
+      cancelled: '这一单已取消，商家不会再接单或出餐；退款进度见下方。'
     }[o.publicStatus] || ('订单状态：' + statusText(o));
 
     return '<div class="order-hero" id="order-hero" data-status="' + esc(o.status) + '"' +
@@ -310,18 +316,29 @@
   /* 退款与对账：只认服务端给的状态与金额。
      处理中与失败都不许写成「已退款」—— 那等于告诉学生钱到账了，
      而实际上渠道还没给结论。 */
-  function refundHTML(o, p) {
+  function refundHTML(o, p, state) {
     var rf = o.refund;
     if (!rf) return '';
     var rec = (p && p.reconciliation) || {};
     var tone = rf.status === 'succeeded' ? 'ok' : (rf.status === 'failed' ? 'bad' : 'wait');
-    return '<div class="paybox refund ' + tone + '" id="pay-box-refund" data-refund="' + esc(rf.status) + '">' +
+    return '<div class="paybox refund ' + tone + '" id="pay-box-refund" data-refund="' + esc(rf.status) + '"' +
+        (state ? ' data-state="' + esc(state) + '"' : '') + '>' +
       '<b id="rf-status">' + esc(rf.label || '退款处理中') + ' · ' + money(rf.amountCents) + '</b>' +
       '<p>' + (rf.status === 'succeeded'
         ? '钱已按原支付金额退回你的付款账户（本地模拟，未产生真实资金流）。'
         : rf.status === 'failed'
           ? '这次退款没有成功，商家或客服可以查到并处理。'
           : '退款已经发起，正在等渠道结果；确认成功前不会显示「已退款」。') + '</p>' +
+      (rf.evidenceIssue
+        ? '<p class="small muted" id="rf-evidence">渠道记录待核实（' + esc(rf.evidenceIssue) +
+          '），确认之前不会显示「已退款」。重新打开这一单会按原退款号继续核对。</p>'
+        : '') +
+      /* 取消后的退款还停在处理中：给学生一个「按原退款号再核对」的入口。
+         它不会发起第二笔退款 —— 服务端只会查询原尝试（可信台账证明没收到才补发）。 */
+      (rf.status === 'processing' && o.status === 'cancelled' && S.demoEnabled
+        ? '<div class="payacts"><button class="btn btn--signal" id="rf-query" ' +
+          'onclick="refreshCancelRefund()">重新核对退款</button></div>'
+        : '') +
       (rec.paidCents !== undefined
         ? '<div class="rec" id="rf-reconcile">' +
             '<div class="l"><span>收款</span><b id="rec-paid">' + money(rec.paidCents) + '</b></div>' +
@@ -427,6 +444,88 @@
     }
   }
 
+  /* ---------------- 商家接单前取消 ----------------
+   * 只有「已支付 · 待商家接单」能取消，且要和商家接单抢同一把锁：
+   * 服务端用条件更新保证只有一个生效。页面只做两件事 ——
+   * 让本人再确认一次，然后把结论原样显示（取消与退款是两条状态）。
+   */
+  function cancelAreaHTML(o) {
+    if (o.publicStatus !== 'pending_acceptance') return '';
+    if (!S.demoEnabled) {
+      return '<p class="small muted" id="cancel-unavailable">' +
+        '当前不是本机演示模式，取消（含模拟退款）不可用。</p>';
+    }
+    if (S.cancelling) {
+      return '<div class="payacts" id="cancel-busy"><span class="small muted">正在取消…</span></div>';
+    }
+    if (!S.cancelOpen) {
+      return '<div class="payacts" id="cancel-acts">' +
+        '<button class="btn btn--ghost" id="cancel-btn" onclick="openCancel()">取消订单</button></div>';
+    }
+    return '<div class="cancel-box" id="cancel-sheet">' +
+      '<b>确认取消这一单？</b>' +
+      '<p>取消后商家不能再接单或出餐，这一单不会派给骑手，' +
+        '并按你实付的 ' + money(o.amounts.totalCents) + ' 全额退回（本地模拟，不产生真实资金流）。</p>' +
+      '<label class="rj-lb" for="cancel-reason">说明（可选，最多 100 字）</label>' +
+      '<input class="rj-in" id="cancel-reason" maxlength="100" placeholder="例如：点错了，不想要了" ' +
+        'value="' + esc(S.cancelReason) + '" oninput="onCancelReason(this.value)">' +
+      '<div class="payacts">' +
+        '<button class="btn btn--ghost" id="cancel-giveup" onclick="closeCancel()">再想想</button>' +
+        '<button class="btn btn--signal" id="cancel-confirm" onclick="submitCancel()">确认取消并退款</button>' +
+      '</div></div>';
+  }
+
+  function onCancelReason(v) { S.cancelReason = v; }
+  function openCancel() { S.cancelOpen = true; render(); }
+  function closeCancel() { S.cancelOpen = false; S.cancelReason = ''; render(); }
+
+  /* 「重新核对退款」：对已取消的单再提交一次取消请求。
+     服务端认出这是同一条退款，只会查询原尝试，不会发起第二笔。 */
+  async function refreshCancelRefund() {
+    if (S.cancelling) return;
+    S.cancelling = true;
+    render();
+    try {
+      var r = await Api.post('/api/orders/' + encodeURIComponent(no) + '/cancel', {});
+      S.order = r.order;
+      UI.toast(r.refund && r.refund.status === 'succeeded'
+        ? '已按原退款号核对：退款成功'
+        : '已按原退款号核对，渠道还没有结论');
+      await load();
+    } catch (e) {
+      UI.toast(e.message || '核对没有完成');
+    } finally {
+      S.cancelling = false;
+      render();
+    }
+  }
+
+  async function submitCancel() {
+    if (S.cancelling) return;
+    S.cancelling = true;
+    render();
+    try {
+      var r = await Api.post('/api/orders/' + encodeURIComponent(no) + '/cancel', {
+        reason: String(S.cancelReason || '').trim()
+      });
+      S.order = r.order;
+      S.cancelOpen = false; S.cancelReason = '';
+      if (r.refund && r.refund.status === 'succeeded') {
+        UI.toast('已取消，退款 ' + money(r.refund.amountCents) + ' 已退回');
+      } else if (r.refund && r.refund.status === 'failed') {
+        UI.toast('已取消，但这次退款没有成功');
+      } else {
+        UI.toast('已取消，退款正在处理中');
+      }
+      await load();
+    } catch (e) {
+      UI.toast(e.message || '取消没有完成');
+    } finally {
+      S.cancelling = false;
+      render();
+    }
+  }
+
   /* 支付模块：四种可见状态 —— 待支付 / 确认中 / 失败可重试 / 已支付。
      已支付之后商家把单推进到制作中、已出餐，这里仍然是「已支付」：
      金额与流水不变，也不再提供任何付款入口。 */
@@ -435,15 +534,32 @@
     var p = S.payments || { attempts: [], transaction: null };
     var last = p.attempts.length ? p.attempts[p.attempts.length - 1] : null;
 
+    /* 学生已取消：钱收过、退款另有状态。这一块只显示取消结论与退款进度，
+       不出现任何付款入口。 */
+    if (o.status === 'cancelled') {
+      var cBox = refundHTML(o, p, 'cancelled');
+      return cBox || '<div class="paybox paid" id="pay-box" data-state="cancelled" ' +
+        'data-stage="cancelled"><b>订单已取消</b>' +
+        '<p>这一单已经取消，商家不会再接单或出餐。</p></div>';
+    }
+
     if (paid) {
       var rfBox = refundHTML(o, p);
-      return (rfBox || '<div class="paybox paid" id="pay-box" data-state="paid" data-stage="' + esc(o.status) + '">' +
-        '<b>已支付 · ' + esc(statusText(o)) + '</b>' +
+      /* 已拒单：退款块就是全部结论，不再叠一个「已支付」框 */
+      if (rfBox) return rfBox;
+      /* 待接单的状态文案本身已经以「已支付 ·」开头，别再加一次前缀 */
+      var label = statusText(o);
+      var head = label.indexOf('已支付') === 0 ? label : '已支付 · ' + label;
+      return '<div class="paybox paid" id="pay-box" data-state="paid" data-stage="' + esc(o.status) + '">' +
+        '<b>' + esc(head) + '</b>' +
         '<p>实付 ' + money(o.amounts.totalCents) + '（下单快照金额）' +
           (p.transaction ? '，流水 ' + esc(p.transaction.txnNo) : '') + '</p>' +
         '<p class="small muted">商家推进履约不改金额、不重开付款；' +
-          (o.status === 'rejected' ? '' : '拒单退款只对未接单的单开放。') + '</p>' +
-        '</div>');
+          (o.publicStatus === 'pending_acceptance'
+            ? '商家接单前可以取消，取消后按实付金额全额退回。'
+            : '拒单退款只对未接单的单开放。') + '</p>' +
+        cancelAreaHTML(o) +
+        '</div>';
     }
 
     if (!S.demoEnabled) {
@@ -491,6 +607,9 @@
   g.onAfterSalesQty = onAfterSalesQty;
   g.onAfterSalesReason = onAfterSalesReason;
   g.submitAfterSales = submitAfterSales;
+  g.openCancel = openCancel; g.closeCancel = closeCancel;
+  g.onCancelReason = onCancelReason; g.submitCancel = submitCancel;
+  g.refreshCancelRefund = refreshCancelRefund;
 
   (async function boot() {
     await loadSession();

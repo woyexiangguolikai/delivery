@@ -346,6 +346,40 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     res.json({ payment: await repo.paymentsOf(db, sess.studentId, need(req.params.no, 'no')) });
   }));
 
+  /* ---------------- 学生在商家接单前取消 ----------------
+   * 只对「本人 + 已支付 + 商家还没接单」开放，其余一律拒绝：
+   *   别人的单 → 404（不泄露存在性）；没有会话 → 401；
+   *   已接单或更后面 → 409 ORDER_NOT_CANCELLABLE。
+   * 取消会连带一笔全额模拟退款，所以和支付一样挂在演示闸门后面：
+   * 默认模式与生产模式连入口都不给（403 DEMO_DISABLED）。 */
+  app.post('/api/orders/:no/cancel', demoGate, wrap(async (req, res) => {
+    const sess = await requireSession(req);
+
+    /* 说明是可选的，最长 100 字（repo 里也挡一次，接口层先给出明确参数错误） */
+    const rawReason = req.body?.reason;
+    if (rawReason !== undefined && typeof rawReason !== 'string') {
+      throw bad('BAD_PARAM', 'reason 必须是字符串');
+    }
+
+    /* 演示用：让渠道稳定地成功 / 失败 / 返回未知。生产里这个入口根本进不来。 */
+    const simulate = req.body?.simulate;
+    if (simulate !== undefined && !['success', 'failure', 'pending'].includes(simulate)) {
+      throw bad('BAD_PARAM', 'simulate 只能是 success / failure / pending');
+    }
+
+    const r = await repo.cancelOrder(db, sess.studentId, need(req.params.no, 'no'), {
+      reason: typeof rawReason === 'string' ? rawReason : '',
+      simulate
+    });
+    res.status(r.changed ? 201 : 200).json({
+      order: r.order, action: r.action, changed: r.changed,
+      previousStatus: r.previousStatus, refund: r.refund, queried: r.queried,
+      initiatedAfterQuery: r.initiatedAfterQuery, notAccepted: r.notAccepted,
+      evidenceIssue: r.evidenceIssue,
+      by: { studentId: sess.studentId, studentName: sess.studentName }
+    });
+  }));
+
   /* ---------------- 商家工作台 ----------------
    * 身份来自另一条 HttpOnly cookie（dsh_mid）对应的商家会话。
    * 门店由「会话 → 员工 → 门店」推出：请求里带 shopId 也一律不读，
