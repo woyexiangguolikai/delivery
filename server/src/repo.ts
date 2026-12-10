@@ -3424,25 +3424,25 @@ export async function retryRefund(
   };
 }
 
-/* ---------------- 学生在商家接单前取消 ----------------
+/* ---------------- 学生取消：未支付 / 已支付未接单 ----------------
  *
- * 只开放一种订单：学生本人的、已支付成功、商家还没接单
- * （orders.status = 'pending_acceptance'）。商家接单之后就进入制作，
- * 那条路是售后（#31），退款口径也不是「全额」。
+ * 两种订单都能由学生本人取消，钱的路数完全不同：
  *
- * 四条不变量与 #28 的拒单一致，只是操作人从商家换成学生本人：
- *   1. 取消与接单互斥：两者都先锁订单行，再用
- *      「where status = 'pending_acceptance'」的条件更新推进，
- *      并发下只有一个能改到行，另一个读到已推进的状态并拿到 409；
- *   2. 退款金额只认原成功流水（学生实付多少退多少），不用菜单标价重算，
- *      也不改写那条原收款记录；
- *   3. 一单最多一条退款（refunds.order_no 唯一）：重复取消、丢响应重试、
- *      重启后再点，都用**原退款号**继续，不会多退；
- *   4. 取消事件与退款请求同一事务落库，渠道调用在事务外。
+ *   pending_payment（未支付）—— 还没有收过钱：
+ *     · 没有发起过支付、或已有尝试都**明确失败**时才允许取消；
+ *     · 有任何一条「确认中」的尝试（结果未知）时**不许抢先取消**：
+ *       渠道可能已经扣款，这时取消订单等于把一笔在途的钱丢在半空，
+ *       必须 409 提示先核对原尝试，订单保持可恢复；
+ *     · 取消不产生任何资金记录：无收款流水、无退款行、无渠道调用，
+ *       已有的失败尝试按「支付留痕」原样保留；
+ *     · 取消后不能再支付（ORDER_NOT_PAYABLE）。
  *
- * 订单状态（cancelled）与退款结果（processing / succeeded / failed）分开存：
- * 「订单已取消」不蕴含「钱已退」。学生页面因此能分别看到
- * 已取消 + 退款处理中、已取消 + 退款失败、已取消 + 已退款这三种组合。
+ *   pending_acceptance（已支付、商家未接单）—— 走 #36 的全额退款流程。
+ *
+ * 共同的不变量：
+ *   1. 取消与接单/支付互斥：先锁订单行，再用条件更新推进；
+ *   2. 取消事件与（已支付时的）退款请求同一事务落库；
+ *   3. 一单最多一条退款、一个取消事件（(order_no, event) 唯一）。
  */
 
 export interface CancelInput {
@@ -3458,6 +3458,7 @@ export interface CancelResult {
   /** true 只在「这一次真的把订单取消了」时为真 */
   changed: boolean;
   previousStatus: string;
+  /** 已支付取消才有：未支付取消一分钱没动，恒为 null */
   refund: RefundView | null;
   /** 结果未知的退款又查了一次原尝试（没有发起第二笔退款） */
   queried: boolean;
@@ -3491,24 +3492,54 @@ export async function cancelOrder(
     const previousStatus = row.status;
     const existing = await refundOf(tx, row.no);
 
-    /* 已经取消过：这是重试（丢响应 / 双击 / 重启后再点），不再碰订单，
-       只把当前退款状况返回；若还在处理中，下面会去查原尝试而不是再退一次。 */
+    /* 已经取消过：这是重试（丢响应 / 双击 / 重启后再点），不再碰订单。
+       已支付的取消把当前退款状况返回（还在处理中就去查原尝试）；
+       未支付的取消没有退款可查，直接幂等返回。 */
     if (previousStatus === 'cancelled') {
       return { kind: 'already' as const, previousStatus, refund: existing, created: false };
     }
 
     if (previousStatus === 'pending_payment') {
-      throw conflict('ORDER_NOT_PAID',
-        '这一单还没有支付成功；本轮只支持「已支付 · 待商家接单」时取消',
-        { orderNo: row.no, status: previousStatus });
+      /* 渠道可能已经扣款的在途尝试：不许抢先取消，提示先核对原尝试。
+         订单一个字段都不动，保持可恢复 —— 核对出失败后可以再来取消。 */
+      const pending = (await tx.query(
+        `select id from payment_attempts
+          where order_no = $1 and status = 'processing'
+          order by id limit 1`, [row.no]))[0];
+      if (pending) {
+        throw conflict('PAYMENT_RESULT_UNKNOWN',
+          '这笔支付还没有结果，先核对原支付尝试再取消',
+          { orderNo: row.no, status: previousStatus });
+      }
+
+      /* 没发起过支付、或已有尝试都明确失败：允许取消。
+         未支付取消不产生任何资金记录 —— 不查原流水、不建退款行。 */
+      const moved = await tx.query(
+        `update orders set status = 'cancelled'
+          where no = $1 and status = 'pending_payment'
+          returning id`, [row.no]);
+      if (!moved[0]) {
+        throw conflict('ORDER_STATE_CONFLICT', '订单状态已经变化，请刷新后重试',
+          { orderNo: row.no });
+      }
+
+      await tx.query(
+        `insert into order_events
+           (order_no, event, from_status, to_status, actor_type, actor_id, actor_name, shop_id, reason)
+         values ($1,'cancelled','pending_payment','cancelled','student',$2,$3,$4,$5)
+         on conflict (order_no, event) do nothing`,
+        [row.no, student.id, student.name, row.shop_id, reason]);
+
+      return { kind: 'unpaid' as const, previousStatus, refund: null, created: true };
     }
+
     if (previousStatus !== 'pending_acceptance') {
       throw conflict('ORDER_NOT_CANCELLABLE',
-        `订单当前状态是 ${previousStatus}，只有「已支付 · 待商家接单」才能取消`,
+        `订单当前状态是 ${previousStatus}，只有「待支付」或「已支付 · 待商家接单」才能取消`,
         { orderNo: row.no, status: previousStatus });
     }
 
-    /* 退款金额的唯一来源：原成功支付流水 */
+    /* ---- 以下为 #36 的已支付取消：退款金额的唯一来源是原成功支付流水 ---- */
     const txn = (await tx.query(
       `select * from payment_transactions where order_no = $1`, [row.no]))[0];
     if (!txn) {
@@ -3551,16 +3582,17 @@ export async function cancelOrder(
       `${REFUND_SQL} where rf.order_no = $1`, [row.no]))[0];
 
     return {
-      kind: 'created' as const, previousStatus,
+      kind: 'paid' as const, previousStatus,
       refund: toRefundView(refundRow), created: !!inserted
     };
   });
 
-  /* 第二步：资金动作在事务外（与 #28 同一条 driveRefund）
+  /* 第二步：资金动作在事务外（仅已支付取消；与 #28 同一条 driveRefund）
    *
    *   刚落下退款行        → first：发起退款（同一个退款号）
    *   已有退款行且仍处理中 → retry：先查；可信台账说「没收到」才补发
-   * 渠道抛错或证据不可用都不静默：状态留在处理中，等下一次查询收敛。 */
+   * 渠道抛错或证据不可用都不静默：状态留在处理中，等下一次查询收敛。
+   * 未支付取消没有退款，直接跳过。 */
   let refund = prep.refund;
   let queried = false;
   let initiatedAfterQuery = false;
@@ -3581,7 +3613,7 @@ export async function cancelOrder(
   return {
     order: await buildOrderView(db, fresh, 'student'),
     action: 'cancel',
-    changed: prep.kind === 'created',
+    changed: prep.kind !== 'already',
     previousStatus: prep.previousStatus,
     refund,
     queried,

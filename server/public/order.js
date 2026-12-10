@@ -261,7 +261,7 @@
       delivering: '骑手已从商家取餐，正在送往你的楼栋。',
       delivered: '餐已送到，请及时取用。',
       rejected: '商家已拒单，这一单不再制作，退款进度见下方。',
-      cancelled: '这一单已取消，商家不会再接单或出餐；退款进度见下方。'
+      cancelled: '这一单已取消，商家不会再接单或出餐。'
     }[o.publicStatus] || ('订单状态：' + statusText(o));
 
     return '<div class="order-hero" id="order-hero" data-status="' + esc(o.status) + '"' +
@@ -444,16 +444,20 @@
     }
   }
 
-  /* ---------------- 商家接单前取消 ----------------
-   * 只有「已支付 · 待商家接单」能取消，且要和商家接单抢同一把锁：
+  /* ---------------- 学生取消 ----------------
+   * 两种订单能取消：「待支付」（没付过钱，取消不产生任何扣款）和
+   * 「已支付 · 待商家接单」（走全额退款）。两者都要和支付/接单抢同一把锁：
    * 服务端用条件更新保证只有一个生效。页面只做两件事 ——
    * 让本人再确认一次，然后把结论原样显示（取消与退款是两条状态）。
+   * 支付结果未知（确认中）时不出取消按钮：服务端也会拦，先核对原尝试。
    */
   function cancelAreaHTML(o) {
-    if (o.publicStatus !== 'pending_acceptance') return '';
+    var unpaid = o.publicStatus === 'pending_payment';
+    var paidPending = o.publicStatus === 'pending_acceptance';
+    if (!unpaid && !paidPending) return '';
     if (!S.demoEnabled) {
       return '<p class="small muted" id="cancel-unavailable">' +
-        '当前不是本机演示模式，取消（含模拟退款）不可用。</p>';
+        '当前不是本机演示模式，取消' + (paidPending ? '（含模拟退款）' : '') + '不可用。</p>';
     }
     if (S.cancelling) {
       return '<div class="payacts" id="cancel-busy"><span class="small muted">正在取消…</span></div>';
@@ -464,14 +468,16 @@
     }
     return '<div class="cancel-box" id="cancel-sheet">' +
       '<b>确认取消这一单？</b>' +
-      '<p>取消后商家不能再接单或出餐，这一单不会派给骑手，' +
-        '并按你实付的 ' + money(o.amounts.totalCents) + ' 全额退回（本地模拟，不产生真实资金流）。</p>' +
+      '<p>' + (paidPending
+        ? '取消后商家不能再接单或出餐，这一单不会派给骑手，' +
+          '并按你实付的 ' + money(o.amounts.totalCents) + ' 全额退回（本地模拟，不产生真实资金流）。'
+        : '这一单还没有付款，取消后不会再产生扣款，商家不会再接单或出餐。') + '</p>' +
       '<label class="rj-lb" for="cancel-reason">说明（可选，最多 100 字）</label>' +
       '<input class="rj-in" id="cancel-reason" maxlength="100" placeholder="例如：点错了，不想要了" ' +
         'value="' + esc(S.cancelReason) + '" oninput="onCancelReason(this.value)">' +
       '<div class="payacts">' +
         '<button class="btn btn--ghost" id="cancel-giveup" onclick="closeCancel()">再想想</button>' +
-        '<button class="btn btn--signal" id="cancel-confirm" onclick="submitCancel()">确认取消并退款</button>' +
+        '<button class="btn btn--signal" id="cancel-confirm" onclick="submitCancel()">确认取消</button>' +
       '</div></div>';
   }
 
@@ -514,8 +520,10 @@
         UI.toast('已取消，退款 ' + money(r.refund.amountCents) + ' 已退回');
       } else if (r.refund && r.refund.status === 'failed') {
         UI.toast('已取消，但这次退款没有成功');
-      } else {
+      } else if (r.refund) {
         UI.toast('已取消，退款正在处理中');
+      } else {
+        UI.toast('已取消，这一单没有产生扣款');
       }
       await load();
     } catch (e) {
@@ -589,14 +597,20 @@
         '<p>' + esc(last.failureMessage || '渠道拒绝了这次支付') +
           '（失败记录已保留，重试会开一次新的尝试）</p>' +
         '<button class="btn btn--signal" id="pay-retry" onclick="pay(false)">重新支付 ' +
-          money(o.amounts.totalCents) + '</button></div>';
+          money(o.amounts.totalCents) + '</button>' +
+      /* 已有尝试都明确失败：允许取消（#38），失败尝试原样保留 */
+      cancelAreaHTML(o) +
+      '</div>';
     }
 
     return '<div class="paybox" id="pay-box" data-state="pending">' +
       '<b>待支付 ' + money(o.amounts.totalCents) + '</b>' +
       '<p>金额取自下单时的订单快照，不按当前菜单重新计价。</p>' +
       '<button class="btn btn--signal" id="pay-btn" onclick="pay(false)">模拟支付</button>' +
-      '<p class="small muted">这是本机模拟支付，不接真实支付渠道，不产生真实扣款。</p></div>';
+      '<p class="small muted">这是本机模拟支付，不接真实支付渠道，不产生真实扣款。</p>' +
+      /* 还没付钱也能取消（#38）：取消不产生任何扣款 */
+      cancelAreaHTML(o) +
+      '</div>';
   }
 
   function goHome() { location.href = '/'; }

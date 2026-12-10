@@ -18,7 +18,7 @@ import { migrate } from '../src/migrate.ts';
 import { seed } from '../src/seed.ts';
 import { createApp } from '../src/app.ts';
 import { resolveMode } from '../src/mode.ts';
-import { localMockRefundGateway } from '../src/payment.ts';
+import { localMockRefundGateway, localMockGateway } from '../src/payment.ts';
 import type { Db } from '../src/db.ts';
 import type { ShopCard } from '../src/repo.ts';
 
@@ -4174,10 +4174,12 @@ try {
       (await cancelAt(base43, no43, {}, rA43)).status);
 
     const noUnpaid43 = (await postAt(base43, '/api/orders', body43('tok-43-unpaid'), cA43)).body.order.no;
-    eq('43.7 没支付的单不能取消 → 409 ORDER_NOT_PAID',
-      { status: 409, code: 'ORDER_NOT_PAID' },
-      { status: (await cancelAt(base43, noUnpaid43, {}, cA43)).status,
-        code: (await cancelAt(base43, noUnpaid43, {}, cA43)).body.error?.code });
+    /* #38 起待支付也允许取消（第四十四节专测），这里只验语义变化不回退：
+       待支付取消成功且不产生退款 */
+    const upCx43 = await cancelAt(base43, noUnpaid43, {}, cA43);
+    eq('43.7 待支付的单取消（#38 起允许）：成功且无退款对象',
+      { status: 201, refund: null },
+      { status: upCx43.status, refund: upCx43.body.refund });
 
     const noAcc43 = await paidOrder43();
     await postAt(base43, `/api/merchant/orders/${noAcc43}/accept`, {}, mC43);
@@ -4501,6 +4503,320 @@ try {
     await dbD43.close();
     fs.rmSync(tmpResult43, { recursive: true, force: true });
     fs.rmSync(tmp43, { recursive: true, force: true });
+  }
+
+  /* ================= 第四十四节 · 学生未支付取消与支付竞态 =================
+   *
+   * 要证的四件事：
+   *   1. 没发起过支付、或已有尝试都明确失败 → 允许取消；取消后后续支付
+   *      请求被拒且渠道一次都不扣，原有失败尝试保留；订单不产生收款、
+   *      退款、配送任务或计件记录；
+   *   2. 支付已发起且结果未知 → 取消被拒（PAYMENT_RESULT_UNKNOWN），
+   *      订单一个字段不动、保持可恢复；核对出失败后允许再次取消；
+   *   3. 支付确认成功且商家尚未接单 → 沿用 #36 已支付取消与全额退款；
+   *   4. 另一学生 / 无会话 / 商家 / 骑手 / 默认模式 / 生产模式都被挡；
+   *      纯未支付取消不影响站长日报的收款、退款和净收。
+   */
+  console.log('\n四十四、学生未支付取消与支付竞态');
+  {
+    const tmp44 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i38-'));
+    process.env.MOCK_REFUND_STORE = path.join(tmp44, 'mock-refunds.json');
+
+    let db44 = await openDb({ dataDir: tmp44 });
+    await migrate(db44);
+    await seed(db44);
+
+    let srv44 = createApp(db44, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base44 = await baseOf(srv44);
+
+    const cA44 = cookieOf(await openSession(base44, 'stu-a'));
+    const cB44 = cookieOf(await openSession(base44, 'stu-b'));
+    const mC44 = cookieOf(await openMerchant(base44, 'staff-xiang-1'));
+    const rA44 = cookieOf(await openRider(base44, 'rider-a'));
+
+    const openManager44 = async (managerId: string) => {
+      const r = await fetch(base44 + '/api/manager/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ managerId })
+      });
+      const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+      const m = /dsh_mgr=([^;]+)/.exec(raw);
+      return { Cookie: `dsh_mgr=${m ? m[1] : ''}` };
+    };
+    const mgr44 = await openManager44('mgr-z1');
+    const beijingToday44 = () =>
+      new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    const close44 = async () =>
+      (await getAt(base44, `/api/manager/daily-close?date=${beijingToday44()}`, mgr44)).body.close;
+
+    /* 25 元订单：免费配送楼（配送 0），商品 26 + 包装 2 − 优惠 3 = 25 */
+    const body44 = (token: string) => ({
+      siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+      clientToken: token,
+      expected: {
+        totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+        deliveryCents: 0, discountCents: 300,
+        items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+      }
+    });
+    const cancelAt44 = (no: string, payload: any, headers: any) =>
+      postAt(base44, `/api/orders/${no}/cancel`, payload, headers);
+    const payAt44 = (no: string, payload: any, headers: any) =>
+      postAt(base44, `/api/orders/${no}/pay`, payload, headers);
+    const payments44 = async (no: string, whose: any = cA44) =>
+      (await getAt(base44, `/api/orders/${no}/payments`, whose)).body.payment;
+    const events44 = async (no: string) => (await db44.query(
+      `select count(*)::int as n from order_events
+        where order_no = $1 and event = 'cancelled'`, [no]))[0].n;
+    const attempts44 = async (no: string) => (await db44.query(
+      `select coalesce(string_agg(status, ',' order by id), '') as s,
+              count(*)::int as n
+         from payment_attempts where order_no = $1`, [no]))[0];
+    const txns44 = async (no: string) => Number((await db44.query(
+      `select count(*)::int as n from payment_transactions where order_no = $1`, [no]))[0].n);
+    const refunds44 = async (no: string) => Number((await db44.query(
+      `select count(*)::int as n from refunds where order_no = $1`, [no]))[0].n);
+
+    let seq44 = 0;
+    /** 下一笔未支付的 25 元订单（从未发起过支付） */
+    async function unpaidOrder44(): Promise<string> {
+      seq44++;
+      return (await postAt(base44, '/api/orders', body44('tok-44-' + seq44), cA44)).body.order.no;
+    }
+    /** 下一笔已支付 · 待商家接单的 25 元订单 */
+    async function paidOrder44(): Promise<string> {
+      const no = await unpaidOrder44();
+      await payAt44(no, { clientToken: 'pay-44-' + seq44 }, cA44);
+      return no;
+    }
+
+    /* 计数扣款网关：核对「渠道实际发起扣款 / 查询」的次数 */
+    function countingCharge44() {
+      const inner = localMockGateway;
+      const calls = { charge: 0, query: 0 };
+      return {
+        calls,
+        gateway: {
+          name: inner.name,
+          async charge(i: any) { calls.charge++; return inner.charge(i); },
+          async query(i: any) { calls.query++; return inner.query(i); }
+        } as any
+      };
+    }
+
+    /* ---- 纯未支付取消不碰站长日报（基线先取，别让收款自己动） ---- */
+    const day44Before = await close44();
+    const no44 = await unpaidOrder44();
+    const cx44 = await cancelAt44(no44, { reason: '还没付款，不想要了' }, cA44);
+    eq('44.1 没发起过支付的单取消成功：订单已取消、无退款对象',
+      { status: 201, changed: true, order: 'cancelled', previous: 'pending_payment', refund: null },
+      { status: cx44.status, changed: cx44.body.changed,
+        order: cx44.body.order.status, previous: cx44.body.previousStatus,
+        refund: cx44.body.refund });
+    const day44After = await close44();
+    eq('44.2 日报收款、整单退款、净收分毫未动',
+      { received: day44Before.received.totalCents, refunds: day44Before.fullRefunds.totalCents,
+        net: day44Before.netCents },
+      { received: day44After.received.totalCents, refunds: day44After.fullRefunds.totalCents,
+        net: day44After.netCents });
+    check('44.3 「不计入净收」里没有这一单',
+      !day44After.open.some((o: any) => o.orderNo === no44),
+      JSON.stringify(day44After.open.filter((o: any) => o.orderNo === no44)));
+    eq('44.4 日报明细里也没有这一单的收款或退款',
+      { received: 0, refunded: 0 },
+      {
+        received: day44After.received.entries.filter((e: any) => e.orderNo === no44).length,
+        refunded: day44After.fullRefunds.entries.filter((e: any) => e.orderNo === no44).length
+      });
+
+    /* ---- 取消的落库形状：事件、时间线、资金三张表 ---- */
+    eq('44.5 取消事件记的是学生本人、从待支付到已取消',
+      { actorType: 'student', actorId: 'stu-a', from: 'pending_payment', to: 'cancelled',
+        reason: '还没付款，不想要了' },
+      {
+        actorType: cx44.body.order.events[0].actorType,
+        actorId: cx44.body.order.events[0].actorId,
+        from: cx44.body.order.events[0].fromStatus,
+        to: cx44.body.order.events[0].toStatus,
+        reason: cx44.body.order.events[0].reason
+      });
+    eq('44.6 时间线只到「下单」，支付成功及之后都没发生',
+      { created: true, paid: false, current: 'created' },
+      {
+        created: !!(cx44.body.order.timeline as any[]).find((s: any) => s.key === 'created' && s.done),
+        paid: !!(cx44.body.order.timeline as any[]).find((s: any) => s.key === 'paid' && s.done),
+        current: (() => {
+          const done = (cx44.body.order.timeline as any[]).filter((s: any) => s.done);
+          return done.length ? done[done.length - 1].key : '';
+        })()
+      });
+    eq('44.7 没有收款流水', 0, await txns44(no44));
+    eq('44.8 没有退款请求', 0, await refunds44(no44));
+    eq('44.9 没有生成配送任务', 0, Number((await db44.query(
+      `select count(*)::int as n from delivery_tasks where order_no = $1`, [no44]))[0].n));
+    eq('44.10 骑手板上没有这一单', 0,
+      (await getAt(base44, '/api/rider/board', rA44)).body.open
+        .filter((t: any) => t.order.no === no44).length);
+    const pay44 = await payments44(no44);
+    eq('44.11 支付查询：无尝试、无流水、无退款，对账全零',
+      { attempts: 0, txn: null, refund: null, paid: 0, net: 0 },
+      { attempts: pay44.attempts.length, txn: pay44.transaction, refund: pay44.refund,
+        paid: pay44.reconciliation.paidCents, net: pay44.reconciliation.netCents });
+
+    /* ---- 取消后支付被拒：渠道一次都不扣 ---- */
+    const payAgain44 = await payAt44(no44, { clientToken: 'pay-44-after-cancel' }, cA44);
+    eq('44.12 已取消的单再支付 → 409 ORDER_NOT_PAYABLE',
+      { status: 409, code: 'ORDER_NOT_PAYABLE' },
+      { status: payAgain44.status, code: payAgain44.body.error?.code });
+    const repo44 = await import('../src/repo.ts');
+    const cgBlocked44 = countingCharge44();
+    await (repo44.payOrder(db44, 'stu-a', no44, { clientToken: 'pay-44-after-cancel-2' },
+      cgBlocked44.gateway) as Promise<unknown>).catch(() => undefined);
+    eq('44.13 渠道一次都没扣：库里有据可查',
+      { charge: 0, query: 0, attempts: 0, txns: 0 },
+      { charge: cgBlocked44.calls.charge, query: cgBlocked44.calls.query,
+        attempts: (await attempts44(no44)).n, txns: await txns44(no44) });
+
+    /* ---- 已有尝试都明确失败：允许取消，失败尝试保留 ---- */
+    const noFail44 = await unpaidOrder44();
+    await payAt44(noFail44, { clientToken: 'pay-44-fail', simulate: 'failure' }, cA44);
+    eq('44.14 失败尝试已经落在库里', { n: 1, s: 'failed' },
+      { n: (await attempts44(noFail44)).n, s: (await attempts44(noFail44)).s });
+    const cxFail44 = await cancelAt44(noFail44, {}, cA44);
+    eq('44.15 明确失败过的单允许取消',
+      { status: 201, changed: true, order: 'cancelled', refund: null },
+      { status: cxFail44.status, changed: cxFail44.body.changed,
+        order: cxFail44.body.order.status, refund: cxFail44.body.refund });
+    eq('44.16 原有失败尝试原样保留',
+      { n: 1, s: 'failed' },
+      { n: (await attempts44(noFail44)).n, s: (await attempts44(noFail44)).s });
+    eq('44.17 取消不产生收款与退款', { txns: 0, refunds: 0 },
+      { txns: await txns44(noFail44), refunds: await refunds44(noFail44) });
+    const payBlockedFail44 = await payAt44(noFail44, { clientToken: 'pay-44-fail-again' }, cA44);
+    const attBlockedFail44 = await attempts44(noFail44);
+    eq('44.18 取消后再支付仍被拒，且没有新建尝试',
+      { status: 409, attempts: { n: 1, s: 'failed' } },
+      { status: payBlockedFail44.status, attempts: { n: attBlockedFail44.n, s: attBlockedFail44.s } });
+
+    /* ---- 支付已发起且结果未知：不许抢先取消，订单保持可恢复 ---- */
+    const noPend44 = await unpaidOrder44();
+    const cgPend44 = countingCharge44();
+    await repo44.payOrder(db44, 'stu-a', noPend44,
+      { clientToken: 'pay-44-pend', simulate: 'pending' }, cgPend44.gateway);
+    eq('44.19 在途尝试：渠道扣了 1 次、尝试停在确认中',
+      { charge: 1, n: 1, s: 'processing' },
+      { charge: cgPend44.calls.charge, n: (await attempts44(noPend44)).n,
+        s: (await attempts44(noPend44)).s });
+    const blocked44 = await cancelAt44(noPend44, {}, cA44);
+    eq('44.20 结果未知时取消 → 409 PAYMENT_RESULT_UNKNOWN',
+      { status: 409, code: 'PAYMENT_RESULT_UNKNOWN' },
+      { status: blocked44.status, code: blocked44.body.error?.code });
+    eq('44.21 订单一个字段没动：仍是待支付、没有取消事件、没有资金记录',
+      { status: 'pending_payment', events: 0, txns: 0, refunds: 0 },
+      { status: (await payments44(noPend44)).orderStatus,
+        events: await events44(noPend44), txns: await txns44(noPend44),
+        refunds: await refunds44(noPend44) });
+    /* 核对原尝试：同一个请求号再提交 = 查询，这次查出失败 */
+    const settled44 = await repo44.payOrder(db44, 'stu-a', noPend44,
+      { clientToken: 'pay-44-pend', simulate: 'failure' }, cgPend44.gateway);
+    eq('44.22 核对走的是查询而不是再扣一次', { charge: 1, query: 1 }, cgPend44.calls);
+    eq('44.23 核对结论：尝试明确失败', 'failed', settled44.payment.attempts[0].status);
+    const cxRetry44 = await cancelAt44(noPend44, {}, cA44);
+    eq('44.24 核对出失败后允许再次取消',
+      { status: 201, changed: true, order: 'cancelled', refund: null },
+      { status: cxRetry44.status, changed: cxRetry44.body.changed,
+        order: cxRetry44.body.order.status, refund: cxRetry44.body.refund });
+    eq('44.25 取消后失败尝试仍在、渠道总扣款仍是 1 次',
+      { n: 1, s: 'failed', charge: 1, txns: 0, refunds: 0 },
+      { n: (await attempts44(noPend44)).n, s: (await attempts44(noPend44)).s,
+        charge: cgPend44.calls.charge, txns: await txns44(noPend44),
+        refunds: await refunds44(noPend44) });
+
+    /* ---- 支付确认成功且商家未接单：沿用 #36 已支付取消与全额退款 ---- */
+    const noPaid44 = await paidOrder44();
+    const beforePaid44 = await payments44(noPaid44);
+    eq('44.26 已支付 25 元、可全额退', { paid: 2500, refundable: 2500 },
+      { paid: beforePaid44.reconciliation.paidCents,
+        refundable: beforePaid44.reconciliation.refundableCents });
+    const cxPaid44 = await cancelAt44(noPaid44, { reason: '付完了不想要了' }, cA44);
+    eq('44.27 已支付取消：全额退回 25 元、关联原流水',
+      { status: 201, previous: 'pending_acceptance', amount: 2500, refund: 'succeeded',
+        txn: beforePaid44.transaction.txnNo },
+      { status: cxPaid44.status, previous: cxPaid44.body.previousStatus,
+        amount: cxPaid44.body.refund.amountCents, refund: cxPaid44.body.refund.status,
+        txn: cxPaid44.body.refund.originTxnNo });
+    const afterPaid44 = await payments44(noPaid44);
+    eq('44.28 已支付取消的对账：收款 25、退款 25、净收 0',
+      { paid: 2500, refunded: 2500, net: 0 },
+      { paid: afterPaid44.reconciliation.paidCents,
+        refunded: afterPaid44.reconciliation.refundedCents,
+        net: afterPaid44.reconciliation.netCents });
+    eq('44.29 已支付取消后商家接单 → 409', 409,
+      (await postAt(base44, `/api/merchant/orders/${noPaid44}/accept`, {}, mC44)).status);
+    eq('44.30 事件区分两条取消路径（待支付 / 待接单各一条）',
+      { unpaid: 1, paid: 1 },
+      {
+        unpaid: Number((await db44.query(
+          `select count(*)::int as n from order_events
+            where order_no = $1 and from_status = 'pending_payment'`, [no44]))[0].n),
+        paid: Number((await db44.query(
+          `select count(*)::int as n from order_events
+            where order_no = $1 and from_status = 'pending_acceptance'`, [noPaid44]))[0].n)
+      });
+
+    /* ---- 谁不能取消未支付订单 ---- */
+    const noAuth44 = await unpaidOrder44();
+    eq('44.31 另一个学生取消 → 404（不泄露存在性）', 404,
+      (await cancelAt44(noAuth44, {}, cB44)).status);
+    eq('44.32 没有会话取消 → 401', 401, (await cancelAt44(noAuth44, {}, {})).status);
+    eq('44.33 商家会话不能代学生取消 → 401', 401,
+      (await cancelAt44(noAuth44, {}, mC44)).status);
+    eq('44.34 骑手会话不能代学生取消 → 401', 401,
+      (await cancelAt44(noAuth44, {}, rA44)).status);
+    const own44 = await cancelAt44(noAuth44, {}, cA44);
+    eq('44.35 本人取消仍成功', { status: 201, changed: true }, { status: own44.status, changed: own44.body.changed });
+    const dup44 = await cancelAt44(noAuth44, { reason: '再点一次' }, cA44);
+    eq('44.36 重复取消幂等：200、changed=false、无退款对象、事件仍一条',
+      { status: 200, changed: false, refund: null, events: 1 },
+      { status: dup44.status, changed: dup44.body.changed, refund: dup44.body.refund,
+        events: await events44(noAuth44) });
+
+    /* ---- 默认与生产模式：资金动作入口不存在 ---- */
+    const srvDef44 = createApp(db44, { demoEnabled: false, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    const baseDef44 = await baseOf(srvDef44);
+    eq('44.37 默认模式取消 → 403 DEMO_DISABLED', 403,
+      (await postAt(baseDef44, `/api/orders/${noAuth44}/cancel`, {}, {})).status);
+    const srvProd44 = createApp(db44, { demoEnabled: true, isProd: true, serveStatic: false }).listen(0, '127.0.0.1');
+    const baseProd44 = await baseOf(srvProd44);
+    eq('44.38 生产模式即使误开开关也 403', 403,
+      (await postAt(baseProd44, `/api/orders/${noAuth44}/cancel`, {}, {})).status);
+    await new Promise<void>(r => srvDef44.close(() => r()));
+    await new Promise<void>(r => srvProd44.close(() => r()));
+
+    /* ---- 重启后订单状态与尝试记录都还在 ---- */
+    const preRestart44 = {
+      no44: (await payments44(no44)).orderStatus,
+      noFail44: await attempts44(noFail44),
+      noPend44: (await payments44(noPend44)).orderStatus
+    };
+    await new Promise<void>(r => srv44.close(() => r()));
+    srv44 = createApp(db44, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base44 = await baseOf(srv44);
+    const attRestart44 = await attempts44(noFail44);
+    eq('44.39 重启后三笔单状态不变（含失败尝试的保留）',
+      { no44: 'cancelled', noFail44: 'cancelled', noPend44: 'cancelled',
+        failAttempts: { n: 1, s: 'failed' } },
+      { no44: (await payments44(no44)).orderStatus,
+        noFail44: (await payments44(noFail44)).orderStatus,
+        noPend44: (await payments44(noPend44)).orderStatus,
+        failAttempts: { n: attRestart44.n, s: attRestart44.s } });
+    check('44.40 重启前后对得上', true,
+      JSON.stringify(preRestart44));
+
+    await new Promise<void>(r => srv44.close(() => r()));
+    await db44.close();
+    fs.rmSync(tmp44, { recursive: true, force: true });
   }
 
   /* ---------------- 汇总 ---------------- */

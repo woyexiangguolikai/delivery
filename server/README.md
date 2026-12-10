@@ -119,9 +119,9 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（825 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（371 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
-npm run test:concurrency       # 真并发（71 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记、拒单退款与售后部分退款）
+npm test                       # 接口级集成测试（974 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（442 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm run test:concurrency       # 真并发（105 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记、拒单退款、售后部分退款与未支付取消）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
 
@@ -164,6 +164,8 @@ orders           订单（no / student_id / client_token / 状态 / 归属快照
                        → rider_assigned → picked_up →（at_station → seg2_assigned → seg2_picked_up）→ delivered
                        或 pending_acceptance → rejected（商家拒单，走全额退款）
                        或 pending_acceptance → cancelled（学生本人在接单前取消，走全额退款）
+                       或 pending_payment → cancelled（学生取消未支付订单；没有发起过支付、
+                       或已有尝试都明确失败才允许；不产生任何收款/退款记录）
 order_items      订单明细快照（菜名 / 规格 / 数量 / 成交单价 / 行小计）
 merchant_staff   商家员工（id / shop_id / name / role）  ← 员工属于哪家店，只存在这里
 merchant_sessions 商家会话（id / staff_id / 时间戳），商家身份的唯一来源
@@ -834,11 +836,18 @@ curl -b /tmp/dsh-sid.txt http://127.0.0.1:5178/api/orders/SO20261207-0001/paymen
 | `POST /api/merchant/after-sales/:requestNo/approve` | 本店商家 | 同意并立即发起部分退款（演示闸门） |
 | `POST /api/merchant/after-sales/:requestNo/reject` | 本店商家 | 驳回并释放占用 |
 
-### 学生接单前取消（Issue #36）
+### 学生取消（Issue #36 接单前全额退款 + Issue #38 未支付取消）
 
 | 接口 | 谁 | 说明 |
 |---|---|---|
-| `POST /api/orders/:no/cancel` | 下单学生 | 只对「已支付 · 待商家接单」开放；取消与商家接单互斥；同一事务里写取消事件与唯一全额退款（演示闸门） |
+| `POST /api/orders/:no/cancel` | 下单学生 | 「待支付」或「已支付 · 待商家接单」开放；取消与商家接单互斥；已支付取消在同一事务里写取消事件与唯一全额退款（演示闸门） |
+
+两种路径的差别（#38）：
+
+- **未支付取消**：没有发起过支付、或已有尝试都明确失败时允许；取消后后续支付请求被拒，
+  原有失败尝试保留；订单不产生收款、退款、配送任务或计件记录。
+- **支付结果未知**：已有尝试停在确认中时取消被拒（`PAYMENT_RESULT_UNKNOWN`），订单保持可恢复；
+  核对出失败后允许再次取消；核对出成功且商家尚未接单时，沿用 #36 全额退款流程。
 
 沿用 #28 的渠道证据规则：同一退款号只受理一次，结果未知只查询原尝试，
 可信台账证明「没收到」才补发；证据不可用时保持处理中并标「待核实」，不补发也不判成功。
@@ -848,8 +857,9 @@ curl -b /tmp/dsh-sid.txt http://127.0.0.1:5178/api/orders/SO20261207-0001/paymen
 |---|---|---|
 | `ORDER_NOT_FOUND` | 404 | 订单不存在，**或不属于当前学生**（不泄露存在性） |
 | `SESSION_REQUIRED` | 401 | 没有学生会话（商家/骑手会话也不算） |
-| `ORDER_NOT_PAID` | 409 | 还没支付就想取消 |
-| `ORDER_NOT_CANCELLABLE` | 409 | 商家已接单、已出餐、已拒单或已送达，不再是「待商家接单」 |
+| `PAYMENT_RESULT_UNKNOWN` | 409 | 待支付取消，但已有支付尝试停在确认中（先核对原尝试） |
+| `ORDER_NOT_PAID` | 409 | 已支付取消的防御分支：锁内没有成功支付流水 |
+| `ORDER_NOT_CANCELLABLE` | 409 | 商家已接单、已出餐、已拒单或已送达，不是「待支付 / 待商家接单」 |
 | `ORDER_STATE_CONFLICT` | 409 | 锁内发现状态已被别处推进 |
 | `DEMO_DISABLED` | 403 | 默认 / 生产模式：取消会连带模拟退款，入口不存在 |
 
@@ -991,9 +1001,9 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（934 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（419 项，CDP 真点击，多浏览器上下文）
-  tests/concurrency.pg.test.ts  真并发（89 项，独立 PostgreSQL 19 + 两条连接）
+  tests/integration.test.ts     接口级（974 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（442 项，CDP 真点击，多浏览器上下文）
+  tests/concurrency.pg.test.ts  真并发（105 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```
