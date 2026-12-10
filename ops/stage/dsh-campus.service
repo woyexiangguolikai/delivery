@@ -1,0 +1,52 @@
+# 隔离内测用的 systemd 单元（Debian/Ubuntu）
+#   sudo install -m 0644 ops/stage/dsh-campus.service /etc/systemd/system/dsh-campus.service
+#   sudo systemctl daemon-reload
+#
+# 三个要点：
+#   1) ExecStartPre 跑的是**同一个**只读预检；不过就不启动，且绝不自动迁移；
+#   2) 只监听 127.0.0.1，外部一律经 Nginx + VPN 进来；
+#   3) 加固选项让进程只能写自己的数据目录。
+
+[Unit]
+Description=DSH Campus staging API (isolated internal test)
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=simple
+User=dsh
+Group=dsh
+WorkingDirectory=/opt/dsh-stage/current/server
+EnvironmentFile=/etc/dsh-stage/env
+Environment=NODE_ENV=production
+
+# 启动前检查：发布包迁移清单 + 连接 + 迁移是否齐全。只读，不迁移。
+ExecStartPre=/usr/bin/node --import tsx src/preflight-cli.ts
+
+ExecStart=/usr/bin/node --import tsx src/server.ts
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+# 加固：禁止提权、只给必要目录写权限、私有 /tmp
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/dsh-stage
+StateDirectory=dsh-stage
+UMask=0027
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
