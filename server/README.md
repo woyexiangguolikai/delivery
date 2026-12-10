@@ -163,11 +163,12 @@ orders           订单（no / student_id / client_token / 状态 / 归属快照
                  状态：pending_payment → pending_acceptance → preparing → ready
                        → rider_assigned → picked_up →（at_station → seg2_assigned → seg2_picked_up）→ delivered
                        或 pending_acceptance → rejected（商家拒单，走全额退款）
+                       或 pending_acceptance → cancelled（学生本人在接单前取消，走全额退款）
 order_items      订单明细快照（菜名 / 规格 / 数量 / 成交单价 / 行小计）
 merchant_staff   商家员工（id / shop_id / name / role）  ← 员工属于哪家店，只存在这里
 merchant_sessions 商家会话（id / staff_id / 时间戳），商家身份的唯一来源
-order_events     操作台账（order_no / event=accepted|served|rejected / from_status / to_status /
-                 操作人 / 时间 / reason 拒单原因）
+order_events     操作台账（order_no / event=accepted|served|rejected|cancelled / from_status / to_status /
+                 操作人（merchant|student）/ 时间 / reason 拒单或取消原因）
                  (order_no, event) 唯一 → 同一订单同一事件最多一条
 stations         中转站（id / site_id / name）
 riders           骑手（id / name / employment=part_time|full_time / station_id / active /
@@ -833,6 +834,25 @@ curl -b /tmp/dsh-sid.txt http://127.0.0.1:5178/api/orders/SO20261207-0001/paymen
 | `POST /api/merchant/after-sales/:requestNo/approve` | 本店商家 | 同意并立即发起部分退款（演示闸门） |
 | `POST /api/merchant/after-sales/:requestNo/reject` | 本店商家 | 驳回并释放占用 |
 
+### 学生接单前取消（Issue #36）
+
+| 接口 | 谁 | 说明 |
+|---|---|---|
+| `POST /api/orders/:no/cancel` | 下单学生 | 只对「已支付 · 待商家接单」开放；取消与商家接单互斥；同一事务里写取消事件与唯一全额退款（演示闸门） |
+
+沿用 #28 的渠道证据规则：同一退款号只受理一次，结果未知只查询原尝试，
+可信台账证明「没收到」才补发；证据不可用时保持处理中并标「待核实」，不补发也不判成功。
+重复请求（丢响应、双击、重启后再点）一律指回**原退款号**，`changed:false`。
+
+| code | HTTP | 触发 |
+|---|---|---|
+| `ORDER_NOT_FOUND` | 404 | 订单不存在，**或不属于当前学生**（不泄露存在性） |
+| `SESSION_REQUIRED` | 401 | 没有学生会话（商家/骑手会话也不算） |
+| `ORDER_NOT_PAID` | 409 | 还没支付就想取消 |
+| `ORDER_NOT_CANCELLABLE` | 409 | 商家已接单、已出餐、已拒单或已送达，不再是「待商家接单」 |
+| `ORDER_STATE_CONFLICT` | 409 | 锁内发现状态已被别处推进 |
+| `DEMO_DISABLED` | 403 | 默认 / 生产模式：取消会连带模拟退款，入口不存在 |
+
 ### 三处口径必须对齐
 
 同一笔原收款有三个观察面，任何一处只算自己那部分都会出现「对不上」：
@@ -954,6 +974,8 @@ server/
   migrations/011_merchant_reject_refund.sql 商家拒单状态 / 事件原因 / 退款表
   migrations/012_refund_evidence.sql    退款证据状态（渠道证据不可用时标「待核实」）
   migrations/013_after_sales.sql        售后申请 / 申请明细 / 份数占用 / 部分退款
+  migrations/014_station_daily_close.sql 站点负责的楼栋 / 资金动作的成功时刻
+  migrations/015_student_cancel.sql     学生取消事件类型与操作人（order_events 两处约束）
   seed/001_demo.sql             两个虚构校区、8 家门店、18 道菜
   seed/002_quote_rules.sql      包装费口径、5 条优惠（含 1 条停用）
   seed/003_students.sql         两个本地测试学生
@@ -969,9 +991,9 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（825 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（371 项，CDP 真点击，多浏览器上下文）
-  tests/concurrency.pg.test.ts  真并发（71 项，独立 PostgreSQL 19 + 两条连接）
+  tests/integration.test.ts     接口级（934 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（419 项，CDP 真点击，多浏览器上下文）
+  tests/concurrency.pg.test.ts  真并发（89 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图
 ```

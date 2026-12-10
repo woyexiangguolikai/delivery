@@ -4058,6 +4058,451 @@ try {
     fs.rmSync(tmp42, { recursive: true, force: true });
   }
 
+  /* ================= 第四十三节 · 学生在商家接单前取消 =================
+   *
+   * 验收订单固定成「有优惠、含包装费与配送费」的一笔：
+   *   商品 26 元 + 包装 2 元 + 配送 2 元 − 优惠 3 元 = 实付 27 元。
+   * 退款必须按这 27 元退（不是商品标价 26，也不是忽略优惠的 30）。
+   *
+   * 要证的四件事：
+   *   1. 取消与接单互斥，只有「本人 + 已支付 + 未接单」能取消；
+   *   2. 取消事件 + 唯一全额退款同事务落库，金额只取原成功流水；
+   *   3. 重复提交 / 丢响应 / 重启 / 渠道证据不可用，都沿用原退款号且不补发；
+   *   4. 跨日退款在 #34 日报里只计确认成功当天，处理中与失败不扣净收。
+   */
+  console.log('\n四十三、学生在商家接单前取消与本地模拟全额退款');
+  {
+    const tmp43 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i36-'));
+    /* 渠道受理台账单独一份：退款号是「日期 + 序号」，不隔离就会跨库串号 */
+    process.env.MOCK_REFUND_STORE = path.join(tmp43, 'mock-refunds.json');
+
+    let db43 = await openDb({ dataDir: tmp43 });
+    await migrate(db43);
+    await seed(db43);
+
+    let srv43 = createApp(db43, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base43 = await baseOf(srv43);
+
+    const stuA43 = await openSession(base43, 'stu-a');
+    const cA43 = cookieOf(stuA43);
+    const stuB43 = await openSession(base43, 'stu-b');
+    const cB43 = cookieOf(stuB43);
+    const mC43 = cookieOf(await openMerchant(base43, 'staff-xiang-1'));
+    const rA43 = cookieOf(await openRider(base43, 'rider-a'));
+
+    /* 站长会话：日报只认会话推出的站点 */
+    const openManager43 = async (managerId: string) => {
+      const r = await fetch(base43 + '/api/manager/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ managerId })
+      });
+      const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+      const m = /dsh_mgr=([^;]+)/.exec(raw);
+      return { Cookie: `dsh_mgr=${m ? m[1] : ''}` };
+    };
+    const mgr43 = await openManager43('mgr-z1');
+    const beijingToday43 = () =>
+      new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    const close43 = async () =>
+      (await getAt(base43, `/api/manager/daily-close?date=${beijingToday43()}`, mgr43)).body.close;
+
+    /* 27 元订单：3 号楼（配送 2 元），湘里小炒一荤（26 元），包装 2 元，校区券减 3 元 */
+    const body43 = (token: string) => ({
+      siteId: 'xh', buildingId: 'xh-b3', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+      clientToken: token,
+      expected: {
+        totalCents: 2700, subtotalCents: 2600, packingCents: 200,
+        deliveryCents: 200, discountCents: 300,
+        items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+      }
+    });
+    const cancelAt = (base: string, no: string, payload: any, headers: any) =>
+      postAt(base, `/api/orders/${no}/cancel`, payload, headers);
+
+    let seq43 = 0;
+    /** 下一笔「已支付 · 待商家接单」的 27 元订单 */
+    async function paidOrder43(): Promise<string> {
+      seq43++;
+      const made = await postAt(base43, '/api/orders', body43('tok-43-' + seq43), cA43);
+      const no = made.body.order.no;
+      await postAt(base43, `/api/orders/${no}/pay`, { clientToken: 'pay-43-' + seq43 }, cA43);
+      return no;
+    }
+    const payments43 = async (no: string, whose: any = cA43) =>
+      (await getAt(base43, `/api/orders/${no}/payments`, whose)).body.payment;
+    const refundRows43 = async (no: string) => Number((await db43.query(
+      `select count(*)::int as n from refunds where order_no = $1`, [no]))[0].n);
+
+    /* 计数网关：核对「渠道实际发起退款 / 查询」的次数，而不是只看库里的列 */
+    function counting43() {
+      const inner = localMockRefundGateway;
+      const calls = { refund: 0, queryRefund: 0 };
+      return {
+        calls,
+        gateway: {
+          name: inner.name,
+          async refund(i: any) { calls.refund++; return inner.refund(i); },
+          async queryRefund(i: any) { calls.queryRefund++; return inner.queryRefund(i); }
+        } as any
+      };
+    }
+
+    /* ---- 一笔 27 元订单：优惠被扣掉、包装费与配送费都在 ---- */
+    const no43 = await paidOrder43();
+    const before43 = await payments43(no43);
+    eq('43.1 27 元订单已支付：商品 26 + 包装 2 + 配送 2 − 优惠 3',
+      { total: 2700, paid: 2700, discount: 300 },
+      {
+        total: (await getAt(base43, `/api/orders/${no43}`, cA43)).body.order.amounts.totalCents,
+        paid: before43.reconciliation.paidCents,
+        discount: (await getAt(base43, `/api/orders/${no43}`, cA43)).body.order.amounts.discountCents
+      });
+    eq('43.2 取消前是「已支付 · 待商家接单」且没有退款',
+      { status: 'pending_acceptance', refund: null, refundable: 2700 },
+      {
+        status: before43.orderStatus, refund: before43.refund,
+        refundable: before43.reconciliation.refundableCents
+      });
+
+    /* ---- 谁不能取消 ---- */
+    eq('43.3 别的学生取消 → 404（不泄露存在性）', 404, (await cancelAt(base43, no43, {}, cB43)).status);
+    eq('43.4 没有会话取消 → 401', 401, (await cancelAt(base43, no43, {}, {})).status);
+    eq('43.5 商家会话不能代学生取消 → 401', 401,
+      (await cancelAt(base43, no43, {}, mC43)).status);
+    eq('43.6 骑手会话不能代学生取消 → 401', 401,
+      (await cancelAt(base43, no43, {}, rA43)).status);
+
+    const noUnpaid43 = (await postAt(base43, '/api/orders', body43('tok-43-unpaid'), cA43)).body.order.no;
+    eq('43.7 没支付的单不能取消 → 409 ORDER_NOT_PAID',
+      { status: 409, code: 'ORDER_NOT_PAID' },
+      { status: (await cancelAt(base43, noUnpaid43, {}, cA43)).status,
+        code: (await cancelAt(base43, noUnpaid43, {}, cA43)).body.error?.code });
+
+    const noAcc43 = await paidOrder43();
+    await postAt(base43, `/api/merchant/orders/${noAcc43}/accept`, {}, mC43);
+    const accCancel43 = await cancelAt(base43, noAcc43, {}, cA43);
+    eq('43.8 已接单再取消 → 409 ORDER_NOT_CANCELLABLE',
+      { status: 409, code: 'ORDER_NOT_CANCELLABLE' },
+      { status: accCancel43.status, code: accCancel43.body.error?.code });
+    eq('43.9 已接单的单没有被取消（状态仍是制作中）', 'preparing',
+      (await db43.query(`select status from orders where no = $1`, [noAcc43]))[0].status);
+    eq('43.10 已接单的单没有产生退款', 0, await refundRows43(noAcc43));
+
+    const noRdy43 = await paidOrder43();
+    await postAt(base43, `/api/merchant/orders/${noRdy43}/accept`, {}, mC43);
+    await postAt(base43, `/api/merchant/orders/${noRdy43}/serve`, {}, mC43);
+    eq('43.11 已出餐再取消 → 409', 'ORDER_NOT_CANCELLABLE',
+      (await cancelAt(base43, noRdy43, {}, cA43)).body.error?.code);
+
+    const noRej43 = await paidOrder43();
+    await postAt(base43, `/api/merchant/orders/${noRej43}/reject`, { reason: '备料不足' }, mC43);
+    const rejCancel43 = await cancelAt(base43, noRej43, {}, cA43);
+    eq('43.12 商家已拒单的单不能改成「学生取消」→ 409',
+      { status: 409, code: 'ORDER_NOT_CANCELLABLE' },
+      { status: rejCancel43.status, code: rejCancel43.body.error?.code });
+    eq('43.13 拒单那条退款没有被改写（仍是一条成功退款）',
+      { rows: 1, status: 'succeeded' },
+      { rows: await refundRows43(noRej43),
+        status: (await refundRows43(noRej43)) ? (await payments43(noRej43)).refund.status : '' });
+
+    /* ---- 取消成功：状态 + 事件 + 唯一退款同事务 ---- */
+    const cx43 = await cancelAt(base43, no43, { reason: '点错了，不想要了' }, cA43);
+    eq('43.14 本人取消成功', { status: 201, changed: true, order: 'cancelled', previous: 'pending_acceptance' },
+      { status: cx43.status, changed: cx43.body.changed,
+        order: cx43.body.order.status, previous: cx43.body.previousStatus });
+    eq('43.15 退款按实付全额 27 元（优惠已扣、含包装与配送）',
+      { amount: 2700, status: 'succeeded' },
+      { amount: cx43.body.refund.amountCents, status: cx43.body.refund.status });
+    eq('43.16 退款关联原成功支付流水', before43.transaction.txnNo, cx43.body.refund.originTxnNo);
+    eq('43.17 取消记录记了学生本人、原因与时间',
+      { actorType: 'student', actorId: 'stu-a', from: 'pending_acceptance', to: 'cancelled', reason: '点错了，不想要了', hasTime: true },
+      {
+        actorType: cx43.body.order.events[0].actorType, actorId: cx43.body.order.events[0].actorId,
+        from: cx43.body.order.events[0].fromStatus, to: cx43.body.order.events[0].toStatus,
+        reason: cx43.body.order.events[0].reason, hasTime: !!cx43.body.order.events[0].at
+      });
+    eq('43.18 原收款流水一条没变（笔数、金额、流水号）',
+      { rows: 1, amount: 2700, txn: before43.transaction.txnNo },
+      {
+        rows: Number((await db43.query(
+          `select count(*)::int as n from payment_transactions where order_no = $1`, [no43]))[0].n),
+        amount: (await payments43(no43)).transaction.amountCents,
+        txn: (await payments43(no43)).transaction.txnNo
+      });
+    eq('43.19 一个订单只有一条退款', 1, await refundRows43(no43));
+
+    const after43 = await payments43(no43);
+    eq('43.20 学生看到「已取消」+「已退款」',
+      { orderStatus: 'cancelled', label: '已取消', refund: 'succeeded', settled: true },
+      {
+        orderStatus: after43.orderStatus,
+        label: (await getAt(base43, `/api/orders/${no43}`, cA43)).body.order.statusLabel,
+        refund: after43.refund.status, settled: after43.refund.settled
+      });
+    eq('43.21 对账：收款 27 元、退款 27 元、净收 0、剩余可退 0',
+      { paid: 2700, refunded: 2700, net: 0, refundable: 0 },
+      {
+        paid: after43.reconciliation.paidCents, refunded: after43.reconciliation.refundedCents,
+        net: after43.reconciliation.netCents, refundable: after43.reconciliation.refundableCents
+      });
+    eq('43.22 时间线保留「支付成功」这一步，接单及之后都没发生',
+      { paid: true, accepted: false, current: 'paid' },
+      {
+        paid: !!(cx43.body.order.timeline as any[]).find((s: any) => s.key === 'paid' && s.done),
+        accepted: !!(cx43.body.order.timeline as any[]).find((s: any) => s.key === 'accepted' && s.done),
+        current: (() => {
+          const done = (cx43.body.order.timeline as any[]).filter((s: any) => s.done);
+          return done.length ? done[done.length - 1].key : '';
+        })()
+      });
+
+    /* ---- 取消之后：商家不能接单/出餐、没有配送与计件 ---- */
+    eq('43.23 取消后商家接单 → 409', 409,
+      (await postAt(base43, `/api/merchant/orders/${no43}/accept`, {}, mC43)).status);
+    eq('43.24 取消后商家出餐 → 409', 409,
+      (await postAt(base43, `/api/merchant/orders/${no43}/serve`, {}, mC43)).status);
+    eq('43.25 没有生成配送任务', 0, Number((await db43.query(
+      `select count(*)::int as n from delivery_tasks where order_no = $1`, [no43]))[0].n));
+    eq('43.26 骑手板上没有这一单', 0,
+      (await getAt(base43, '/api/rider/board', rA43)).body.open.filter((t: any) => t.order.no === no43).length);
+    eq('43.27 没有产生计件工资（完成段数为 0）', 0, Number((await db43.query(
+      `select count(*)::int as n from delivery_tasks
+        where order_no = $1 and status = 'completed'`, [no43]))[0].n));
+    eq('43.28 取消后不能重新支付（钱已经收过）', 'ORDER_NOT_PAYABLE',
+      (await postAt(base43, `/api/orders/${no43}/pay`, { clientToken: 'pay-43-again' }, cA43))
+        .body.error?.code);
+    eq('43.29 待接单分区里不再出现这一单', 0,
+      (await getAt(base43, '/api/merchant/queue', mC43)).body.buckets.pending_acceptance
+        .filter((o: any) => o.no === no43).length);
+
+    /* ---- 重复提交：幂等，不新增退款、不再调用渠道 ---- */
+    const dup43 = await cancelAt(base43, no43, { reason: '再点一次' }, cA43);
+    eq('43.30 重复取消 → 200、changed=false', { status: 200, changed: false },
+      { status: dup43.status, changed: dup43.body.changed });
+    eq('43.31 重复取消：仍一条退款、渠道只发起过一次、事件一条',
+      { rows: 1, calls: 1, events: 1 },
+      {
+        rows: await refundRows43(no43),
+        calls: (await payments43(no43)).refund.gatewayCalls,
+        events: Number((await db43.query(
+          `select count(*)::int as n from order_events where order_no = $1 and event = 'cancelled'`, [no43]))[0].n)
+      });
+    eq('43.32 重复取消后金额不变', { refunded: 2700, net: 0 },
+      { refunded: (await payments43(no43)).reconciliation.refundedCents,
+        net: (await payments43(no43)).reconciliation.netCents });
+
+    /* ---- 明确失败：钱没退，净收仍是 27 元 ---- */
+    const noFail43 = await paidOrder43();
+    const fail43 = await cancelAt(base43, noFail43, { simulate: 'failure' }, cA43);
+    eq('43.33 明确失败：订单已取消、退款失败',
+      { order: 'cancelled', refund: 'failed' },
+      { order: fail43.body.order.status, refund: fail43.body.refund.status });
+    const failPay43 = await payments43(noFail43);
+    eq('43.34 失败时学生看到「退款失败」，不写「已退款」',
+      { label: '退款失败', settled: false },
+      { label: failPay43.refund.statusLabel, settled: failPay43.refund.settled });
+    eq('43.35 失败时净收仍 27 元、剩余可退 27 元', { net: 2700, refundable: 2700 },
+      { net: failPay43.reconciliation.netCents, refundable: failPay43.reconciliation.refundableCents });
+
+    /* ---- 结果未知：只许查询原尝试，不许再退一笔 ---- */
+    const noPend43 = await paidOrder43();
+    const pend43 = await cancelAt(base43, noPend43, { simulate: 'pending' }, cA43);
+    eq('43.36 结果未知：退款停在处理中', 'processing', pend43.body.refund.status);
+    const pendPay43 = await payments43(noPend43);
+    eq('43.37 处理中学生看到「退款处理中」、净收仍 27 元',
+      { label: '退款处理中', settled: false, net: 2700 },
+      { label: pendPay43.refund.statusLabel, settled: pendPay43.refund.settled,
+        net: pendPay43.reconciliation.netCents });
+
+    const repo43 = await import('../src/repo.ts');
+    const cg43 = counting43();
+    const q43 = await repo43.cancelOrder(db43, 'stu-a', noPend43, { simulate: 'success' }, cg43.gateway);
+    eq('43.38 再次提交走查询而不是再退一笔', { refund: 0, queryRefund: 1 }, cg43.calls);
+    eq('43.39 查询后收敛为已退款', 'succeeded', q43.refund!.status);
+    eq('43.40 库里仍一条退款、渠道只发起过一次（原退款号）',
+      { rows: 1, calls: 1 },
+      { rows: await refundRows43(noPend43),
+        calls: (await payments43(noPend43)).refund.gatewayCalls });
+
+    /* ---- 渠道证据不可用：保持处理中、不补发、不覆盖台账 ---- */
+    const noEv43 = await paidOrder43();
+    await cancelAt(base43, noEv43, { simulate: 'pending' }, cA43);
+    const refundNoEv43 = (await payments43(noEv43)).refund.refundNo;
+    const ledgerFile43 = process.env.MOCK_REFUND_STORE!;
+    const ledgerGood43 = fs.readFileSync(ledgerFile43, 'utf8');
+    fs.writeFileSync(ledgerFile43, '{ this is not json', 'utf8');
+    const badBytes43 = fs.readFileSync(ledgerFile43);
+
+    const ev43 = await cancelAt(base43, noEv43, {}, cA43);
+    eq('43.41 台账读不出时仍停在处理中，并标出待核实',
+      { refund: 'processing', issue: true, settled: false },
+      {
+        refund: ev43.body.refund.status,
+        issue: !!ev43.body.evidenceIssue && !!ev43.body.refund.evidenceIssue,
+        settled: ev43.body.refund.settled
+      });
+    eq('43.42 证据不可用时没有补发（渠道调用次数不变、台账文件逐字节未变）',
+      { calls: 1, sameBytes: true },
+      {
+        calls: (await payments43(noEv43)).refund.gatewayCalls,
+        sameBytes: Buffer.compare(badBytes43, fs.readFileSync(ledgerFile43)) === 0
+      });
+    eq('43.43 证据不可用时学生仍看处理中、已退 0、净收 27 元',
+      { label: '退款处理中', refunded: 0, net: 2700 },
+      {
+        label: (await payments43(noEv43)).refund.statusLabel,
+        refunded: (await payments43(noEv43)).reconciliation.refundedCents,
+        net: (await payments43(noEv43)).reconciliation.netCents
+      });
+
+    fs.writeFileSync(ledgerFile43, ledgerGood43, 'utf8');
+    const heal43 = await cancelAt(base43, noEv43, {}, cA43);
+    eq('43.44 台账恢复后按原退款号查回已退款，待核实标记清空',
+      { refund: 'succeeded', issue: '' },
+      { refund: heal43.body.refund.status, issue: heal43.body.refund.evidenceIssue });
+    eq('43.45 恢复过程中没有额外发起退款（渠道受理次数仍是 1）',
+      { calls: 1, refundNo: refundNoEv43 },
+      { calls: (await payments43(noEv43)).refund.gatewayCalls,
+        refundNo: (await payments43(noEv43)).refund.refundNo });
+
+    /* ---- 重启后按订单号查回 ---- */
+    const preRestart43 = await payments43(no43);
+    await new Promise<void>(r => srv43.close(() => r()));
+    srv43 = createApp(db43, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base43 = await baseOf(srv43);
+    const postRestart43 = (await getAt(base43, `/api/orders/${no43}/payments`, cA43)).body.payment;
+    eq('43.46 重启后订单仍是已取消、退款仍是已退款',
+      { order: 'cancelled', refund: 'succeeded' },
+      { order: postRestart43.orderStatus, refund: postRestart43.refund.status });
+    eq('43.47 重启后原收款流水号与退款号都不变',
+      { txn: preRestart43.transaction.txnNo, refund: preRestart43.refund.refundNo, amount: 2700 },
+      { txn: postRestart43.transaction.txnNo, refund: postRestart43.refund.refundNo,
+        amount: postRestart43.refund.amountCents });
+
+    /* ---- 默认与生产模式：资金动作入口不存在 ---- */
+    const srvDef43 = createApp(db43, { demoEnabled: false, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    const baseDef43 = await baseOf(srvDef43);
+    eq('43.48 默认模式取消 → 403 DEMO_DISABLED', 403,
+      (await cancelAt(baseDef43, no43, {}, {})).status);
+    const srvProd43 = createApp(db43, { demoEnabled: true, isProd: true, serveStatic: false }).listen(0, '127.0.0.1');
+    const baseProd43 = await baseOf(srvProd43);
+    eq('43.49 生产模式即使误开开关也 403', 403,
+      (await cancelAt(baseProd43, no43, {}, {})).status);
+    await new Promise<void>(r => srvDef43.close(() => r()));
+    await new Promise<void>(r => srvProd43.close(() => r()));
+
+    /* ---- 并发（本机 PGlite 串行执行，先证语义；真并发见 concurrency.pg） ---- */
+    const noRace43 = await paidOrder43();
+    const [accR43, cxlR43] = await Promise.all([
+      postAt(base43, `/api/merchant/orders/${noRace43}/accept`, {}, mC43),
+      cancelAt(base43, noRace43, { reason: '同时取消' }, cA43)
+    ]);
+    eq('43.50 接单与取消并发：只有一个生效', 1,
+      [accR43.status, cxlR43.status].filter(s => s === 200 || s === 201).length);
+    eq('43.51 落败的一方是明确冲突（409）', 1,
+      [accR43.status, cxlR43.status].filter(s => s === 409).length);
+    const raceRow43 = (await db43.query(`select status from orders where no = $1`, [noRace43]))[0];
+    eq('43.52 订单最终只有一个确定状态', true, ['preparing', 'cancelled'].includes(raceRow43.status));
+    eq('43.53 取消生效才有退款，接单生效就没有', raceRow43.status === 'cancelled' ? 1 : 0,
+      await refundRows43(noRace43));
+
+    const noDup43 = await paidOrder43();
+    const cgDup43 = counting43();
+    const [d1_43, d2_43] = await Promise.all([
+      repo43.cancelOrder(db43, 'stu-a', noDup43, { reason: '并发一' }, cgDup43.gateway),
+      repo43.cancelOrder(db43, 'stu-a', noDup43, { reason: '并发二' }, cgDup43.gateway)
+    ]);
+    eq('43.54 同时两次取消：一条退款、渠道只发起一次',
+      { rows: 1, refund: 1 },
+      { rows: await refundRows43(noDup43), refund: cgDup43.calls.refund });
+    eq('43.55 其中一次真的取消了订单，另一次是幂等', 1,
+      [d1_43.changed, d2_43.changed].filter(Boolean).length);
+
+    /* ---- 跨日：日报只认退款确认成功的当天 ---- */
+    /* 先把「已支付」造出来，再取基线快照 —— 否则新收款会让净收自己变大，
+       就看不出「处理中的退款到底有没有扣」。 */
+    const noCross43 = await paidOrder43();
+    const day43Before = await close43();
+    await cancelAt(base43, noCross43, { simulate: 'pending' }, cA43);
+    const mid43 = await close43();
+    eq('43.56 处理中的退款不扣当天净收（收款没变、净收也没变）',
+      { received: day43Before.received.totalCents, net: day43Before.netCents },
+      { received: mid43.received.totalCents, net: mid43.netCents });
+    eq('43.57 处理中的退款不进「整单退款」合计', day43Before.fullRefunds.totalCents,
+      mid43.fullRefunds.totalCents);
+    check('43.58 处理中的退款出现在「不计入净收」里，原因说得清',
+      mid43.open.some((o: any) => o.orderNo === noCross43 && o.status === 'processing' &&
+        o.reason.includes('处理中')),
+      JSON.stringify(mid43.open.filter((o: any) => o.orderNo === noCross43)));
+
+    await cancelAt(base43, noCross43, {}, cA43);   // 查询原尝试 → 收敛成功
+    const fin43 = await close43();
+    eq('43.59 收敛成功后当天整单退款增加 27 元、净收减少 27 元',
+      { full: day43Before.fullRefunds.totalCents + 2700, net: day43Before.netCents - 2700 },
+      { full: fin43.fullRefunds.totalCents, net: fin43.netCents });
+    check('43.60 成功后才从「不计入净收」里消失并进入退款明细',
+      !fin43.open.some((o: any) => o.orderNo === noCross43) &&
+      fin43.fullRefunds.entries.some((e: any) => e.orderNo === noCross43 && e.amountCents === 2700),
+      JSON.stringify(fin43.fullRefunds.entries.filter((e: any) => e.orderNo === noCross43)));
+
+    /* 固定日期的跨日夹具：收款与退款分属两天 */
+    await new Promise<void>(r => srv43.close(() => r()));
+    await db43.close();
+    const tmpResult43 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i36-day-'));
+    process.env.MOCK_REFUND_STORE = path.join(tmpResult43, 'mock-refunds.json');
+    const dbD43 = await openDb({ dataDir: tmpResult43 });
+    await migrate(dbD43);
+    await seed(dbD43);
+    const { seedStudentCancelDemo, CANCEL_DAY1, CANCEL_DAY2 } = await import('./fixtures/student_cancel_demo.ts');
+    await seedStudentCancelDemo(dbD43);
+    const srvD43 = createApp(dbD43, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    const baseD43 = await baseOf(srvD43);
+    const mgrD43 = await (async () => {
+      const r = await fetch(baseD43 + '/api/manager/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ managerId: 'mgr-z1' })
+      });
+      const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+      const m = /dsh_mgr=([^;]+)/.exec(raw);
+      return { Cookie: `dsh_mgr=${m ? m[1] : ''}` };
+    })();
+    const closeD43 = async (d: string) =>
+      (await getAt(baseD43, `/api/manager/daily-close?date=${d}`, mgrD43)).body.close;
+    const cd1 = await closeD43(CANCEL_DAY1);
+    const cd2 = await closeD43(CANCEL_DAY2);
+
+    eq('43.61 第一天：收款 27.00、退款 0、净收 27.00',
+      { received: 2700, refunds: 0, net: 2700 },
+      { received: cd1.received.totalCents, refunds: cd1.fullRefunds.totalCents, net: cd1.netCents });
+    eq('43.62 跨日退款不出现在第一天', 0,
+      cd1.fullRefunds.entries.filter((e: any) => e.orderNo === 'SO20261205-8001').length);
+    eq('43.63 第二天：收款 70.00、整单退款 54.00（跨日 27 + 当天 27）、净收 16.00',
+      { received: 7000, refunds: 5400, net: 1600 },
+      { received: cd2.received.totalCents, refunds: cd2.fullRefunds.totalCents, net: cd2.netCents });
+    const crossEntry43 = cd2.fullRefunds.entries.find((e: any) => e.orderNo === 'SO20261205-8001');
+    eq('43.64 跨日退款归在确认成功那天（第二天 00:05 北京时间），金额等于原实付',
+      { at: '2026-12-05T16:05:00.000Z', refundNo: 'RF20261206-8001', amount: 2700 },
+      { at: crossEntry43?.at, refundNo: crossEntry43?.refundNo, amount: crossEntry43?.amountCents });
+    eq('43.65 处理中与失败都不扣第二天净收（只出现在「不计入净收」）',
+      { processing: 1, failed: 1 },
+      {
+        processing: cd2.open.filter((o: any) => o.status === 'processing' &&
+          ['SO20261206-8002'].includes(o.orderNo)).length,
+        failed: cd2.open.filter((o: any) => o.status === 'failed' &&
+          ['SO20261206-8003'].includes(o.orderNo)).length
+      });
+    eq('43.66 失败的那笔退款没有进任何一天的退款合计',
+      0, cd1.fullRefunds.entries.concat(cd2.fullRefunds.entries)
+        .filter((e: any) => e.orderNo === 'SO20261206-8003').length);
+    eq('43.67 两天合计净收 43.00 元（27.00 + 16.00）', 4300, cd1.netCents + cd2.netCents);
+
+    await new Promise<void>(r => srvD43.close(() => r()));
+    await dbD43.close();
+    fs.rmSync(tmpResult43, { recursive: true, force: true });
+    fs.rmSync(tmp43, { recursive: true, force: true });
+  }
+
   /* ---------------- 汇总 ---------------- */
   const failed = CHECKS.filter(c => !c.ok);
   console.log(`\n${CHECKS.length - failed.length}/${CHECKS.length} 通过`);
