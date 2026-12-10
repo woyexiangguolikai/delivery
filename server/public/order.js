@@ -7,6 +7,10 @@
   var Q = new URLSearchParams(location.search);
   var no = Q.get('no') || '';
   var S = {
+    afterSales: null,
+    asQty: {},
+    asReason: '',
+    asBusy: false,
     phase: 'boot', order: null, error: null,
     session: null, demoEnabled: false,
     payments: null,     // 本单的支付尝试与有效流水
@@ -45,6 +49,13 @@
       S.payments = await Api.call('/api/orders/' + encodeURIComponent(no) + '/payments')
         .then(function (x) { return x.payment; })
         .catch(function () { return null; });
+      /* 少餐售后只对已送达的单有意义；别的状态不请求，省一次往返 */
+      S.afterSales = null;
+      if (S.order && S.order.status === 'delivered') {
+        S.afterSales = await Api.call('/api/orders/' + encodeURIComponent(no) + '/after-sales')
+          .then(function (x) { return x; })
+          .catch(function () { return null; });
+      }
     } catch (e) {
       S.order = null; S.error = e;
       S.phase = (e.status === 401) ? 'no-session' : 'error';
@@ -289,6 +300,7 @@
       '</div>' +
 
       payBoxHTML(o) +
+      afterSalesHTML(o) +
 
       '<p class="small muted" style="margin:16px 2px;line-height:1.7">' +
         '当前会话：<span class="mono">' + esc(S.session ? S.session.studentId : '—') + '</span>' +
@@ -319,6 +331,100 @@
           '</div>'
         : '') +
       '</div>';
+  }
+
+  /* ---------------- 少餐售后 ----------------
+   * 只对「已送达」开放。金额由服务端按下单快照算好（商品实付分摊到每一份），
+   * 页面只负责让学生挑份数、写原因；包装费与配送费不在可退范围。
+   */
+  function asTag(status) {
+    return {
+      pending: { label: '待商家审核', cls: 'wait' },
+      rejected: { label: '已驳回', cls: 'bad' },
+      processing: { label: '退款处理中', cls: 'wait' },
+      succeeded: { label: '已退款', cls: 'ok' },
+      failed: { label: '退款失败', cls: 'bad' }
+    }[status] || { label: status, cls: 'wait' };
+  }
+
+  function afterSalesHTML(o) {
+    var as = S.afterSales;
+    if (o.status !== 'delivered' || !as) return '';
+    var sum = as.summary || { lines: [], requests: [] };
+    var lines = (sum.lines || []).filter(function (l) { return l.refundableQty > 0; });
+    var reqs = as.requests || [];
+
+    var picked = Object.keys(S.asQty).reduce(function (a, k) {
+      a[k] = Number(S.asQty[k]) || 0;
+      return a;
+    }, {});
+    var anyPicked = Object.keys(picked).some(function (k) { return picked[k] > 0; });
+
+    return '<div class="card as-box" id="as-box" style="margin-top:12px">' +
+      '<div class="row" style="padding:12px 16px 0"><div class="grow">' +
+        '<div class="t">少餐售后</div>' +
+        '<div class="s">按你下单时的价格和优惠算，包装费与配送费不退</div>' +
+      '</div></div>' +
+      '<div class="as-sum" id="as-summary">' +
+        '<span>商品实付 <b id="as-item-paid">' + money(sum.itemPaidCents || 0) + '</b></span>' +
+        '<span>已退 <b id="as-refunded">' + money(sum.refundedCents || 0) + '</b></span>' +
+        '<span>申请中 <b id="as-occupied">' + money(sum.occupiedCents || 0) + '</b></span>' +
+        '<span>可申请 <b id="as-remaining">' + money(sum.remainingCents || 0) + '</b></span>' +
+      '</div>' +
+      (lines.length
+        ? '<div class="as-lines">' + lines.map(function (l) {
+            var max = l.refundableQty;
+            var cur = Math.min(picked[l.lineId] || 0, max);
+            return '<div class="as-line" id="as-line-' + l.lineId + '" data-max="' + max + '">' +
+              '<div class="g"><b>' + esc(l.name) + '</b>' +
+                '<div class="sp" id="as-line-meta-' + l.lineId + '" data-left="' + max + '"' +
+                  ' data-refundable="' + l.refundableCents + '">下单单价 ' + money(l.unitPriceCents) +
+                  '/份 · 剩余 ' + max + ' 份 · 可申请 ' + money(l.refundableCents) + '</div></div>' +
+              '<input class="as-qty" id="as-qty-' + l.lineId + '" type="number" min="0" max="' + max + '"' +
+                ' value="' + cur + '" oninput="onAfterSalesQty(' + l.lineId + ', this.value)">' +
+            '</div>';
+          }).join('') + '</div>' +
+          '<input class="as-reason" id="as-reason" maxlength="200" placeholder="说明少了什么，例如：只收到两份"' +
+            ' value="' + esc(S.asReason) + '" oninput="onAfterSalesReason(this.value)">' +
+          '<button class="btn btn--ink" id="as-submit" style="margin:10px 16px 14px;width:calc(100% - 32px)"' +
+            (S.asBusy ? ' disabled' : '') + ' onclick="submitAfterSales()">' +
+            (S.asBusy ? '提交中…' : '提交售后申请') + '</button>'
+        : '<p class="small muted" style="padding:10px 16px">这一单的可退份数已经全部申请过了。</p>') +
+      (reqs.length
+        ? '<div class="as-reqs" id="as-reqs">' + reqs.map(function (r) {
+            var t = asTag(r.status);
+            return '<div class="qrow" id="as-req-' + esc(r.requestNo) + '" data-status="' + esc(r.status) + '">' +
+              '<div class="g"><b>' + esc((r.items || []).map(function (i) { return i.name + ' ×' + i.qty; }).join('、')) +
+                '</b><div class="sp">' + esc(r.statusLabel) + ' · ' + esc(r.reason) + '</div></div>' +
+              '<span class="lt">' + money(r.amountCents) + '</span></div>';
+          }).join('') + '</div>'
+        : '') +
+    '</div>';
+  }
+
+  function onAfterSalesQty(lineId, v) { S.asQty[lineId] = v; }
+  function onAfterSalesReason(v) { S.asReason = v; }
+
+  async function submitAfterSales() {
+    if (S.asBusy) return;
+    var items = Object.keys(S.asQty).map(function (k) {
+      return { lineId: Number(k), qty: Number(S.asQty[k]) || 0 };
+    }).filter(function (i) { return i.qty > 0; });
+    if (!items.length) { UI.toast('先选要退的份数'); return; }
+    if (!String(S.asReason || '').trim()) { UI.toast('写一句少餐原因'); return; }
+    S.asBusy = true; render();
+    try {
+      await Api.post('/api/orders/' + encodeURIComponent(no) + '/after-sales', {
+        items: items, reason: String(S.asReason).trim()
+      });
+      UI.toast('已提交，等商家处理');
+      S.asQty = {}; S.asReason = '';
+      await load();
+    } catch (e) {
+      UI.toast(e.message || '提交没有完成');
+    } finally {
+      S.asBusy = false; render();
+    }
   }
 
   /* 支付模块：四种可见状态 —— 待支付 / 确认中 / 失败可重试 / 已支付。
@@ -382,6 +488,9 @@
   $('#status').innerHTML = UI.statusHTML();
   g.retry = retry; g.goHome = goHome; g.pickIdentity = pickIdentity;
   g.pay = pay; g.queryPayments = queryPayments;
+  g.onAfterSalesQty = onAfterSalesQty;
+  g.onAfterSalesReason = onAfterSalesReason;
+  g.submitAfterSales = submitAfterSales;
 
   (async function boot() {
     await loadSession();

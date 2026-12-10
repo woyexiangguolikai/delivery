@@ -676,6 +676,89 @@ try {
       { status: 'succeeded', sameNo: true },
       { status: back.ok ? back.value.refund.status : '', sameNo: back.ok && back.value.refund.refundNo === rowI.refund_no });
   }
+  /* ================= 第四组：部分退款的并发（Issue #31） =================
+   *
+   * 两次并发抢最后一份：只能一笔有效，另一笔 409；
+   * 重复审批：只有一条退款、渠道只发起一次；
+   * 同时核对「商品实付 / 已退 / 申请中 / 可申请」四项与单元占用行数。
+   */
+  const { seedAfterSalesDemo } = await import('./fixtures/after_sales_demo.ts');
+  const AS_NO = await seedAfterSalesDemo(dbMain, 'SO20261208-9101', '9101');
+  {
+    const stuAs = await repo.afterSalesForStudent(dbMain, 'stu-a', AS_NO);
+    const lineId = stuAs.summary.lines[0].lineId;
+    eq('J0 固定订单三份、商品实付 2,900', { qty: 3, paid: 2900 },
+      { qty: stuAs.summary.lines[0].qty, paid: stuAs.summary.itemPaidCents });
+
+    const first = await repo.createAfterSales(dbMain, 'stu-a', AS_NO,
+      { items: [{ lineId, qty: 2 }], reason: '先退两份' });
+    eq('J1 占掉两份后：申请中 1,934、可申请 966',
+      { occupied: 1934, remaining: 966 },
+      { occupied: first.summary.occupiedCents, remaining: first.summary.remainingCents });
+
+    const raceCreate = await (async () => {
+      const holder = new pg.Client({ connectionString: connStr(dbName) });
+      await holder.connect(); holders.push(holder);
+      await holder.query('begin');
+      await holder.query(`select no from orders where no = $1 for update`, [AS_NO]);
+      const pa = settle(repo.createAfterSales(dbA, 'stu-a', AS_NO, { items: [{ lineId, qty: 1 }], reason: 'A 抢最后一份' }));
+      const pb = settle(repo.createAfterSales(dbB, 'stu-a', AS_NO, { items: [{ lineId, qty: 1 }], reason: 'B 抢最后一份' }));
+      let waiters = 0;
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        const r = await holder.query(
+          `select count(*)::int as n from pg_stat_activity
+            where datname = $1 and wait_event_type = 'Lock'`, [dbName]);
+        waiters = Math.max(waiters, Number(r.rows[0].n));
+        if (waiters >= 2) break;
+        await sleep(30);
+      }
+      await holder.query('commit'); await holder.end();
+      holders.splice(holders.indexOf(holder), 1);
+      const [x, y] = await Promise.all([pa, pb]);
+      return { waiters, a: x, b: y };
+    })();
+
+    check('J2 两条连接确实同时在等同一把订单行锁', raceCreate.waiters >= 2,
+      '实测同时等锁的后端数 ' + raceCreate.waiters);
+    eq('J3 最后一份只能一笔有效', 1, [raceCreate.a, raceCreate.b].filter(x => x.ok).length);
+    const loserJ = [raceCreate.a, raceCreate.b].find(x => !x.ok);
+    eq('J4 落败的一笔是明确冲突', 'AFTER_SALES_QTY_TAKEN', loserJ && loserJ.code);
+    eq('J5 库里恰好三份占用、金额合计 2,900', { units: 3, sum: 2900 },
+      await (async () => {
+        const units = await dbMain.query(
+          `select count(*)::int as n
+             from after_sales_units u
+             join after_sales_requests r on r.id = u.request_id
+            where r.order_no = $1 and r.status <> 'rejected'`, [AS_NO]);
+        const sum = await dbMain.query(
+          `select coalesce(sum(amount_cents),0)::int as s
+             from after_sales_requests where order_no = $1 and status <> 'rejected'`, [AS_NO]);
+        return { units: Number(units[0].n), sum: Number(sum[0].s) };
+      })());
+
+    const winner = raceCreate.a.ok ? raceCreate.a.value : (raceCreate.b as any).value;
+    const winnerNo = winner.requests.slice(-1)[0].requestNo;
+    const cg = counting();
+    const [ap1, ap2] = await Promise.all([
+      settle(repo.decideAfterSales(dbA, staffA, winnerNo, 'approve', cg.gateway)),
+      settle(repo.decideAfterSales(dbB, staffB, winnerNo, 'approve', cg.gateway))
+    ]);
+    eq('J6 并发同意都成功返回', 2, [ap1, ap2].filter(x => x.ok).length);
+    eq('J7 只有一次真的推进（另一次幂等）', 1,
+      [ap1, ap2].filter(x => x.ok && x.value.changed).length);
+    eq('J8 只有一条退款记录', 1, Number((await dbMain.query(
+      `select count(*)::int as n from after_sales_refunds where order_no = $1`, [AS_NO]))[0].n));
+    eq('J9 渠道只发起过一次退款', 1, cg.calls.refund);
+    const finalView = await repo.afterSalesForStudent(dbMain, 'stu-a', AS_NO);
+    eq('J10 三项口径自洽：已退 + 申请中 + 可申请 = 商品实付',
+      finalView.summary.itemPaidCents,
+      finalView.summary.refundedCents + finalView.summary.occupiedCents + finalView.summary.remainingCents);
+    eq('J11 退款金额与申请金额一致',
+      winner.requests.slice(-1)[0].amountCents,
+      Number((await dbMain.query(
+        `select amount_cents from after_sales_refunds where order_no = $1`, [AS_NO]))[0].amount_cents));
+  }
 } catch (e: any) {
   check('致命错误', false, e && e.stack || String(e));
 } finally {

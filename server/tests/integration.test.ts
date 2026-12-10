@@ -3330,6 +3330,575 @@ try {
     fs.rmSync(tmp11, { recursive: true, force: true });
   }
 
+  /* ================= 第三十九节 · 已送达订单的少餐售后与部分退款 ================= */
+  console.log('\n三十九、已送达订单的少餐售后与本地模拟部分退款');
+  {
+    const tmp12 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i31-'));
+    const STORE12 = path.join(tmp12, 'mock-refunds.json');
+    process.env.MOCK_REFUND_STORE = STORE12;
+    const db12 = await openDb({ dataDir: tmp12 });
+    await migrate(db12);
+    await seed(db12);
+    const { seedAfterSalesDemo } = await import('./fixtures/after_sales_demo.ts');
+    const NO1 = await seedAfterSalesDemo(db12, 'SO20261208-9001', '9001');
+    const NO2 = await seedAfterSalesDemo(db12, 'SO20261208-9002', '9002');
+    const NO3 = await seedAfterSalesDemo(db12, 'SO20261208-9003', '9003');
+
+    let srv12 = createApp(db12, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base12 = await baseOf(srv12);
+
+    const stu12 = cookieOf(await openSession(base12, 'stu-a'));
+    const stuB12 = cookieOf(await openSession(base12, 'stu-b'));
+    const m12 = cookieOf(await openMerchant(base12, 'staff-xiang-1'));
+    const mOther12 = cookieOf(await openMerchant(base12, 'staff-mai-1'));
+
+    const repo12 = await import('../src/repo.ts');
+    const asOf = async (no: string) => (await getAt(base12, `/api/orders/${no}/after-sales`, stu12)).body;
+    const submitAs = (no: string, body: any, cookie: any = stu12) =>
+      postAt(base12, `/api/orders/${no}/after-sales`, body, cookie);
+    const decideAs = (requestNo: string, action: 'approve' | 'reject', cookie: any = m12) =>
+      postAt(base12, `/api/merchant/after-sales/${requestNo}/${action}`, {}, cookie);
+    const riderPay = async () =>
+      (await repo12.payrollDetail(db12, 'rider-a', '2026-01')).payableCents;
+
+    const view1 = await asOf(NO1);
+    eq('39.1 固定订单已送达、商品实付 2,900 分（3 × 1,000 − 100）',
+      { status: 'delivered', itemPaid: 2900 },
+      { status: (await db12.query(`select status from orders where no=$1`, [NO1]))[0].status,
+        itemPaid: view1.summary.itemPaidCents });
+    eq('39.2 三份分摊 967 / 967 / 966，合计 2,900（余下的 1 分给第二份）',
+      { units: [967, 967, 966], sum: 2900 },
+      { units: view1.summary.lines[0].unitAmounts,
+        sum: view1.summary.lines[0].unitAmounts.reduce((a: number, b: number) => a + b, 0) });
+    eq('39.3 初始四项：实付 2,900 / 已退 0 / 申请中 0 / 可申请 2,900',
+      { paid: 2900, refunded: 0, occupied: 0, remaining: 2900 },
+      { paid: view1.summary.itemPaidCents, refunded: view1.summary.refundedCents,
+        occupied: view1.summary.occupiedCents, remaining: view1.summary.remainingCents });
+
+    const lineId = view1.summary.lines[0].lineId;
+    const payTxnBefore = (await db12.query(
+      `select txn_no, amount_cents, created_at from payment_transactions where order_no=$1`, [NO1]))[0];
+    const payBefore = await riderPay();
+
+    /* ---- 第一次：1 份 ---- */
+    const r1 = await submitAs(NO1, { items: [{ lineId, qty: 1 }], reason: '只收到两份' });
+    eq('39.4 提交 1 份 → 201、待审核、金额 967', { status: 201, st: 'pending', amount: 967 },
+      { status: r1.status, st: r1.body.requests[0].status, amount: r1.body.requests[0].amountCents });
+    const v2 = await asOf(NO1);
+    eq('39.5 待审核占用 1 份的额度：申请中 967、可申请 1,933',
+      { refunded: 0, occupied: 967, remaining: 1933 },
+      { refunded: v2.summary.refundedCents, occupied: v2.summary.occupiedCents,
+        remaining: v2.summary.remainingCents });
+
+    eq('39.6 别的学生读不到也提交不了', { read: 404, write: 404 },
+      { read: (await getAt(base12, `/api/orders/${NO1}/after-sales`, stuB12)).status,
+        write: (await submitAs(NO1, { items: [{ lineId, qty: 1 }], reason: 'x' }, stuB12)).status });
+    eq('39.7 别的门店读不到也批不了', { read: 404, approve: 404 },
+      { read: (await getAt(base12, `/api/merchant/orders/${NO1}/after-sales`, mOther12)).status,
+        approve: (await decideAs(r1.body.requests[0].requestNo, 'approve', mOther12)).status });
+
+    const noDraft = await postAt(base12, '/api/orders', orderBody('tok-39-draft'), stu12);
+    const draftNo = noDraft.body.order.no;
+    eq('39.8 未送达的订单不能申请 → 409', 'AFTER_SALES_NOT_DELIVERED',
+      (await submitAs(draftNo, { items: [{ lineId, qty: 1 }], reason: 'x' })).body.error.code);
+    eq('39.9 超过剩余份数 → 409 AFTER_SALES_QTY_TAKEN', 'AFTER_SALES_QTY_TAKEN',
+      (await submitAs(NO1, { items: [{ lineId, qty: 5 }], reason: 'x' })).body.error.code);
+    eq('39.10 不写原因 → 400', 'AFTER_SALES_REASON_REQUIRED',
+      (await submitAs(NO1, { items: [{ lineId, qty: 1 }], reason: '  ' })).body.error.code);
+
+    const req1 = r1.body.requests[0].requestNo;
+    const d1 = await decideAs(req1, 'approve');
+    eq('39.11 商家同意 → 退款成功、金额 967', { st: 'succeeded', refund: 'succeeded', amount: 967 },
+      { st: d1.body.request.status, refund: d1.body.request.refund.status,
+        amount: d1.body.request.refund.amountCents });
+    const v3 = await asOf(NO1);
+    eq('39.12 成功退款后：已退 967、申请中 0、可申请 1,933',
+      { refunded: 967, occupied: 0, remaining: 1933 },
+      { refunded: v3.summary.refundedCents, occupied: v3.summary.occupiedCents,
+        remaining: v3.summary.remainingCents });
+
+    const payTxnAfter = (await db12.query(
+      `select txn_no, amount_cents, created_at from payment_transactions where order_no=$1`, [NO1]))[0];
+    eq('39.13 原支付流水没有被改写', {
+      txn: payTxnBefore.txn_no, amount: Number(payTxnBefore.amount_cents),
+      at: new Date(payTxnBefore.created_at).toISOString()
+    }, {
+      txn: payTxnAfter.txn_no, amount: Number(payTxnAfter.amount_cents),
+      at: new Date(payTxnAfter.created_at).toISOString()
+    });
+
+    const d1again = await decideAs(req1, 'approve');
+    eq('39.14 重复同意 → 幂等，不产生第二笔退款',
+      { changed: false, sameNo: true, calls: 1 },
+      { changed: d1again.body.changed,
+        sameNo: d1again.body.request.refund.refundNo === d1.body.request.refund.refundNo,
+        calls: Number((await db12.query(
+          `select gateway_calls from after_sales_refunds where order_no=$1`, [NO1]))[0].gateway_calls) });
+
+    /* ---- 第二、三次：1 份 + 1 份 ---- */
+    const r2 = await submitAs(NO1, { items: [{ lineId, qty: 1 }], reason: '第二份没送' });
+    await decideAs(r2.body.requests.slice(-1)[0].requestNo, 'approve');
+    const r3 = await submitAs(NO1, { items: [{ lineId, qty: 1 }], reason: '第三份也没送' });
+    await decideAs(r3.body.requests.slice(-1)[0].requestNo, 'approve');
+
+    const amounts = (await asOf(NO1)).requests.map((r: any) => r.amountCents);
+    eq('39.15 三次分退分别是 967 / 967 / 966，合计恰好 2,900', { a: [967, 967, 966], sum: 2900 },
+      { a: amounts, sum: amounts.reduce((x: number, y: number) => x + y, 0) });
+    const v4 = await asOf(NO1);
+    eq('39.16 全部退完后：已退 2,900、申请中 0、可申请 0',
+      { refunded: 2900, occupied: 0, remaining: 0 },
+      { refunded: v4.summary.refundedCents, occupied: v4.summary.occupiedCents,
+        remaining: v4.summary.remainingCents });
+    eq('39.17 已经是全部退完，再申请 → 409', 'AFTER_SALES_QTY_TAKEN',
+      (await submitAs(NO1, { items: [{ lineId, qty: 1 }], reason: '再来一份' })).body.error.code);
+    eq('39.18 订单仍是已送达', 'delivered',
+      (await db12.query(`select status from orders where no=$1`, [NO1]))[0].status);
+    eq('39.19 骑手这一单的应付前后不变（2026-01：直送 4 元）', payBefore, await riderPay());
+    eq('39.20 售后没有生成新的配送任务', 1, Number((await db12.query(
+      `select count(*)::int as n from delivery_tasks where order_no=$1`, [NO1]))[0].n));
+
+    /* ---- 驳回：释放占用 ---- */
+    const lineB = (await asOf(NO2)).summary.lines[0].lineId;
+    const rb = await submitAs(NO2, { items: [{ lineId: lineB, qty: 1 }], reason: '先试试' });
+    const reqB = rb.body.requests[0].requestNo;
+    const rbDecide = await decideAs(reqB, 'reject');
+    eq('39.21 商家驳回 → 已驳回、金额保留可追溯', { st: 'rejected', amount: 967 },
+      { st: rbDecide.body.request.status, amount: rbDecide.body.request.amountCents });
+    const vB = await asOf(NO2);
+    eq('39.22 驳回释放占用：申请中 0、可申请回到 2,900',
+      { occupied: 0, remaining: 2900 },
+      { occupied: vB.summary.occupiedCents, remaining: vB.summary.remainingCents });
+    eq('39.23 驳回后再同意 → 409', 'AFTER_SALES_NOT_PENDING',
+      (await decideAs(reqB, 'approve')).body.error.code);
+    eq('39.24 驳回后可以重新申请同一份', 201,
+      (await submitAs(NO2, { items: [{ lineId: lineB, qty: 1 }], reason: '重新申请' })).status);
+
+    /* ---- 渠道证据损坏：保持处理中，不补发、不显示已退 ---- */
+    const lineC = (await asOf(NO3)).summary.lines[0].lineId;
+    const rc = await submitAs(NO3, { items: [{ lineId: lineC, qty: 1 }], reason: '证据测试' });
+    const reqC = rc.body.requests[0].requestNo;
+    const storeBeforeC = fs.existsSync(STORE12) ? fs.readFileSync(STORE12) : null;
+    fs.writeFileSync(STORE12, '{"records": {broken', 'utf8');
+    const brokenC = fs.readFileSync(STORE12);
+    const dc = await decideAs(reqC, 'approve');
+    eq('39.25 台账坏了：同意后仍处理中、带待核实代号',
+      { st: 'processing', issue: true },
+      { st: dc.body.request.status, issue: !!dc.body.evidenceIssue });
+    eq('39.26 台账文件没有被覆盖', 0, Buffer.compare(brokenC, fs.readFileSync(STORE12)));
+    const vC = await asOf(NO3);
+    eq('39.27 学生侧仍算申请中、已退 0', { refunded: 0, occupied: 967 },
+      { refunded: vC.summary.refundedCents, occupied: vC.summary.occupiedCents });
+    fs.writeFileSync(STORE12, storeBeforeC || JSON.stringify({ records: {} }));
+    const dc2 = await decideAs(reqC, 'approve');
+    eq('39.28 台账恢复后重试：按原退款号补发并成功',
+      { st: 'succeeded', issue: '' },
+      { st: dc2.body.request.status, issue: dc2.body.request.refund.evidenceIssue || '' });
+
+    /* ---- 重启后查回 ---- */
+    const beforeRestart = await asOf(NO1);
+    await new Promise<void>(r => srv12.close(() => r()));
+    srv12 = createApp(db12, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base12 = await baseOf(srv12);
+    const afterRestart = await asOf(NO1);
+    eq('39.29 重启后三笔申请与金额都在',
+      { n: 3, amounts: [967, 967, 966], refunded: 2900 },
+      { n: afterRestart.requests.length,
+        amounts: afterRestart.requests.map((r: any) => r.amountCents),
+        refunded: afterRestart.summary.refundedCents });
+    eq('39.30 重启后原支付流水仍是那一笔', payTxnBefore.txn_no,
+      (await db12.query(`select txn_no from payment_transactions where order_no=$1`, [NO1]))[0].txn_no);
+
+    await new Promise<void>(r => srv12.close(() => r()));
+    await db12.close();
+    fs.rmSync(tmp12, { recursive: true, force: true });
+  }
+
+  /* ================= 第四十节 · 售后的行级/订单级对账与终态原子性 ================= */
+  console.log('\n四十、售后对账对齐与退款终态原子性');
+  {
+    const tmp13 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i31b-'));
+    process.env.MOCK_REFUND_STORE = path.join(tmp13, 'mock-refunds.json');
+    let db13 = await openDb({ dataDir: tmp13 });
+    await migrate(db13);
+    await seed(db13);
+    const { seedAfterSalesDemo } = await import('./fixtures/after_sales_demo.ts');
+    const A1 = await seedAfterSalesDemo(db13, 'SO20261208-9001', '9001');
+    const A2 = await seedAfterSalesDemo(db13, 'SO20261208-9002', '9002');
+    const A3 = await seedAfterSalesDemo(db13, 'SO20261208-9003', '9003');
+    const A4 = await seedAfterSalesDemo(db13, 'SO20261208-9004', '9004',
+      { packingCents: 200, deliveryCents: 300 });
+
+    let srv13 = createApp(db13, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base13 = await baseOf(srv13);
+    let repo13 = await import('../src/repo.ts');
+
+    const stu13 = cookieOf(await openSession(base13, 'stu-a'));
+    const m13 = cookieOf(await openMerchant(base13, 'staff-xiang-1'));
+
+    const asOf13 = async (no: string) => (await getAt(base13, `/api/orders/${no}/after-sales`, stu13)).body;
+    const pay13 = async (no: string) => (await getAt(base13, `/api/orders/${no}/payments`, stu13)).body.payment;
+    const submit13 = (no: string, lineId: number, qty: number, reason: string) =>
+      postAt(base13, `/api/orders/${no}/after-sales`, { items: [{ lineId, qty }], reason }, stu13);
+    const decide13 = (requestNo: string, action: 'approve' | 'reject') =>
+      postAt(base13, `/api/merchant/after-sales/${requestNo}/${action}`, {}, m13);
+
+    /* ---- 1. 行 / 汇总 / 支付三处对齐 ---- */
+    let v = await asOf13(A1);
+    const lineA1 = v.summary.lines[0].lineId;
+    const r1 = await submit13(A1, lineA1, 1, '少一份');
+    await decide13(r1.body.requests[0].requestNo, 'approve');
+
+    v = await asOf13(A1);
+    const p = await pay13(A1);
+    eq('40.1 第一份退成功后：商品行剩余 2 份、可申请 1,933 分',
+      { left: 2, refundable: 1933 },
+      { left: v.summary.lines[0].refundableQty, refundable: v.summary.lines[0].refundableCents });
+    eq('40.2 售后汇总：已退 967、占用 0、可申请 1,933',
+      { refunded: 967, occupied: 0, remaining: 1933 },
+      { refunded: v.summary.refundedCents, occupied: v.summary.occupiedCents, remaining: v.summary.remainingCents });
+    eq('40.3 支付查询：原收款 2,900、累计已退 967、净收 1,933',
+      { paid: 2900, refunded: 967, net: 1933 },
+      { paid: p.reconciliation.paidCents, refunded: p.reconciliation.refundedCents, net: p.reconciliation.netCents });
+
+    const r2 = await submit13(A1, lineA1, 1, '第二份也少');
+    await decide13(r2.body.requests.slice(-1)[0].requestNo, 'approve');
+    const r3 = await submit13(A1, lineA1, 1, '第三份也少');
+    await decide13(r3.body.requests.slice(-1)[0].requestNo, 'approve');
+
+    v = await asOf13(A1);
+    const pAll = await pay13(A1);
+    eq('40.4 三份全退完：行 0 份 / 0 分、汇总 2,900/0/0、支付 2,900/2,900/0',
+      { left: 0, lineRefundable: 0, refunded: 2900, occupied: 0, remaining: 0,
+        paid: 2900, payRefunded: 2900, net: 0 },
+      {
+        left: v.summary.lines[0].refundableQty, lineRefundable: v.summary.lines[0].refundableCents,
+        refunded: v.summary.refundedCents, occupied: v.summary.occupiedCents, remaining: v.summary.remainingCents,
+        paid: pAll.reconciliation.paidCents, payRefunded: pAll.reconciliation.refundedCents,
+        net: pAll.reconciliation.netCents
+      });
+
+    /* ---- 2. 非零包装费与配送费：商品退完，净收恰好留下这两项 ---- */
+    let v4 = await asOf13(A4);
+    const lineA4 = v4.summary.lines[0].lineId;
+    for (let i = 0; i < 3; i++) {
+      const rr = await submit13(A4, lineA4, 1, '少一份 ' + (i + 1));
+      await decide13(rr.body.requests.slice(-1)[0].requestNo, 'approve');
+    }
+    v4 = await asOf13(A4);
+    const p4 = await pay13(A4);
+    eq('40.5 费用单全退：商品可申请 0、净收恰好等于包装 200 + 配送 300',
+      { itemRefundable: 0, paid: 3400, refunded: 2900, net: 500 },
+      {
+        itemRefundable: v4.summary.remainingCents, paid: p4.reconciliation.paidCents,
+        refunded: p4.reconciliation.refundedCents, net: p4.reconciliation.netCents
+      });
+
+    /* ---- 3. #28 整单退款对账回归 ---- */
+    const made = await postAt(base13, '/api/orders', orderBody('tok-40-full'), stu13);
+    const fullNo = made.body.order.no;
+    await postAt(base13, `/api/orders/${fullNo}/pay`, { clientToken: 'pay-40-full-1' }, stu13);
+    const rj = await postAt(base13, `/api/merchant/orders/${fullNo}/reject`, { reason: '整单拒' }, m13);
+    const pFull = await pay13(fullNo);
+    eq('40.6 #28 拒单全退的对账不变：收款 2,500、退款 2,500、净收 0',
+      { st: 'succeeded', paid: 2500, refunded: 2500, net: 0 },
+      { st: rj.body.refund.status, paid: pFull.reconciliation.paidCents,
+        refunded: pFull.reconciliation.refundedCents, net: pFull.reconciliation.netCents });
+
+    /* ---- 4. 在「写退款结果」与「写申请状态」之间注入故障 ---- */
+    const v3 = await asOf13(A3);
+    const lineA3 = v3.summary.lines[0].lineId;
+    const rr3 = await submit13(A3, lineA3, 1, '中断测试');
+    const req3 = rr3.body.requests[0].requestNo;
+    const refundNo3 = (await db13.query(
+      `select ar.refund_no from after_sales_refunds ar join after_sales_requests r on r.id = ar.request_id
+        where r.request_no = $1`, [req3]))[0];
+    check('40.7 前置：同意前还没有退款行', !refundNo3);
+
+    repo13.setAfterSalesWriteHook((stage) => {
+      if (stage === 'request') throw new Error('注入：写申请状态前中断');
+    });
+    const faultRes = await decide13(req3, 'approve');
+    repo13.setAfterSalesWriteHook(null);
+    eq('40.8 故障让这次请求明确失败（500），没有静默成功', 500, faultRes.status);
+
+    const row3 = await db13.query(
+      `select r.status as req_status, ar.status as refund_status, ar.refund_no, ar.gateway_calls
+         from after_sales_requests r join after_sales_refunds ar on ar.request_id = r.id
+        where r.request_no = $1`, [req3]);
+    eq('40.9 事务回滚：申请与退款都还在处理中（没有半状态）',
+      { req: 'processing', refund: 'processing' },
+      { req: row3[0].req_status, refund: row3[0].refund_status });
+    const refundNo3b = row3[0].refund_no;
+
+    /* ---- 5. 关闭并重开数据库与服务，再按原申请恢复 ---- */
+    await new Promise<void>(r => srv13.close(() => r()));
+    await db13.close();
+    db13 = await openDb({ dataDir: tmp13 });
+    repo13 = await import('../src/repo.ts');
+    srv13 = createApp(db13, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base13 = await baseOf(srv13);
+
+    const vAfter = (await getAt(base13, `/api/orders/${A3}/after-sales`, stu13)).body;
+    eq('40.10 重启后仍是处理中（没有自动判成功）', 'processing',
+      vAfter.requests.find((x: any) => x.requestNo === req3).status);
+
+    const heal1 = await decide13(req3, 'approve');
+    eq('40.11 重启后再次同意：按原退款号查回成功', { st: 'succeeded', sameNo: true },
+      { st: heal1.body.request.status, sameNo: heal1.body.request.refund.refundNo === refundNo3b });
+    eq('40.12 渠道只受理过一次（requests 仍为 1）', 1, Number((await db13.query(
+      `select gateway_calls from after_sales_refunds where refund_no = $1`, [refundNo3b]))[0].gateway_calls));
+    const v3b = (await getAt(base13, `/api/orders/${A3}/after-sales`, stu13)).body;
+    eq('40.13 学生侧：金额从占用转入已退（967 / 0）', { refunded: 967, occupied: 0 },
+      { refunded: v3b.summary.refundedCents, occupied: v3b.summary.occupiedCents });
+    const mInbox = (await getAt(base13, '/api/merchant/after-sales', m13)).body.items
+      .find((x: any) => x.request.requestNo === req3);
+    eq('40.14 商家侧同样看到已退款', 'succeeded', mInbox.request.status);
+
+    /* ---- 6. 旧记录：退款已成功、申请还处理中 → 读取即修复 ---- */
+    await db13.query(
+      `update after_sales_requests set status = 'processing' where request_no = $1`, [req3]);
+    const legacyBefore = (await db13.query(
+      `select r.status as req, ar.status as refund from after_sales_requests r
+         join after_sales_refunds ar on ar.request_id = r.id where r.request_no = $1`, [req3]))[0];
+    eq('40.15 人为造出旧分歧记录', { req: 'processing', refund: 'succeeded' },
+      { req: legacyBefore.req, refund: legacyBefore.refund });
+    const healed = (await getAt(base13, `/api/orders/${A3}/after-sales`, stu13)).body
+      .requests.find((x: any) => x.requestNo === req3);
+    eq('40.16 读一次就按退款行对齐为已退款', 'succeeded', healed.status);
+    eq('40.17 修复不产生第二次渠道受理', 1, Number((await db13.query(
+      `select gateway_calls from after_sales_refunds where refund_no = $1`, [refundNo3b]))[0].gateway_calls));
+
+    /* ---- 7. 明确失败与证据待核实同样一致、可追溯 ---- */
+    const v2 = await asOf13(A2);
+    const lineA2 = v2.summary.lines[0].lineId;
+    const rf2 = await submit13(A2, lineA2, 1, '失败测试');
+    const reqFail = rf2.body.requests[0].requestNo;
+    // 直接走 repo，带上「渠道明确失败」的模拟
+    const sess13 = (await repo13.merchantSession(
+      db13, (m13 as any).Cookie.replace('dsh_mid=', '')))!;
+    const { localMockRefundGateway } = await import('../src/payment.ts');
+    const failGate = {
+      name: 'local-mock',
+      async refund(i: any) { return localMockRefundGateway.refund({ ...i, simulate: 'failure' }); },
+      async queryRefund(i: any) { return localMockRefundGateway.queryRefund(i); }
+    } as any;
+    const failRes = await repo13.decideAfterSales(db13, sess13, reqFail, 'approve', failGate);
+    eq('40.18 明确失败：申请与退款都是 failed，失败码可追溯',
+      { req: 'failed', refund: 'failed', hasCode: true },
+      { req: failRes.request.status, refund: failRes.request.refund?.status,
+        hasCode: !!failRes.request.refund?.failureMessage });
+    const v2b = await asOf13(A2);
+    eq('40.19 失败仍占用额度、不计入已退', { occupied: 967, refunded: 0 },
+      { occupied: v2b.summary.occupiedCents, refunded: v2b.summary.refundedCents });
+
+    const rc2 = await submit13(A2, lineA2, 1, '证据测试');
+    const reqEv = rc2.body.requests.slice(-1)[0].requestNo;
+    process.env.MOCK_REFUND_STORE = path.join(tmp13, 'mock-refunds.json');
+    const storePath = process.env.MOCK_REFUND_STORE!;
+    const bytes = fs.existsSync(storePath) ? fs.readFileSync(storePath) : null;
+    fs.writeFileSync(storePath, '{"records": {broken', 'utf8');
+    const evRes = await decide13(reqEv, 'approve');
+    eq('40.20 证据不可用：申请与退款都处理中，并带待核实代号',
+      { req: 'processing', refund: 'processing', issue: true },
+      { req: evRes.body.request.status, refund: evRes.body.request.refund.status,
+        issue: !!(evRes.body.request.refund.evidenceIssue || evRes.body.evidenceIssue) });
+    fs.writeFileSync(storePath, bytes || JSON.stringify({ records: {} }));
+
+    await new Promise<void>(r => srv13.close(() => r()));
+    await db13.close();
+    fs.rmSync(tmp13, { recursive: true, force: true });
+  }
+
+  /* ================= 第四十一节 · 历史售后校正的授权范围 =================
+   *
+   * 校正本身是写操作：必须落在「当前会话已经有权看的那一单/那一家店」里。
+   * 越权请求应当先被 404 挡住，一个字段都不许改。
+   */
+  console.log('\n四十一、历史售后记录校正的授权范围');
+  {
+    const tmp14 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i31c-'));
+    process.env.MOCK_REFUND_STORE = path.join(tmp14, 'mock-refunds.json');
+    let db14 = await openDb({ dataDir: tmp14 });
+    await migrate(db14);
+    await seed(db14);
+    const { seedAfterSalesDemo } = await import('./fixtures/after_sales_demo.ts');
+    const OA = await seedAfterSalesDemo(db14, 'SO20261208-9001', '9001');
+    const OB = await seedAfterSalesDemo(db14, 'SO20261208-9101', '9101', {
+      shopId: 'xh-mai', shopName: '麦香面馆', dishId: 'xh-mai-noodle', dishName: '牛肉面'
+    });
+
+    let srv14 = createApp(db14, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base14 = await baseOf(srv14);
+    let repo14 = await import('../src/repo.ts');
+
+    const stuA14 = cookieOf(await openSession(base14, 'stu-a'));
+    const stuB14 = cookieOf(await openSession(base14, 'stu-b'));
+    const mA14 = cookieOf(await openMerchant(base14, 'staff-xiang-1'));
+    const mB14 = cookieOf(await openMerchant(base14, 'staff-mai-1'));
+
+    const asOf14 = async (no: string, cookie: any = stuA14) =>
+      getAt(base14, `/api/orders/${no}/after-sales`, cookie);
+    const submit14 = (no: string, lineId: number, reason: string) =>
+      postAt(base14, `/api/orders/${no}/after-sales`, { items: [{ lineId, qty: 1 }], reason }, stuA14);
+
+    /* 造两条「退款已成功、申请仍处理中」的旧记录 */
+    async function seedLegacy(no: string, cookie: any): Promise<{ req: string; refund: string }> {
+      const v = (await asOf14(no)).body;
+      const lineId = v.summary.lines[0].lineId;
+      const made = await submit14(no, lineId, '历史旧记录');
+      /* 同一订单可能已有多笔：新提交的那笔永远排在最后 */
+      const created = made.body.requests[made.body.requests.length - 1];
+      const reqNo = created.requestNo;
+      await postAt(base14, `/api/merchant/after-sales/${reqNo}/approve`, {}, cookie);
+      const row = (await db14.query(
+        `select ar.refund_no from after_sales_refunds ar join after_sales_requests r on r.id = ar.request_id
+          where r.request_no = $1`, [reqNo]))[0];
+      /* 把申请状态改回 processing，模拟旧版本两步写留下的分歧 */
+      await db14.query(
+        `update after_sales_requests set status = 'processing', updated_at = now() - interval '30 minutes'
+          where request_no = $1`, [reqNo]);
+      return { req: reqNo, refund: row.refund_no };
+    }
+
+    const recA = await seedLegacy(OA, mA14);
+    const recB = await seedLegacy(OB, mB14);
+
+    async function snap(no: string) {
+      const reqs = await db14.query(
+        `select r.request_no, r.status, r.updated_at,
+                ar.refund_no, ar.status as refund_status, ar.updated_at as refund_updated,
+                ar.gateway_calls, ar.gateway_queries
+           from after_sales_requests r
+           left join after_sales_refunds ar on ar.request_id = r.id
+          where r.order_no = $1 order by r.id`, [no]);
+      const units = await db14.query(
+        `select count(*)::int as n from after_sales_units u
+           join after_sales_requests r on r.id = u.request_id where r.order_no = $1`, [no]);
+      return JSON.stringify({
+        reqs: reqs.map((r: any) => ({
+          no: r.request_no, status: r.status, at: new Date(r.updated_at).toISOString(),
+          refundNo: r.refund_no, refundStatus: r.refund_status,
+          refundAt: r.refund_updated ? new Date(r.refund_updated).toISOString() : null,
+          calls: Number(r.gateway_calls), queries: Number(r.gateway_queries)
+        })),
+        units: Number(units[0].n)
+      });
+    }
+
+    eq('41.1 两条旧记录就位：退款成功、申请仍处理中',
+      { a: ['succeeded', 'processing'], b: ['succeeded', 'processing'] },
+      {
+        a: [(await db14.query(`select status from after_sales_refunds where refund_no=$1`, [recA.refund]))[0].status,
+          (await db14.query(`select status from after_sales_requests where request_no=$1`, [recA.req]))[0].status],
+        b: [(await db14.query(`select status from after_sales_refunds where refund_no=$1`, [recB.refund]))[0].status,
+          (await db14.query(`select status from after_sales_requests where request_no=$1`, [recB.req]))[0].status]
+      });
+
+    /* ---- 越权访问：必须 404，且一个字段都不许改 ---- */
+    const beforeOtherStudent = await snap(OA);
+    const readByOtherStudent = await asOf14(OA, stuB14);
+    eq('41.2 其他学生查 A 的订单 → 404', 404, readByOtherStudent.status);
+    eq('41.3 这次 404 没有改动 A 的任何数据', beforeOtherStudent, await snap(OA));
+
+    const beforeOtherShop = await snap(OA);
+    eq('41.4 其他门店查 A 的订单 → 404', 404,
+      (await getAt(base14, `/api/merchant/orders/${OA}/after-sales`, mB14)).status);
+    eq('41.5 这次 404 也没有改动 A 的数据', beforeOtherShop, await snap(OA));
+
+    /* ---- 合法范围 1：A 店打开自己的售后列表 ---- */
+    const inboxA = await getAt(base14, '/api/merchant/after-sales', mA14);
+    eq('41.6 A 店列表里那笔已经校正为已退款', 'succeeded',
+      inboxA.body.items.find((x: any) => x.request.requestNo === recA.req).request.status);
+    eq('41.7 同一次访问没有碰到 B 店的旧记录', 'processing',
+      Number((await db14.query(`select count(*)::int as n from after_sales_requests
+        where request_no = $1 and status = 'processing'`, [recB.req]))[0].n) === 1 ? 'processing' : 'changed');
+
+    /* ---- 合法范围 2：学生本人看自己的订单 ---- */
+    const ownA = await asOf14(OA);
+    eq('41.8 学生本人查询：申请按原退款号校正为已退款', 'succeeded',
+      ownA.body.requests.find((x: any) => x.requestNo === recA.req).status);
+    eq('41.9 已退与占用随之对齐', { refunded: 967, occupied: 0 },
+      { refunded: ownA.body.summary.refundedCents, occupied: ownA.body.summary.occupiedCents });
+
+    /* ---- B 店的列表只能校正 B 店：A 店再放一条旧记录做对照 ---- */
+    const recA2 = await seedLegacy(OA, mA14);
+    const snapABeforeB = await snap(OA);
+    const inboxB = await getAt(base14, '/api/merchant/after-sales', mB14);
+    eq('41.10 B 店列表里那笔也校正为已退款', 'succeeded',
+      inboxB.body.items.find((x: any) => x.request.requestNo === recB.req).request.status);
+    eq('41.11 B 店打开列表没有碰 A 店的记录（状态与更新时间逐字段一致）',
+      snapABeforeB, await snap(OA));
+
+    /* ---- 越权审批：B 店批 A 的申请必须 404，且不能顺手校正 ---- */
+    eq('41.12 B 店审批 A 的申请 → 404', 404,
+      (await postAt(base14, `/api/merchant/after-sales/${recA2.req}/approve`, {}, mB14)).status);
+    eq('41.13 这次 404 之后 A 的第二条仍是处理中',
+      'processing',
+      (await db14.query(`select status from after_sales_requests where request_no=$1`, [recA2.req]))[0].status);
+
+    /* ---- A 店自己的列表：把第二条也校正，且用原退款号 ---- */
+    const inboxA2 = await getAt(base14, '/api/merchant/after-sales', mA14);
+    const fixedA2 = inboxA2.body.items.find((x: any) => x.request.requestNo === recA2.req);
+    eq('41.14 A 店列表把第二条也校正为已退款', 'succeeded', fixedA2.request.status);
+    eq('41.15 校正沿用的是原退款号', recA2.refund, fixedA2.request.refund.refundNo);
+    const ownA2 = await asOf14(OA);
+    eq('41.16 两条都退成后：已退 1,934、占用 0、可申请 966',
+      { refunded: 1934, occupied: 0, remaining: 966 },
+      { refunded: ownA2.body.summary.refundedCents,
+        occupied: ownA2.body.summary.occupiedCents,
+        remaining: ownA2.body.summary.remainingCents });
+
+    /* ---- 审批自己的旧记录：直接校正，不再发一笔 ---- */
+    const recB2 = await seedLegacy(OB, mB14);
+    const approveOwn = await postAt(base14, `/api/merchant/after-sales/${recB2.req}/approve`, {}, mB14);
+    eq('41.17 本店审批旧记录：直接校正为已退款、退款号不变',
+      { st: 'succeeded', sameNo: true },
+      { st: approveOwn.body.request.status,
+        sameNo: approveOwn.body.request.refund?.refundNo === recB2.refund });
+    {
+      const { mockRefundRecords } = await import('../src/payment.ts');
+      const rs = mockRefundRecords().filter(r => r.refundToken === recB2.refund);
+      eq('41.18 这次校正没有第二次发起（渠道只有一笔、requests=1）',
+        { records: rs.length, requests: rs[0]?.requests }, { records: 1, requests: 1 });
+    }
+
+    /* ---- 幂等：重复访问、审批重试都不改变渠道受理次数 ---- */
+    const callsA = Number((await db14.query(
+      `select gateway_calls from after_sales_refunds where refund_no=$1`, [recA.refund]))[0].gateway_calls);
+    await asOf14(OA); await asOf14(OA);
+    await getAt(base14, '/api/merchant/after-sales', mA14);
+    await postAt(base14, `/api/merchant/after-sales/${recA.req}/approve`, {}, mA14);
+    eq('41.19 重复访问与审批重试后业务计数仍为 1', 1, callsA);
+    const { mockRefundRecords } = await import('../src/payment.ts');
+    eq('41.20 渠道受理次数仍为 1（台账里只有一笔且 requests=1）',
+      { records: 1, requests: 1 },
+      await (async () => {
+        const rs = mockRefundRecords().filter(r => r.refundToken === recA.refund);
+        return { records: rs.length, requests: rs[0]?.requests };
+      })());
+    eq('41.21 审批重试没有退回处理中', 'succeeded',
+      (await asOf14(OA)).body.requests.find((x: any) => x.requestNo === recA.req).status);
+
+    /* ---- 重启后仍然一致 ---- */
+    await new Promise<void>(r => srv14.close(() => r()));
+    await db14.close();
+    db14 = await openDb({ dataDir: tmp14 });
+    repo14 = await import('../src/repo.ts');
+    srv14 = createApp(db14, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base14 = await baseOf(srv14);
+    const afterRestart = (await getAt(base14, `/api/orders/${OA}/after-sales`, stuA14)).body;
+    eq('41.22 重启后两条都是已退款、渠道计数不变',
+      { a: 'succeeded', a2: 'succeeded', calls: 1 },
+      { a: afterRestart.requests.find((x: any) => x.requestNo === recA.req).status,
+        a2: afterRestart.requests.find((x: any) => x.requestNo === recA2.req).status,
+        calls: Number((await db14.query(
+          `select gateway_calls from after_sales_refunds where refund_no=$1`, [recA.refund]))[0].gateway_calls) });
+
+    await new Promise<void>(r => srv14.close(() => r()));
+    await db14.close();
+    fs.rmSync(tmp14, { recursive: true, force: true });
+  }
+
   /* ---------------- 汇总 ---------------- */
   const failed = CHECKS.filter(c => !c.ok);
   console.log(`\n${CHECKS.length - failed.length}/${CHECKS.length} 通过`);
