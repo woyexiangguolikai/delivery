@@ -123,7 +123,7 @@ npm test                       # 接口级集成测试（825 项；自建临时�
 npm run test:page              # 页面级验收（371 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
 npm run test:concurrency       # 真并发（71 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记、拒单退款与售后部分退款）
 npm run typecheck              # TypeScript 类型检查
-npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
+npm run test:startup           # 启动前检查（63 项；临时目录与临时库，可重复运行）
 
 cd ../prototype                # 原型五套回归（本轮未改动原型）
 node tests/acceptance.mjs      # 60 项
@@ -972,7 +972,7 @@ server/
   tests/integration.test.ts     接口级（825 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
   tests/page.mjs                页面级（371 项，CDP 真点击，多浏览器上下文）
   tests/concurrency.pg.test.ts  真并发（71 项，独立 PostgreSQL 19 + 两条连接）
-  tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
+  tests/startup.test.ts         启动检查（63 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本 / 预检 CLI）
   shots/                        页面级验收的截图
 ```
 
@@ -992,3 +992,16 @@ server/
 | `ALLOW_LOOPBACK_ORIGIN` | `1` | `0` = 不放行任意回环来源（生产模式恒不放行） |
 
 所有数据均为虚构，无外部依赖、无真实支付。
+
+## 隔离内测包（Issue #30）
+
+部署与演练材料在仓库根目录 `ops/stage/`，入口是 `ops/stage/runbook.md`。
+
+```bash
+npm run preflight        # 启动前检查（只读；systemd ExecStartPre 用的入口）
+npm run stage:drill      # 跨平台演练：缺迁移不启动 / 启动 / 走查 / 重启 / 备份恢复 / 生产模式
+npm run stage:walkthrough  # 对着已启动的服务跑双会话走查（需 BASE=...）
+```
+
+演练**不覆盖** Linux 实机、systemd、Nginx/TLS/VPN、真 PostgreSQL 与 pg_dump；
+详见 runbook 第 9 节。本机通过 ≠ 生产可用。

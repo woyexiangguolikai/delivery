@@ -1,0 +1,45 @@
+# 前置反向代理示例（**未部署**，只说明位置和口径）
+#
+# 原则：
+#   · 只绑定 VPN 内网地址或前置代理的回环地址，不要 listen 0.0.0.0；
+#   · TLS 终止在这里，应用只听到 http://127.0.0.1:5178；
+#   · 访问日志不记录 Cookie 与请求体（模拟支付的 clientToken 在 body 里）；
+#   · 机构 SSO / 双因子应该在这之前完成；应用当前的会话是内测用的，
+#     不要把它当成生产身份体系。
+
+log_format stage_access '$remote_addr - $remote_user [$time_local] "$request" '
+                        '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
+                        'rt=$request_time ua=$upstream_addr';
+
+server {
+    # 只绑 VPN 地址；如果要更保险，改成 127.0.0.1 再让外层跳板机转发
+    listen 10.8.0.1:443 ssl;
+    server_name dsh-stage.internal;
+
+    ssl_certificate     /etc/ssl/dsh-stage/fullchain.pem;
+    ssl_certificate_key /etc/ssl/dsh-stage/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    access_log /var/log/nginx/dsh-stage.access.log stage_access;
+
+    # 内测机只服务少量人，不给大上传
+    client_max_body_size 256k;
+
+    location / {
+        proxy_pass http://127.0.0.1:5178;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+
+        # 机构 SSO 若接入：认证结果由上游注入身份头（示例名，未实现）
+        # auth_request /sso/verify;
+        # proxy_set_header X-Auth-User $auth_user;
+    }
+
+    # 不要让 /console.html 之类的演示页面在演练库以外可达：
+    # 生产口径由 NODE_ENV=production 强制关闭，这里再加一层兜底
+    location = /console.html { return 404; }
+}

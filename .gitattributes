@@ -1,0 +1,7 @@
+# Linux 部署脚本必须是 LF：CRLF 会让 shebang 变成 "bad interpreter"，
+# 或者让 set -e 的脚本在奇怪的地方报 $'\r'。这里钉死，不依赖本机 core.autocrlf。
+*.sh            text eol=lf
+ops/stage/*     text eol=lf
+*.service       text eol=lf
+*.conf          text eol=lf
+*.example       text eol=lf

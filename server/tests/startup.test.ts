@@ -269,7 +269,7 @@ try {
   console.log('\n四、数据库不可连接：诊断不同，且不暴露凭据');
 
   const deadPort = await freePort();
-  const secretUrl = `postgres://app:sup3rsecret@127.0.0.1:${deadPort}/demo?sslmode=disable`;
+  const secretUrl = `postgres://app:not_a_secret_test_canary@127.0.0.1:${deadPort}/demo?sslmode=disable`;
   const port4 = await freePort();
   const s5 = spawnServer({ DATABASE_URL: secretUrl, PORT: String(port4), SERVE_STATIC: '0' });
   const code4 = await s5.exit();
@@ -278,7 +278,7 @@ try {
   eq('4.1 连不上时也以非零状态退出', 2, code4);
   check('4.2 日志说「连不上数据库」', /连不上数据库/.test(log4), log4.slice(0, 300));
   check('4.3 与「缺迁移」是不同的诊断', !/缺少 \d+ 个迁移|npm run db:migrate/.test(log4), log4.slice(0, 300));
-  check('4.4 日志不含密码', !log4.includes('sup3rsecret'), log4.slice(0, 300));
+  check('4.4 日志不含密码', !log4.includes('not_a_secret_test_canary'), log4.slice(0, 300));
   check('4.5 日志不含完整连接串', !log4.includes(secretUrl) && !/postgres:\/\/app/.test(log4));
   check('4.6 日志给出目标主机与端口（便于排查，但不含账号）',
     log4.includes(`127.0.0.1:${deadPort}`), log4.slice(0, 300));
@@ -371,6 +371,44 @@ try {
   check('5.22 点名多出来的版本', logM4.includes('999_future.sql'), logM4.slice(0, 400));
   eq('5.23 仍然能接受请求', 200, await httpStatus(`http://127.0.0.1:${portM4}/api/health`));
   await stop(sM4);
+
+  /* ---------------- 六、预检 CLI（systemd ExecStartPre 用的那个入口） ----------------
+   *
+   * 与上面启动检查是同一套逻辑，但作为独立命令跑：成功退出 0，失败退出非 0，
+   * 只读、不迁移、不监听端口。
+   */
+  const runPreflight = (env: Record<string, string>) => new Promise<{ code: number | null; out: string; err: string }>(resolve => {
+    const p = spawn(process.execPath, ['--import', 'tsx', 'src/preflight-cli.ts'], {
+      cwd: SERVER_ROOT, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true
+    });
+    let out = '', err = '';
+    p.stdout!.on('data', d => { out += d; });
+    p.stderr!.on('data', d => { err += d; });
+    p.on('exit', code => resolve({ code, out, err }));
+  });
+
+  const cliRoot = tmp('dsh-startup-cli-');
+  work.push(cliRoot);
+  const cliGood = path.join(cliRoot, 'cli-good');
+  {
+    const db = await openDb({ dataDir: cliGood });
+    await migrate(db);
+    await db.close();
+  }
+  const okRun = await runPreflight({ PGLITE_DIR: cliGood });
+  check('6.1 预检 CLI：迁移齐全时退出 0', okRun.code === 0, (okRun.err || okRun.out).slice(0, 300));
+  check('6.2 预检 CLI 会说明「只读、未迁移」', /只读/.test(okRun.out), okRun.out.slice(0, 300));
+
+  const freshCli = path.join(cliRoot, 'cli-fresh');
+  const badRun = await runPreflight({ PGLITE_DIR: freshCli });
+  check('6.3 预检 CLI：空库未迁移时退出非 0', badRun.code !== 0, String(badRun.code));
+  check('6.4 并说明缺少哪些迁移', /缺少 \d+ 个迁移/.test(badRun.err), badRun.err.slice(0, 300));
+
+  const emptyManifest = path.join(cliRoot, 'cli-empty-migrations');
+  fs.mkdirSync(emptyManifest, { recursive: true });
+  const manRun = await runPreflight({ PGLITE_DIR: cliGood, MIGRATIONS_DIR: emptyManifest });
+  check('6.5 预检 CLI：发布包缺迁移目录时退出 2', manRun.code === 2, String(manRun.code));
+  check('6.6 并明确「发布包的迁移文件缺失」', /发布包的迁移文件缺失/.test(manRun.err), manRun.err.slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */
 
