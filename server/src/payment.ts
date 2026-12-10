@@ -26,7 +26,12 @@ export interface ChargeIntent {
 
 export type ChargeResult =
   | { kind: 'succeeded'; gatewayRef: string }
-  | { kind: 'failed'; code: string; message: string }
+  | { kind: 'failed'; code: string; message: string;
+      /** 渠道侧可核实：存在这笔扣款的受理记录证明它失败。
+       *  只有这种失败才允许解除「确认中」。查询给的失败如果没有这层凭据
+       *  （proven=false，例如渠道只在途回话、没有受理记录），业务侧只能当
+       *  「结果未知」处理 —— 原扣款仍可能成功，不能据此放行取消。 */
+      proven?: boolean }
   | { kind: 'pending'; gatewayRef: string };
 
 /** 查询既有支付的结果：不产生新扣款，只问渠道「那一笔到底成没成」 */
@@ -36,42 +41,145 @@ export interface PaymentGateway {
   query(intent: ChargeIntent): Promise<ChargeResult>;
 }
 
+/* ---------------- 本地模拟渠道的支付受理台账（跨重启） ----------------
+ *
+ * 与退款侧（#28 修复）同一课：查询不许凭接口回话下结论，要看渠道自己
+ * 落过的受理记录。不记账的后果实测出现过（#39 验收退回）：
+ *   原扣款仍在途 → 查询先返回失败 → 学生按未支付取消 → 原扣款随后成功，
+ *   最终「订单已取消 + 收款 2500 + 无退款」。
+ * 现在渠道按 attemptToken 留受理记录：
+ *   charge 同一 token 只受理一次（重放回同一结论，requests 计数）
+ *   query 只有读到可核实记录才给明确结论（succeeded/failed，proven=true）；
+ *     记录停在受理中、记录不存在、台账读不出 —— 一律「结果未知」（pending），
+ *     绝不当失败。记录停在受理中时，查询的 simulate 可以推进它
+ *     （演示里「核对原支付」的入口），推进结果同样落台账、跨重启可查。
+ */
+
+export interface MockPayRecord {
+  attemptToken: string;
+  orderNo: string;
+  amountCents: number;
+  /** 渠道侧状态：受理后 pending / succeeded / failed */
+  status: 'pending' | 'succeeded' | 'failed';
+  gatewayRef: string;
+  /** 这个尝试被「发起扣款」调用的次数 */
+  requests: number;
+  failureCode: string | null;
+  failureMessage: string | null;
+  acceptedAt: string;
+  updatedAt: string;
+}
+
+/** 支付台账路径：默认跟着退款台账走（同一目录），测试隔离只需设 MOCK_REFUND_STORE */
+export function mockPayStorePath(): string {
+  const override = (process.env.MOCK_PAY_STORE || '').trim();
+  if (override) return override;
+  return path.join(path.dirname(mockRefundStorePath()), 'mock-payments.json');
+}
+
+function mockPayRecordsAll(): Record<string, MockPayRecord> | null {
+  const read = readLedgerAt(mockPayStorePath());
+  return read.state === 'ok' ? read.store.records : null;
+}
+
+/** 演示与验收用：读全部支付受理记录（台账不可读时返回空数组） */
+export function mockPayRecords(): MockPayRecord[] {
+  const all = mockPayRecordsAll();
+  if (!all) return [];
+  return Object.keys(all).sort().map(k => all[k]);
+}
+
+/** 渠道「结果未知」的统一形状：没有凭据，绝不当失败，也不当成功 */
+const payUnknown = (): ChargeResult => ({ kind: 'pending', gatewayRef: '' });
+
+const toPayResult = (r: MockPayRecord): ChargeResult => {
+  if (r.status === 'failed') {
+    return {
+      kind: 'failed', proven: true,
+      code: r.failureCode || 'MOCK_DECLINED',
+      message: r.failureMessage || '模拟支付失败（演示用，未产生真实扣款）'
+    };
+  }
+  if (r.status === 'pending') return { kind: 'pending', gatewayRef: r.gatewayRef };
+  return { kind: 'succeeded', gatewayRef: r.gatewayRef };
+};
+
+/** 记录必须对得上这笔尝试（订单 + 金额），对不上只能当结果未知 */
+function payRecordMatches(rec: MockPayRecord | undefined, intent: ChargeIntent): boolean {
+  return !!rec && rec.orderNo === intent.orderNo
+    && Number.isSafeInteger(rec.amountCents) && rec.amountCents === intent.amountCents;
+}
+
 export const localMockGateway: PaymentGateway = {
   name: 'local-mock',
-  async charge(intent) {
-    const mode: MockOutcome = intent.simulate || 'success';
-    const ref = 'mock-' + intent.attemptToken.replace(/[^a-z0-9]/gi, '').slice(0, 12);
 
-    if (mode === 'failure') {
-      return {
-        kind: 'failed',
-        code: 'MOCK_DECLINED',
-        message: '模拟支付失败（演示用，未产生真实扣款）'
+  /* 发起扣款：同一 attemptToken 只受理一次，重放回受理过的同一结论 */
+  async charge(intent) {
+    return withStoreLock(() => {
+      const file = mockPayStorePath();
+      const read = readLedgerAt(file);
+      if (read.state === 'unreadable') return payUnknown();
+
+      const now = new Date().toISOString();
+
+      if (read.state === 'ok') {
+        const rec = read.store.records[intent.attemptToken] as MockPayRecord | undefined;
+        if (rec) {
+          if (!payRecordMatches(rec, intent)) return payUnknown();
+          rec.requests += 1;
+          rec.updatedAt = now;
+          saveStoreAt(file, read.store);
+          return toPayResult(rec);
+        }
+      }
+
+      const mode: MockOutcome = intent.simulate || 'success';
+      const ref = 'mock-' + intent.attemptToken.replace(/[^a-z0-9]/gi, '').slice(0, 12);
+      const record: MockPayRecord = {
+        attemptToken: intent.attemptToken,
+        orderNo: intent.orderNo,
+        amountCents: intent.amountCents,
+        status: mode === 'failure' ? 'failed' : mode === 'pending' ? 'pending' : 'succeeded',
+        gatewayRef: ref,
+        requests: 1,
+        failureCode: mode === 'failure' ? 'MOCK_DECLINED' : null,
+        failureMessage: mode === 'failure'
+          ? '模拟支付失败（演示用，未产生真实扣款）' : null,
+        acceptedAt: now,
+        updatedAt: now
       };
-    }
-    if (mode === 'pending') {
-      /* 渠道没给结果：尝试留在「确认中」，等学生查询或重试时再定 */
-      return { kind: 'pending', gatewayRef: ref };
-    }
-    return { kind: 'succeeded', gatewayRef: ref };
+      const store = read.state === 'ok' ? read.store : { records: {} as Record<string, MockPayRecord> };
+      store.records[intent.attemptToken] = record;
+      saveStoreAt(file, store);
+      return toPayResult(record);
+    });
   },
 
-  /* 查询同一个尝试：上面「结果未知」的那笔，再问一次就会有结论 */
+  /* 查询同一笔扣款的结论：只有渠道受理台账里有可核实的记录才给明确结论。
+     记录不存在（扣款可能仍在途、或从未送达渠道）→ 结果未知，绝不当失败。 */
   async query(intent) {
-    const mode: MockOutcome = intent.simulate || 'success';
-    const ref = 'mock-' + intent.attemptToken.replace(/[^a-z0-9]/gi, '').slice(0, 12);
+    return withStoreLock(() => {
+      const file = mockPayStorePath();
+      const read = readLedgerAt(file);
+      if (read.state !== 'ok') return payUnknown();
 
-    if (mode === 'failure') {
-      return {
-        kind: 'failed',
-        code: 'MOCK_NOT_PAID',
-        message: '模拟渠道确认：这笔支付没有成功（演示用）'
-      };
-    }
-    if (mode === 'pending') {
-      return { kind: 'pending', gatewayRef: ref };
-    }
-    return { kind: 'succeeded', gatewayRef: ref };
+      const rec = read.store.records[intent.attemptToken] as MockPayRecord | undefined;
+      if (!payRecordMatches(rec, intent)) return payUnknown();
+
+      if (rec!.status === 'pending') {
+        const mode: MockOutcome = intent.simulate || 'success';
+        if (mode === 'failure') {
+          rec!.status = 'failed';
+          rec!.failureCode = 'MOCK_NOT_PAID';
+          rec!.failureMessage = '模拟渠道确认：这笔支付没有成功（演示用）';
+        } else if (mode !== 'pending') {
+          rec!.status = 'succeeded';
+        }
+        rec!.updatedAt = new Date().toISOString();
+        saveStoreAt(file, read.store);
+      }
+      return toPayResult(rec!);
+    });
   }
 };
 
@@ -136,7 +244,9 @@ export interface MockRefundRecord {
   updatedAt: string;
 }
 
-interface StoreShape { records: Record<string, MockRefundRecord> }
+/* 台账容器对记录形状保持宽松：退款台账放 MockRefundRecord，支付台账放
+   MockPayRecord，读取与结构校验共用同一套三态语义 */
+interface StoreShape { records: Record<string, any> }
 
 /** 台账文件路径：测试与演示用 MOCK_REFUND_STORE 指到临时文件，避免跨库串号 */
 export function mockRefundStorePath(): string {
@@ -157,10 +267,11 @@ export type LedgerRead =
   | { state: 'ok'; store: StoreShape }
   | { state: 'unreadable'; reason: string };
 
-export function readLedger(): LedgerRead {
+/** 参数化读取（退款台账与支付台账共用同一套三态语义） */
+export function readLedgerAt(file: string): LedgerRead {
   let raw: string;
   try {
-    raw = fs.readFileSync(mockRefundStorePath(), 'utf8');
+    raw = fs.readFileSync(file, 'utf8');
   } catch (e: any) {
     if (e && e.code === 'ENOENT') return { state: 'absent' };
     return { state: 'unreadable', reason: 'READ_FAILED:' + ((e && e.code) || 'UNKNOWN') };
@@ -179,8 +290,11 @@ export function readLedger(): LedgerRead {
   return { state: 'ok', store: parsed as StoreShape };
 }
 
-function saveStore(store: StoreShape) {
-  const file = mockRefundStorePath();
+export function readLedger(): LedgerRead {
+  return readLedgerAt(mockRefundStorePath());
+}
+
+function saveStoreAt(file: string, store: StoreShape) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   /* 先写临时文件再改名：中途崩溃不会留下半个 JSON */
   const tmp = file + '.' + process.pid + '.tmp';
@@ -275,7 +389,7 @@ export const localMockRefundGateway: RefundGateway = {
           if (!chk.ok) return unavailable(chk.reason);
           existing.requests += 1;
           existing.updatedAt = now;
-          saveStore(read.store);
+          saveStoreAt(mockRefundStorePath(), read.store);
           return toResult(existing, true);
         }
       }
@@ -298,7 +412,7 @@ export const localMockRefundGateway: RefundGateway = {
       };
       const store = read.state === 'ok' ? read.store : { records: {} as Record<string, MockRefundRecord> };
       store.records[intent.refundToken] = record;
-      saveStore(store);
+      saveStoreAt(mockRefundStorePath(), store);
       return toResult(record, false);
     });
   },
@@ -327,7 +441,7 @@ export const localMockRefundGateway: RefundGateway = {
           record.status = 'succeeded';
         }
         record.updatedAt = new Date().toISOString();
-        saveStore(read.store);
+        saveStoreAt(mockRefundStorePath(), read.store);
       }
       return toResult(record, false);
     });

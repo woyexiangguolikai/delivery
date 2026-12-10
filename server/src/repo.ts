@@ -2679,26 +2679,60 @@ async function resultOf(
   };
 }
 
-/** 渠道给了结论之后统一落库：失败只改尝试，成功走事务 */
+/* ---------------- 渠道结论落库：状态约束（#39 验收退回修复） ----------------
+ *
+ * 哪些渠道结论足以解除一笔「确认中」的在途支付：
+ *   1. 原扣款自己的返回（charge 的结论本身就是对那笔扣款的回答）；
+ *   2. 渠道侧可核实的受理记录（查询读到记录、订单与金额对得上）。
+ * 其余一律「结果未知」：查询凭接口回话给的失败（proven=false）、渠道没查到、
+ * 台账读不出 —— 都不许把尝试从「确认中」改成「失败」，因为原扣款仍可能成功。
+ * （实测退回场景：在途 → 查询先失败 → 学生按未支付取消 → 原扣款随后成功，
+ *   留下「已取消 + 收款 2500 + 无退款」。）
+ *
+ * 迟到的结论不许改写已经落账的事实：
+ *   成功已确认（尝试 succeeded + 流水在案）后，迟到的失败/处理中只改「确认中」
+ *   的尝试，成功与原流水原样保留。
+ * 已取消的订单收到可核实的成功：
+ *   订单不复活（已取消是终态），但收款事实保留，同一事务里按原流水建一条
+ *   可恢复的退款请求（一单至多一条），事务外立即驱动；驱动失败留在处理中，
+ *   学生再点一次取消即按原退款号核对收敛。重复收到结果时收款、退款各至多一笔
+ *   （流水与退款都是 on conflict do nothing）。
+ */
+
+/** 渠道给了结论之后统一落库：失败只改确认中的尝试，成功走事务 */
 async function applyChargeResult(
-  db: Db, studentId: string, order: any, attempt: any, res: ChargeResult
+  db: Db, studentId: string, order: any, attempt: any, res: ChargeResult,
+  refundGateway: RefundGateway = localMockRefundGateway
 ): Promise<PayResult> {
   if (res.kind === 'failed') {
-    await db.query(
+    /* 查询给的失败没有渠道受理凭据：结果未知，尝试保持确认中 */
+    if (res.proven === false) {
+      return resultOf(db, studentId, order.id, 'pending');
+    }
+    /* 只允许从「确认中」落到失败：成功已落账的尝试不被迟到的失败改写 */
+    const moved = await db.query(
       `update payment_attempts
           set status = 'failed', failure_code = $2, failure_message = $3, updated_at = now()
-        where id = $1`, [attempt.id, res.code, res.message]);
+        where id = $1 and status = 'processing'
+        returning id`, [attempt.id, res.code, res.message]);
+    if (!moved[0]) {
+      /* 尝试已经不是确认中 —— 多半是成功已落账。以库内现状为准回答。 */
+      return resultOf(db, studentId, order.id, 'already-paid');
+    }
     return resultOf(db, studentId, order.id, 'failed');
   }
 
   if (res.kind === 'pending') {
-    await db.query(
-      `update payment_attempts set gateway_ref = $2, updated_at = now() where id = $1`,
-      [attempt.id, res.gatewayRef]);
-    return resultOf(db, studentId, order.id, 'pending');
+    const moved = await db.query(
+      `update payment_attempts set gateway_ref = $2, updated_at = now()
+        where id = $1 and status = 'processing'
+        returning id`, [attempt.id, res.gatewayRef]);
+    return resultOf(db, studentId, order.id, moved[0] ? 'pending' : 'already-paid');
   }
 
-  /* 成功：流水 + 订单推进 + 尝试标记，同一个事务 */
+  /* 成功：流水 + 订单推进 + 尝试标记，同一个事务。
+     订单已经不在「待支付」（典型：学生已在渠道报失败后取消）时流水照落 ——
+     收款事实以渠道可核实的结论为准；并按原流水补一条可恢复的退款请求。 */
   const paid = await db.withTransaction(async (tx) => {
     const seq = await tx.query(`select nextval('payment_txn_seq')::int as n`);
     const inserted = await tx.query(
@@ -2718,14 +2752,35 @@ async function applyChargeResult(
           `update payment_attempts
               set status = 'failed', failure_code = 'DUPLICATE_SUCCESS',
                   failure_message = '该订单已有成功支付，本次未重复扣款', updated_at = now()
-            where id = $1`, [attempt.id]);
+            where id = $1 and status = 'processing'`, [attempt.id]);
       }
       return winner;
     }
 
-    await tx.query(
+    const moved = await tx.query(
       `update orders set status = 'pending_acceptance'
-        where no = $1 and status = 'pending_payment'`, [order.no]);
+        where no = $1 and status = 'pending_payment'
+        returning id`, [order.no]);
+
+    if (!moved[0]) {
+      const cur = (await tx.query(
+        `select status from orders where no = $1`, [order.no]))[0];
+      if (cur && cur.status === 'cancelled') {
+        const rseq = (await tx.query(`select nextval('refund_seq')::int as n`))[0].n;
+        const refundNo = `RF${beijingDate()}-${String(rseq).padStart(4, '0')}`;
+        const stu = (await tx.query(
+          `select name from students where id = $1`, [studentId]))[0];
+        await tx.query(
+          `insert into refunds
+             (refund_no, order_no, txn_id, amount_cents, status, gateway, requested_by, requested_name)
+           values ($1,$2,$3,$4,'processing',$5,$6,$7)
+           on conflict (order_no) do nothing`,
+          [refundNo, order.no, inserted[0].id, Number(order.total_cents), refundGateway.name,
+           studentId, stu ? stu.name : '']);
+      }
+      /* 其它状态（不该发生）：流水照留，不加退款 —— 状态机外的组合显式留给排查 */
+    }
+
     await tx.query(
       `update payment_attempts
           set status = 'succeeded', gateway_ref = $2, updated_at = now()
@@ -2734,6 +2789,14 @@ async function applyChargeResult(
   });
 
   const ownsTxn = paid && Number(paid.attempt_id) === Number(attempt.id);
+  if (ownsTxn) {
+    /* 迟到成功建出的退款：事务外立即驱动（first）。渠道抛错或证据不可用
+       都不静默吞掉退款 —— 状态留在处理中，学生再点一次取消即按原号核对。 */
+    const rf = await refundOf(db, order.no);
+    if (rf && rf.status === 'processing') {
+      await driveRefund(db, order.no, rf, 'first', undefined, refundGateway);
+    }
+  }
   return resultOf(db, studentId, order.id, ownsTxn ? 'succeeded' : 'already-paid');
 }
 
@@ -2750,7 +2813,9 @@ export async function payOrder(
   studentId: string,
   orderNo: string,
   input: PayInput,
-  gateway: PaymentGateway = localMockGateway
+  gateway: PaymentGateway = localMockGateway,
+  /* 迟到成功落在已取消订单上时，按原流水建退款并立即驱动用的网关 */
+  refundGateway: RefundGateway = localMockRefundGateway
 ): Promise<PayResult> {
   /* 第一步：锁住订单行，在同一把锁下判断「已有尝试 / 正在确认 / 新建」。
      不锁的话，A 刚从确认中变成成功的瞬间，B 可能读到旧的 pending_payment
@@ -2809,7 +2874,7 @@ export async function payOrder(
     return resultOf(db, studentId, order.id, 'pending', true);
   }
   if (prep.kind === 'existing') {
-    return settleExisting(db, studentId, order, prep.attempt, intent, gateway);
+    return settleExisting(db, studentId, order, prep.attempt, intent, gateway, refundGateway);
   }
 
   /* 走到这里才是真正「这一次扣款」，且整个订单同时只有这一条尝试会进来 */
@@ -2817,12 +2882,13 @@ export async function payOrder(
     `update payment_attempts set gateway_calls = gateway_calls + 1 where id = $1`,
     [prep.attempt.id]);
   const res = await gateway.charge(intent);
-  return applyChargeResult(db, studentId, order, prep.attempt, res);
+  return applyChargeResult(db, studentId, order, prep.attempt, res, refundGateway);
 }
 
 /** 本 token 已有尝试：已出结果就返回；还在确认中就是「查询原支付」 */
 async function settleExisting(
-  db: Db, studentId: string, order: any, attempt: any, intent: ChargeIntent, gateway: PaymentGateway
+  db: Db, studentId: string, order: any, attempt: any, intent: ChargeIntent,
+  gateway: PaymentGateway, refundGateway: RefundGateway
 ): Promise<PayResult> {
   if (attempt.status === 'succeeded') {
     return resultOf(db, studentId, order.id, 'already-paid');
@@ -2835,7 +2901,7 @@ async function settleExisting(
     `update payment_attempts set gateway_queries = gateway_queries + 1 where id = $1`,
     [attempt.id]);
   const res = await gateway.query(intent);
-  return applyChargeResult(db, studentId, order, attempt, res);
+  return applyChargeResult(db, studentId, order, attempt, res, refundGateway);
 }
 
 /* ---------------- 商家工作台：身份、队列、接单与出餐 ----------------

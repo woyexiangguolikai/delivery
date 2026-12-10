@@ -40,6 +40,9 @@ function eq(name: string, want: unknown, got: unknown): boolean {
 
 const SERVER_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-issue6-'));
+/* 支付受理台账一次性隔离：token 跨轮运行不变（pay-27-pend 等），
+   台账若落开发数据目录，上一轮的受理结论会被本轮重放 */
+process.env.MOCK_PAY_STORE = path.join(tmpDir, 'mock-payments.json');
 const db = await openDb({ dataDir: tmpDir });
 
 const mig1 = await migrate(db);
@@ -4817,6 +4820,376 @@ try {
     await new Promise<void>(r => srv44.close(() => r()));
     await db44.close();
     fs.rmSync(tmp44, { recursive: true, force: true });
+  }
+
+  /* ================= 第四十五节 · 迟到支付结果与取消的状态约束 =================
+   *
+   * #39 独立验收发现的缺陷：原扣款仍在途 → 查询先返回失败 → 学生按未支付取消
+   * → 原扣款随后返回成功，留下「订单已取消 + 收款 2,500 + 无退款」。
+   *
+   * 修复后的约束（可控模拟网关逐条验证）：
+   *   - 解除「确认中」在途状态只有两种渠道结论：原扣款自己的返回，
+   *     或渠道受理台账里可核实的该笔结论（订单/金额对得上的记录）。
+   *     查询凭接口回话给的失败（proven=false）= 结果未知，不许放行取消。
+   *   - 成功先落账后，迟到的失败/处理中不改写成功尝试与原流水。
+   *   - 已取消订单收到可核实成功：收款事实保留、订单不复活，
+   *     同事务按原流水建可恢复退款并立即驱动；重复结果收款/退款各至多一笔。
+   *   - 重启后：台账记录还在，按原尝试核对能收敛；中断过的退款能按原号补发。
+   */
+  console.log('\n四十五、迟到支付结果与取消的状态约束');
+  {
+    const tmp45 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i38-late-'));
+    process.env.MOCK_REFUND_STORE = path.join(tmp45, 'mock-refunds.json');
+    process.env.MOCK_PAY_STORE = path.join(tmp45, 'mock-payments.json');
+
+    let db45 = await openDb({ dataDir: tmp45 });
+    await migrate(db45);
+    await seed(db45);
+
+    let srv45 = createApp(db45, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base45 = await baseOf(srv45);
+
+    const cA45 = cookieOf(await openSession(base45, 'stu-a'));
+    const repo45 = await import('../src/repo.ts');
+
+    const openManager45 = async (managerId: string) => {
+      const r = await fetch(base45 + '/api/manager/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ managerId })
+      });
+      const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+      const m = /dsh_mgr=([^;]+)/.exec(raw);
+      return { Cookie: `dsh_mgr=${m ? m[1] : ''}` };
+    };
+    const mgr45 = await openManager45('mgr-z1');
+    const beijingToday45 = () =>
+      new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    const close45 = async () =>
+      (await getAt(base45, `/api/manager/daily-close?date=${beijingToday45()}`, mgr45)).body.close;
+
+    const body45 = (token: string) => ({
+      siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+      clientToken: token,
+      expected: {
+        totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+        deliveryCents: 0, discountCents: 300,
+        items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+      }
+    });
+    let seq45 = 0;
+    async function unpaidOrder45(): Promise<string> {
+      seq45++;
+      return (await postAt(base45, '/api/orders', body45('tok-45-' + seq45), cA45)).body.order.no;
+    }
+    const settle45 = async (p: Promise<any>) => {
+      try { return { ok: true as const, value: await p }; }
+      catch (e: any) { return { ok: false as const, status: e.status, code: e.code }; }
+    };
+    const attempt45 = async (no: string) => (await db45.query(
+      `select status, coalesce(failure_code,'') as code from payment_attempts
+        where order_no = $1 order by id limit 1`, [no]))[0];
+    const money45 = async (no: string) => {
+      const tx = (await db45.query(
+        `select count(*)::int as n, coalesce(max(amount_cents),0)::int as amt
+           from payment_transactions where order_no = $1`, [no]))[0];
+      const rf = (await db45.query(
+        `select count(*)::int as n,
+                coalesce(max(status),'') as status,
+                coalesce(max(amount_cents),0)::int as amt,
+                coalesce(max(gateway_calls),0)::int as calls
+           from refunds where order_no = $1`, [no]))[0];
+      return { txns: Number(tx.n), txnAmount: Number(tx.amt),
+        refunds: Number(rf.n), refundStatus: rf.status,
+        refundAmount: Number(rf.amt), refundCalls: Number(rf.calls) };
+    };
+    const status45 = async (no: string) =>
+      (await db45.query(`select status from orders where no = $1`, [no]))[0].status;
+    /** 等一笔尝试真正落库（闸门把渠道堵住时，事务已提交、渠道还没回话） */
+    async function waitAttempt45(no: string) {
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline) {
+        const a = await attempt45(no);
+        if (a && a.status === 'processing') return a;
+        await new Promise(r => setTimeout(r, 20));
+      }
+      throw new Error('尝试没有落库: ' + no);
+    }
+
+    /* ---- 顺序一：查询无凭据失败 → 不解除在途 → 取消被拦 → 原扣款成功 ---- */
+    const noA45 = await unpaidOrder45();
+    {
+      let releaseA!: () => void;
+      const gateA = new Promise<void>(res => { releaseA = res; });
+      /* 原扣款在途：渠道还没回话（这一层就是「在途」的确定性重现） */
+      const gChargeA = {
+        name: 'test-mock',
+        async charge() { await gateA; return { kind: 'succeeded', gatewayRef: 'ref-45-A' }; },
+        async query() { return { kind: 'pending', gatewayRef: '' }; }
+      } as any;
+      const payA = settle45(repo45.payOrder(db45, 'stu-a', noA45,
+        { clientToken: 'pay-45-A' }, gChargeA));
+      await waitAttempt45(noA45);
+
+      /* 查询凭接口回话报失败，没有受理记录（proven=false） */
+      const gQueryA = {
+        name: 'test-mock',
+        async charge() { throw new Error('查询路径不该发起扣款'); },
+        async query() {
+          return { kind: 'failed', proven: false, code: 'STALE_QUERY',
+            message: '查询口径的失败：没有受理记录，只是接口回话' };
+        }
+      } as any;
+      const qA = await settle45(repo45.payOrder(db45, 'stu-a', noA45,
+        { clientToken: 'pay-45-A' }, gQueryA));
+      eq('45.1 无凭据的查询失败按「结果未知」处理', { ok: true, outcome: 'pending' },
+        { ok: qA.ok, outcome: qA.ok ? qA.value.outcome : '' });
+      eq('45.2 尝试保持确认中，没有落成失败', { n: 1, s: 'processing' },
+        { n: (await attempt45(noA45)) ? 1 : 0, s: (await attempt45(noA45)).status });
+      const blockedA = await settle45(repo45.cancelOrder(db45, 'stu-a', noA45,
+        { reason: '查询说失败了' }));
+      eq('45.3 原扣款仍可能成功时取消被拦（PAYMENT_RESULT_UNKNOWN）',
+        { ok: false, code: 'PAYMENT_RESULT_UNKNOWN' },
+        { ok: blockedA.ok, code: blockedA.ok ? '' : blockedA.code });
+
+      releaseA();
+      const rA = await payA;
+      eq('45.4 原扣款随后成功：正常落账，订单待商家接单',
+        { ok: true, outcome: 'succeeded', order: 'pending_acceptance' },
+        { ok: rA.ok, outcome: rA.ok ? rA.value.outcome : '',
+          order: rA.ok ? rA.value.order.status : '' });
+      eq('45.5 流水一条 2,500、没有退款', { txns: 1, txnAmount: 2500, refunds: 0 },
+        { txns: (await money45(noA45)).txns, txnAmount: (await money45(noA45)).txnAmount,
+          refunds: (await money45(noA45)).refunds });
+    }
+
+    /* ---- 顺序二：可核实的查询失败 → 学生取消 → 迟到成功 → 收款保留 + 可恢复退款 ---- */
+    const noB45 = await unpaidOrder45();
+    {
+      /* 基线先取：这之前没有任何资金动作 */
+      const day45Before = await close45();
+      let releaseB!: () => void;
+      const gateB = new Promise<void>(res => { releaseB = res; });
+      const gChargeB = {
+        name: 'test-mock',
+        async charge() { await gateB; return { kind: 'succeeded', gatewayRef: 'ref-45-B' }; },
+        async query() { return { kind: 'pending', gatewayRef: '' }; }
+      } as any;
+      const payB = settle45(repo45.payOrder(db45, 'stu-a', noB45,
+        { clientToken: 'pay-45-B' }, gChargeB));
+      await waitAttempt45(noB45);
+
+      /* 渠道受理记录证明失败（proven=true）：足以解除在途 */
+      const gQueryB = {
+        name: 'test-mock',
+        async charge() { throw new Error('查询路径不该发起扣款'); },
+        async query() {
+          return { kind: 'failed', proven: true, code: 'CHQ_FAIL',
+            message: '渠道受理记录：这笔没有成功' };
+        }
+      } as any;
+      const qB = await settle45(repo45.payOrder(db45, 'stu-a', noB45,
+        { clientToken: 'pay-45-B' }, gQueryB));
+      eq('45.6 可核实的失败解除在途：尝试落失败', { ok: true, outcome: 'failed', s: 'failed' },
+        { ok: qB.ok, outcome: qB.ok ? qB.value.outcome : '', s: (await attempt45(noB45)).status });
+      const cxB = await settle45(repo45.cancelOrder(db45, 'stu-a', noB45, { reason: '渠道说没扣成' }));
+      eq('45.7 学生按未支付取消成功、无资金记录',
+        { ok: true, order: 'cancelled', refund: null,
+          txns: 0, refunds: 0 },
+        { ok: cxB.ok, order: cxB.ok ? cxB.value.order.status : '',
+          refund: cxB.ok ? cxB.value.refund : 'x',
+          txns: (await money45(noB45)).txns, refunds: (await money45(noB45)).refunds });
+
+      releaseB();
+      const rB = await payB;
+      check('45.8 迟到的成功返回成功结论', rB.ok && rB.value.outcome === 'succeeded',
+        JSON.stringify({ ok: rB.ok, outcome: rB.ok ? rB.value.outcome : '' }));
+      eq('45.9 订单不复活：仍是已取消', 'cancelled', await status45(noB45));
+      const mB = await money45(noB45);
+      eq('45.10 收款事实保留：流水一条 2,500', { txns: 1, txnAmount: 2500 },
+        { txns: mB.txns, txnAmount: mB.txnAmount });
+      eq('45.11 按原流水进入退款并收敛为已退款：恰好一条、金额 2,500',
+        { refunds: 1, refundStatus: 'succeeded', refundAmount: 2500 },
+        { refunds: mB.refunds, refundStatus: mB.refundStatus, refundAmount: mB.refundAmount });
+      const originB = (await db45.query(
+        `select p.txn_no from refunds r join payment_transactions p on p.id = r.txn_id
+          where r.order_no = $1`, [noB45]))[0];
+      const rB2 = (await getAt(base45, `/api/orders/${noB45}/payments`, cA45)).body.payment;
+      eq('45.12 退款关联的就是原成功流水', rB2.transaction.txnNo, originB && originB.txn_no);
+      eq('45.13 渠道只受理过一次退款（gateway_calls=1）', 1, mB.refundCalls);
+      eq('45.14 对账：收款 2,500、退款 2,500、净收 0',
+        { paid: 2500, refunded: 2500, net: 0 },
+        { paid: rB2.reconciliation.paidCents, refunded: rB2.reconciliation.refundedCents,
+          net: rB2.reconciliation.netCents });
+
+      /* 重复请求：已取消的订单不接受再支付，资金动作不增加 */
+      const replayB = await settle45(repo45.payOrder(db45, 'stu-a', noB45,
+        { clientToken: 'pay-45-B' }, gQueryB));
+      eq('45.15 取消后的订单不接受再支付（ORDER_NOT_PAYABLE）',
+        { ok: false, code: 'ORDER_NOT_PAYABLE', txns: 1, refunds: 1 },
+        { ok: replayB.ok, code: replayB.ok ? '' : replayB.code,
+          txns: (await money45(noB45)).txns, refunds: (await money45(noB45)).refunds });
+      const againB = await settle45(repo45.cancelOrder(db45, 'stu-a', noB45, {}));
+      eq('45.16 再点取消是幂等核对：退款不变、渠道不再发起',
+        { ok: true, calls: 1, refunds: 1 },
+        { ok: againB.ok, calls: (await money45(noB45)).refundCalls,
+          refunds: (await money45(noB45)).refunds });
+
+      /* 日报：这笔「先取消后迟到成功」的单，收款与退款同日各 2,500、净收不变 */
+      const day45After = await close45();
+      eq('45.17 日报：收款 +2,500、整单退款 +2,500、净收不变',
+        { received: day45Before.received.totalCents + 2500,
+          refunds: day45Before.fullRefunds.totalCents + 2500,
+          net: day45Before.netCents },
+        { received: day45After.received.totalCents,
+          refunds: day45After.fullRefunds.totalCents,
+          net: day45After.netCents });
+      check('45.18 日报「不计入净收」里没有这一单（退款已收敛）',
+        !day45After.open.some((o: any) => o.orderNo === noB45),
+        JSON.stringify(day45After.open.filter((o: any) => o.orderNo === noB45)));
+    }
+
+    /* ---- 顺序二变体：迟到成功 + 渠道中断 → 重启后按原号补发 ---- */
+    const noC45 = await unpaidOrder45();
+    {
+      let releaseC!: () => void;
+      const gateC = new Promise<void>(res => { releaseC = res; });
+      const gChargeC = {
+        name: 'test-mock',
+        async charge() { await gateC; return { kind: 'succeeded', gatewayRef: 'ref-45-C' }; },
+        async query() { return { kind: 'pending', gatewayRef: '' }; }
+      } as any;
+      /* 渠道在退款受理前中断：用于证明「迟到成功也能进入可恢复的退款流程」 */
+      const crashRefundC = {
+        name: 'test-mock',
+        async refund() { throw new Error('渠道在退款受理前中断'); },
+        async queryRefund() { throw new Error('渠道在退款查询前中断'); }
+      } as any;
+      const payC = settle45(repo45.payOrder(db45, 'stu-a', noC45,
+        { clientToken: 'pay-45-C' }, gChargeC, crashRefundC));
+      await waitAttempt45(noC45);
+      const gQueryC = {
+        name: 'test-mock',
+        async charge() { throw new Error('查询路径不该发起扣款'); },
+        async query() {
+          return { kind: 'failed', proven: true, code: 'CHQ_FAIL', message: '渠道受理记录失败' };
+        }
+      } as any;
+      await settle45(repo45.payOrder(db45, 'stu-a', noC45,
+        { clientToken: 'pay-45-C' }, gQueryC));
+      await settle45(repo45.cancelOrder(db45, 'stu-a', noC45, { reason: '渠道说没扣成' }));
+
+      releaseC();
+      const rC = await payC;
+      check('45.19 迟到成功落账时渠道中断：payOrder 报错但不静默',
+        !rC.ok, JSON.stringify({ ok: rC.ok, status: (rC as any).status, code: (rC as any).code }));
+      eq('45.20 收款事实已落库、退款停在处理中',
+        { txns: 1, txnAmount: 2500, refunds: 1, refundStatus: 'processing', calls: 0 },
+        { txns: (await money45(noC45)).txns, txnAmount: (await money45(noC45)).txnAmount,
+          refunds: (await money45(noC45)).refunds, refundStatus: (await money45(noC45)).refundStatus,
+          calls: (await money45(noC45)).refundCalls });
+
+      /* 重启：订单、流水、处理中的退款都在 */
+      const preRestartC = await money45(noC45);
+      await new Promise<void>(r => srv45.close(() => r()));
+      srv45 = createApp(db45, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+      base45 = await baseOf(srv45);
+      eq('45.21 重启后订单仍是已取消、退款仍处理中',
+        { order: 'cancelled', refund: 'processing', txns: 1 },
+        { order: await status45(noC45), refund: (await money45(noC45)).refundStatus,
+          txns: (await money45(noC45)).txns });
+
+      /* 学生再点一次取消：幂等核对 → 台账证明渠道没收到 → 原号补发 */
+      const healC = await settle45(repo45.cancelOrder(db45, 'stu-a', noC45, {}));
+      eq('45.22 重启后再点取消：退款按原号收敛为已退款',
+        { ok: true, refund: 'succeeded' },
+        { ok: healC.ok, refund: healC.ok && healC.value.refund ? healC.value.refund.status : '' });
+      eq('45.23 补发后渠道只受理一次，收款退款各一笔',
+        { txns: 1, refunds: 1, refundStatus: 'succeeded', refundAmount: 2500, calls: 1 },
+        { txns: (await money45(noC45)).txns, refunds: (await money45(noC45)).refunds,
+          refundStatus: (await money45(noC45)).refundStatus,
+          refundAmount: (await money45(noC45)).refundAmount,
+          calls: (await money45(noC45)).refundCalls });
+      check('45.24 重启前后退款行数与流水数一致（1/1）',
+        preRestartC.txns === 1 && preRestartC.refunds === 1, JSON.stringify(preRestartC));
+    }
+
+    /* ---- 顺序三：成功先确认 → 迟到的失败不改写成功与原流水 ---- */
+    const noD45 = await unpaidOrder45();
+    {
+      let releaseD1!: () => void;
+      const gateD1 = new Promise<void>(res => { releaseD1 = res; });
+      const gChargeD = {
+        name: 'test-mock',
+        async charge() { await gateD1; return { kind: 'succeeded', gatewayRef: 'ref-45-D' }; },
+        async query() { return { kind: 'pending', gatewayRef: '' }; }
+      } as any;
+      const payD = settle45(repo45.payOrder(db45, 'stu-a', noD45,
+        { clientToken: 'pay-45-D' }, gChargeD));
+      await waitAttempt45(noD45);
+
+      /* 第二个请求同一 token：读到「确认中」尝试 → 走查询，查询被闸住 */
+      let releaseD2!: () => void;
+      const gateD2 = new Promise<void>(res => { releaseD2 = res; });
+      const gQueryD = {
+        name: 'test-mock',
+        async charge() { throw new Error('查询路径不该发起扣款'); },
+        async query() {
+          await gateD2;
+          return { kind: 'failed', proven: true, code: 'LATE_FAIL', message: '迟到的失败结论' };
+        }
+      } as any;
+      const payD2 = settle45(repo45.payOrder(db45, 'stu-a', noD45,
+        { clientToken: 'pay-45-D' }, gQueryD));
+
+      /* 先放原扣款：成功落账（尝试 succeeded、流水、订单待接单） */
+      releaseD1();
+      const rD1 = await payD;
+      eq('45.25 原扣款先成功落账', { ok: true, outcome: 'succeeded' },
+        { ok: rD1.ok, outcome: rD1.ok ? rD1.value.outcome : '' });
+
+      /* 再放迟到的失败：不许改写 */
+      releaseD2();
+      const rD2 = await payD2;
+      eq('45.26 迟到的失败不改写成功：按已支付回答', { ok: true, outcome: 'already-paid' },
+        { ok: rD2.ok, outcome: rD2.ok ? rD2.value.outcome : '' });
+      eq('45.27 尝试仍是 succeeded、流水一条 2,500、订单待接单、无退款',
+        { s: 'succeeded', txns: 1, txnAmount: 2500, refunds: 0, order: 'pending_acceptance' },
+        { s: (await attempt45(noD45)).status, txns: (await money45(noD45)).txns,
+          txnAmount: (await money45(noD45)).txnAmount, refunds: (await money45(noD45)).refunds,
+          order: await status45(noD45) });
+    }
+
+    /* ---- 支付受理台账跨重启：确认中的尝试重启后按原 token 核对收敛 ---- */
+    const noE45 = await unpaidOrder45();
+    {
+      await settle45(repo45.payOrder(db45, 'stu-a', noE45,
+        { clientToken: 'pay-45-E', simulate: 'pending' }));
+      eq('45.28 在途尝试：渠道台账里这笔停在受理中',
+        { s: 'processing' }, { s: (await attempt45(noE45)).status });
+      const ledgerE = JSON.parse(fs.readFileSync(process.env.MOCK_PAY_STORE!, 'utf8'));
+      eq('45.29 渠道受理记录已落台账且状态 pending',
+        { status: 'pending', requests: 1 },
+        { status: ledgerE.records['pay-45-E'].status, requests: ledgerE.records['pay-45-E'].requests });
+
+      await new Promise<void>(r => srv45.close(() => r()));
+      srv45 = createApp(db45, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+      base45 = await baseOf(srv45);
+
+      /* 重启后按原 token 核对：渠道台账还在，推进为成功 */
+      const rE = await settle45(repo45.payOrder(db45, 'stu-a', noE45,
+        { clientToken: 'pay-45-E', simulate: 'success' }));
+      eq('45.30 重启后按原 token 核对成功', { ok: true, outcome: 'succeeded' },
+        { ok: rE.ok, outcome: rE.ok ? rE.value.outcome : '' });
+      eq('45.31 订单待接单、流水一条 2,500、尝试 succeeded',
+        { order: 'pending_acceptance', txns: 1, txnAmount: 2500, s: 'succeeded' },
+        { order: await status45(noE45), txns: (await money45(noE45)).txns,
+          txnAmount: (await money45(noE45)).txnAmount, s: (await attempt45(noE45)).status });
+    }
+
+    await new Promise<void>(r => srv45.close(() => r()));
+    await db45.close();
+    fs.rmSync(tmp45, { recursive: true, force: true });
   }
 
   /* ---------------- 汇总 ---------------- */
