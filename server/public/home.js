@@ -305,7 +305,8 @@
     var merchantBtn = $('#merchant-btn');
     var riderBtn = $('#rider-btn');
     var payrollBtn = $('#payroll-btn');
-    if (!consoleBtn && !merchantBtn && !riderBtn && !payrollBtn) return;
+    var closeBtn = $('#daily-close-btn');
+    if (!consoleBtn && !merchantBtn && !riderBtn && !payrollBtn && !closeBtn) return;
     var on = false;
     try {
       var h = await Api.call('/api/health');
@@ -315,6 +316,7 @@
     if (merchantBtn) merchantBtn.style.display = on ? 'inline-grid' : 'none';
     if (riderBtn) riderBtn.style.display = on ? 'inline-grid' : 'none';
     if (payrollBtn) payrollBtn.style.display = on ? 'inline-grid' : 'none';
+    if (closeBtn) closeBtn.style.display = on ? 'inline-grid' : 'none';
   }
 
   /* ---------------- 启动 ---------------- */

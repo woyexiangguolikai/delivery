@@ -23,6 +23,16 @@ insert into stations (id, site_id, name, sort) values
   ('xh-z2', 'xh', '星湖·南门站', 2),
   ('yg-z1', 'yg', '云谷·中心站', 1);
 
+-- 站点负责的楼栋：日终对账靠这条关系把订单归到站（#34）。
+-- 同一个校区内不重叠，也不留空 —— 留空的楼栋会出现在「未归属站点」里。
+insert into station_buildings (station_id, building_id, site_id) values
+  ('xh-z1', 'xh-b7',  'xh'),
+  ('xh-z1', 'xh-b3',  'xh'),
+  ('xh-z2', 'xh-b11', 'xh'),
+  ('yg-z1', 'yg-b7',  'yg'),
+  ('yg-z1', 'yg-b2',  'yg'),
+  ('yg-z1', 'yg-b9',  'yg');
+
 insert into riders (id, name, employment, station_id, active, hired_on, left_on) values
   ('rider-a', '阿青', 'part_time', 'xh-z1', true, '2026-01-01', null),
   ('rider-b', '老周', 'full_time', 'xh-z1', true, '2026-01-01', null),

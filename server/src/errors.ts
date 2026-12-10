@@ -49,6 +49,8 @@ export type ErrorCode =
   | 'MANAGER_SESSION_REQUIRED'
   | 'MANAGER_UNKNOWN'
   | 'BAD_PERIOD'
+  | 'BAD_DATE'
+  | 'ORDER_NOT_IN_STATION'
   | 'BAD_AMOUNT'
   | 'BAD_VOUCHER'
   | 'VOUCHER_USED'

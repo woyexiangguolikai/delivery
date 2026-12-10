@@ -3899,6 +3899,165 @@ try {
     fs.rmSync(tmp14, { recursive: true, force: true });
   }
 
+  /* ================= 第四十二节 · 站长日终收退款对账 =================
+   *
+   * 数据见 fixtures/daily_close_demo.ts：两天、两站、七个资金动作。
+   *   A 第一天 23:58 收款 34.00；第二天 00:05 部分退款 9.67
+   *   B 第二天 12:00 收款 25.00；12:20 拒单全退 25.00
+   *   C 另一站（xh-z2）第二天收款 18.00
+   *   D/E/F/G 四笔「不计入净收」：处理中 / 失败 / 缺成功时间 / 证据待核实
+   *
+   * 归日只认资金动作的成功时刻；站点只认会话 —— 这两条是本节的全部判据。
+   */
+  console.log('\n四十二、站长日终收退款对账');
+  {
+    const tmp42 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i34-'));
+    let db42 = await openDb({ dataDir: tmp42 });
+    await migrate(db42);
+    await seed(db42);
+    const { seedDailyCloseDemo, DAY1, DAY2 } = await import('./fixtures/daily_close_demo.ts');
+    await seedDailyCloseDemo(db42);
+
+    let srv42 = createApp(db42, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base42 = await baseOf(srv42);
+
+    const openRole = async (base: string, path: string, payload: unknown, cookieName: string): Promise<{ status: number; cookie: Record<string, string> }> => {
+      const r = await fetch(base + path, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+      });
+      const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+      const m = new RegExp(cookieName + '=([^;]+)').exec(raw);
+      return { status: r.status, cookie: m ? { Cookie: `${cookieName}=${m[1]}` } : {} };
+    };
+    const mgrZ1 = await openRole(base42, '/api/manager/session', { managerId: 'mgr-z1' }, 'dsh_mgr');
+    const mgrZ2 = await openRole(base42, '/api/manager/session', { managerId: 'mgr-z2' }, 'dsh_mgr');
+    const stu = await openRole(base42, '/api/session', { studentId: 'stu-a' }, 'dsh_sid');
+    const mer = await openRole(base42, '/api/merchant/session', { staffId: 'staff-mai-1' }, 'dsh_mid');
+    const rid = await openRole(base42, '/api/rider/session', { riderId: 'rider-a' }, 'dsh_rid');
+
+    const close = async (date: string, cookie: any = mgrZ1.cookie, extra = '') =>
+      getAt(base42, `/api/manager/daily-close?date=${date}${extra}`, cookie);
+
+    const d1 = (await close(DAY1)).body.close;
+    const d2 = (await close(DAY2)).body.close;
+
+    /* --- 第一天：收款 34.00、退款 0、净收 34.00 --- */
+    eq('42.1 第一天收款 34.00 / 1 笔', { total: 3400, count: 1 }, { total: d1.received.totalCents, count: d1.received.count });
+    eq('42.2 第一天整单退款 0', 0, d1.fullRefunds.totalCents);
+    eq('42.3 第一天部分退款 0', 0, d1.partialRefunds.totalCents);
+    eq('42.4 第一天净收 34.00', 3400, d1.netCents);
+    eq('42.5 收款明细能点回订单号与流水号',
+      { orderNo: 'SO20261201-7001', txnNo: 'PT20261201-7001', amountCents: 3400 },
+      { orderNo: d1.received.entries[0].orderNo, txnNo: d1.received.entries[0].txnNo, amountCents: d1.received.entries[0].amountCents });
+    eq('42.6 收款归在支付成功时刻（23:58 北京时间）',
+      '2026-12-01T15:58:00.000Z', d1.received.entries[0].at);
+
+    /* --- 第二天：收款 25.00、整单退款 25.00、部分退款 9.67、净收 −9.67 --- */
+    eq('42.7 第二天收款 25.00', 2500, d2.received.totalCents);
+    eq('42.8 第二天整单退款 25.00', 2500, d2.fullRefunds.totalCents);
+    eq('42.9 第二天部分退款 9.67', 967, d2.partialRefunds.totalCents);
+    eq('42.10 第二天净收 −9.67（负数不截零）', -967, d2.netCents);
+    eq('42.11 整单退款明细带退款号与原收款流水',
+      { refundNo: 'RF20261202-7002', txnNo: 'PT20261202-7002', orderNo: 'SO20261202-7002' },
+      { refundNo: d2.fullRefunds.entries[0].refundNo, txnNo: d2.fullRefunds.entries[0].txnNo, orderNo: d2.fullRefunds.entries[0].orderNo });
+    eq('42.12 跨日部分退款归在退款确认成功时刻（第二天 00:05）',
+      { at: '2026-12-01T16:05:00.000Z', refundNo: 'RF20261202-7001', orderNo: 'SO20261201-7001' },
+      { at: d2.partialRefunds.entries[0].at, refundNo: d2.partialRefunds.entries[0].refundNo, orderNo: d2.partialRefunds.entries[0].orderNo });
+    check('42.13 第一天的这笔退款没有被算在第一天',
+      !d1.partialRefunds.entries.some((e: any) => e.refundNo === 'RF20261202-7001'));
+    eq('42.14 两天合计净收 24.33 元', 2433, d1.netCents + d2.netCents);
+
+    /* --- 不计入净收的四笔 --- */
+    const open42 = d2.open;
+    eq('42.15 不计入净收的单据 4 笔', 4, open42.length);
+    eq('42.16 四笔的原因各自说得清', {
+      processing: open42.filter((o: any) => o.status === 'processing').map((o: any) => o.refundNo),
+      failed: open42.filter((o: any) => o.status === 'failed').map((o: any) => o.refundNo),
+      noTime: open42.filter((o: any) => o.status === 'succeeded' && !o.reason.includes('证据')).map((o: any) => o.refundNo),
+      evidence: open42.filter((o: any) => o.status === 'succeeded' && o.reason.includes('证据')).map((o: any) => o.refundNo)
+    }, {
+      processing: ['RF20261202-7004'],
+      failed: ['RF20261202-7005'],
+      noTime: ['RF20261120-7006'],
+      evidence: ['RF20261202-7007']
+    });
+    check('42.17 处理中的退款没有被提前扣减（净收仍是 −9.67）', d2.netCents === -967);
+    check('42.18 缺成功时间的历史退款没有被猜一个日期（不在任何一天的成功列表里）',
+      ![d1, d2].some((d: any) =>
+        [...d.fullRefunds.entries, ...d.partialRefunds.entries].some((e: any) => e.refundNo === 'RF20261120-7006')));
+
+    /* --- 站点隔离 --- */
+    const z2d2 = (await close(DAY2, mgrZ2.cookie)).body.close;
+    eq('42.19 另一站只看到自己那笔 18.00', { total: 1800, count: 1 }, { total: z2d2.received.totalCents, count: z2d2.received.count });
+    eq('42.20 另一站的退款数字都是 0', { full: 0, part: 0 }, { full: z2d2.fullRefunds.totalCents, part: z2d2.partialRefunds.totalCents });
+    check('42.21 本站的订单不出现在另一站明细里',
+      !z2d2.received.entries.some((e: any) => e.orderNo === 'SO20261201-7001' || e.orderNo === 'SO20261202-7002'));
+    const iso42 = await getAt(base42, '/api/manager/daily-close/orders/SO20261201-7001', mgrZ2.cookie);
+    eq('42.22 另一站读不到本站订单的明细（404）', 404, iso42.status);
+    eq('42.23 并且不泄漏「这单在别站存在」', 'ORDER_NOT_IN_STATION', iso42.body?.error?.code);
+
+    /* --- 明细入口：点一笔能看全这一单的资金动作 --- */
+    const detailA = await getAt(base42, '/api/manager/daily-close/orders/SO20261201-7001', mgrZ1.cookie);
+    eq('42.24 本站订单明细可读（200）', 200, detailA.status);
+    eq('42.25 明细里收款与部分退款都在',
+      { pays: 1, parts: 1, amounts: [3400, 967] },
+      { pays: detailA.body.detail.payments.length, parts: detailA.body.detail.partialRefunds.length,
+        amounts: [detailA.body.detail.payments[0].amountCents, detailA.body.detail.partialRefunds[0].amountCents] });
+    check('42.26 明细里的成功时间与日报一致',
+      detailA.body.detail.payments[0].succeededAt === '2026-12-01T15:58:00.000Z'
+      && detailA.body.detail.partialRefunds[0].succeededAt === '2026-12-01T16:05:00.000Z');
+
+    /* --- 只读：请求里带 stationId 也不改变归属 --- */
+    const spoof = (await close(DAY2, mgrZ1.cookie, '&stationId=xh-z2')).body.close;
+    eq('42.27 查询参数里的 stationId 不参与归属', 'xh-z1', spoof.station.id);
+    eq('42.28 也不会因此看到别站的钱', 2500, spoof.received.totalCents);
+
+    /* --- 权限：学生 / 商家 / 骑手 / 未登录都不行 --- */
+    eq('42.29 未登录看日报 → 401', 401, (await getAt(base42, `/api/manager/daily-close?date=${DAY2}`)).status);
+    eq('42.30 学生看日报 → 401', 401, (await close(DAY2, stu.cookie)).status);
+    eq('42.31 商家看日报 → 401', 401, (await close(DAY2, mer.cookie)).status);
+    eq('42.32 骑手看日报 → 401', 401, (await close(DAY2, rid.cookie)).status);
+    eq('42.33 学生读订单资金明细 → 401', 401,
+      (await getAt(base42, '/api/manager/daily-close/orders/SO20261201-7001', stu.cookie)).status);
+
+    /* --- 入参校验 --- */
+    eq('42.34 不存在的日期 → 400', 400, (await close('2026-02-30')).status);
+    eq('42.35 格式不对 → 400', 400, (await close('20261202')).status);
+    eq('42.36 错误码可分支', 'BAD_DATE', (await close('2026-13-01')).body?.error?.code);
+
+    /* --- 重复、重启都不重复入账 --- */
+    const again = (await close(DAY2)).body.close;
+    eq('42.37 同一天重复请求数字完全一致',
+      JSON.stringify({ n: d2.netCents, r: d2.received, f: d2.fullRefunds, p: d2.partialRefunds }),
+      JSON.stringify({ n: again.netCents, r: again.received, f: again.fullRefunds, p: again.partialRefunds }));
+    const retry = await postAt(base42, '/api/merchant/orders/SO20261202-7002/refund/retry', {}, mer.cookie);
+    const refundRows = (await db42.query(`select count(*)::int c from refunds where order_no = 'SO20261202-7002'`))[0].c;
+    eq('42.38 重试已成功的退款：仍只有一条退款记录', 1, refundRows);
+    eq('42.39 重试后净收不变', -967, (await close(DAY2)).body.close.netCents);
+    check('42.40 重试不会新增第二笔流水（状态码不重要，数据必须没变）',
+      retry.status === 200 || retry.status === 409 || retry.status === 201, String(retry.status));
+
+    await new Promise<void>(r => srv42.close(() => r()));
+    await db42.close();
+    db42 = await openDb({ dataDir: tmp42 });
+    srv42 = createApp(db42, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base42 = await baseOf(srv42);
+    const afterRestart42 = (await close(DAY2)).body.close;
+    eq('42.41 重启后两天的净收与明细都不变',
+      { d1: 3400, d2: -967, open: 4 },
+      { d1: (await close(DAY1)).body.close.netCents, d2: afterRestart42.netCents, open: afterRestart42.open.length });
+
+    /* --- 映射缺口要露出来，不能悄悄少算 --- */
+    await db42.query(`delete from station_buildings where building_id = 'xh-b11'`);
+    const gap = (await close(DAY2)).body.close;
+    eq('42.42 楼栋没有站点归属时，收款进「未归属」而不是消失',
+      { count: 1, total: 1800 }, { count: gap.unattributed.count, total: gap.unattributed.totalCents });
+
+    await new Promise<void>(r => srv42.close(() => r()));
+    await db42.close();
+    fs.rmSync(tmp42, { recursive: true, force: true });
+  }
+
   /* ---------------- 汇总 ---------------- */
   const failed = CHECKS.filter(c => !c.ok);
   console.log(`\n${CHECKS.length - failed.length}/${CHECKS.length} 通过`);

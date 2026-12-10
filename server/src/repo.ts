@@ -2020,6 +2020,312 @@ export async function registerPayout(
   });
 }
 
+/* ---------------- 站长：日终收退款对账（只读） ----------------
+ *
+ * 归日规则只有一条：**按资金动作确认成功的时刻**归日。
+ *   收款 → payment_transactions.succeeded_at
+ *   整单退款 → refunds.succeeded_at
+ *   部分退款 → after_sales_refunds.succeeded_at
+ * 下单时间、售后申请时间、updated_at 都不参与归日 —— 后者会被查询渠道、
+ * 改证据标记刷新，拿它归日等于「按最近一次操作算账」。
+ *
+ * 没有可靠成功时间的单据不猜日期：进 open 列表，完全不参与净收。
+ *
+ * 站点归属：订单 → 楼栋 → 站点（station_buildings）。站点来自站长会话，
+ * 请求里带的 stationId 一律不读，所以跨站既进不了汇总，也读不到明细。
+ */
+
+export interface CloseEntry {
+  orderNo: string;
+  amountCents: number;
+  /** 资金动作确认成功的时刻（ISO，UTC 表示，展示时转北京时间） */
+  at: string;
+  txnNo?: string;
+  refundNo?: string;
+  requestNo?: string;
+}
+
+export interface CloseGroup {
+  totalCents: number;
+  count: number;
+  entries: CloseEntry[];
+}
+
+export type CloseOpenStatus = 'processing' | 'failed' | 'succeeded';
+
+export interface CloseOpenItem {
+  kind: 'full' | 'partial';
+  orderNo: string;
+  refundNo: string;
+  requestNo?: string;
+  amountCents: number;
+  status: CloseOpenStatus;
+  statusLabel: string;
+  /** 为什么没进净收（给人看的短句） */
+  reason: string;
+  evidenceIssue: string;
+  requestedAt: string;
+}
+
+export interface StationDailyClose {
+  manager: { id: string; name: string };
+  station: { id: string; name: string; siteId: string; siteName: string };
+  date: string;
+  window: { startIso: string; endIso: string; tz: string; label: string };
+  received: CloseGroup;
+  fullRefunds: CloseGroup;
+  partialRefunds: CloseGroup;
+  /** 收款 − 整单退款 − 部分退款；可以是负数，不截零 */
+  netCents: number;
+  /** 不计入净收的单据（处理中 / 失败 / 证据待核实 / 缺成功时间） */
+  open: CloseOpenItem[];
+  /** 本站所在校区、但楼栋没有站点归属的当日收款（映射缺口，不该悄悄消失） */
+  unattributed: CloseGroup;
+}
+
+const BEIJING_OFFSET_MS = 8 * 3600 * 1000;
+
+/** 把 YYYY-MM-DD（北京时间）换成 UTC 瞬时窗口 [start, end)；不依赖数据库时区表 */
+export function beijingDayWindow(date: string): { startIso: string; endIso: string; label: string } {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!m) {
+    throw bad('BAD_DATE', `date 要写成 YYYY-MM-DD，收到 ${date}`);
+  }
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const startUtc = Date.UTC(y, mo - 1, d) - BEIJING_OFFSET_MS;
+  /* Date.UTC 会把 2 月 30 日进位成 3 月 2 日，这里用回算过一遍，挡住不存在的日期 */
+  const back = new Date(startUtc + BEIJING_OFFSET_MS);
+  if (back.getUTCFullYear() !== y || back.getUTCMonth() !== mo - 1 || back.getUTCDate() !== d) {
+    throw bad('BAD_DATE', `没有这一天：${date}`);
+  }
+  return {
+    startIso: new Date(startUtc).toISOString(),
+    endIso: new Date(startUtc + 24 * 3600 * 1000).toISOString(),
+    label: `${date} 00:00–24:00（北京时间 UTC+8）`
+  };
+}
+
+const stationOrderJoin = `
+  join orders o on o.no = %ALIAS%.order_no
+  join station_buildings sb
+    on sb.building_id = o.building_id
+   and sb.site_id = o.site_id
+   and sb.station_id = $1`;
+
+const sumOf = (entries: CloseEntry[]) => entries.reduce((s, e) => s + e.amountCents, 0);
+
+const iso = (v: any): string => (v ? new Date(v).toISOString() : '');
+
+const OPEN_REASON: Record<string, string> = {
+  'processing:': '退款处理中，渠道还没确认成功',
+  'failed:': '退款明确失败，资金没有动',
+  'succeeded:evidence': '已成功但渠道证据待核实',
+  'succeeded:time': '已成功但缺少可靠的成功时间（历史数据）'
+};
+
+const STATUS_LABEL: Record<CloseOpenStatus, string> = {
+  processing: '处理中',
+  failed: '退款失败',
+  succeeded: '已成功'
+};
+
+export async function stationDailyClose(
+  db: Db, manager: ManagerSessionInfo, date: string
+): Promise<StationDailyClose> {
+  const win = beijingDayWindow(date);
+  const params = [manager.stationId, win.startIso, win.endIso];
+
+  const payRows = await db.query(
+    `select p.txn_no, p.order_no, p.amount_cents, p.succeeded_at
+       from payment_transactions p
+       ${stationOrderJoin.replace('%ALIAS%', 'p')}
+      where p.succeeded_at >= $2::timestamptz and p.succeeded_at < $3::timestamptz
+      order by p.succeeded_at, p.txn_no`, params);
+
+  const fullRows = await db.query(
+    `select r.refund_no, r.order_no, r.amount_cents, r.succeeded_at, p.txn_no
+       from refunds r
+       ${stationOrderJoin.replace('%ALIAS%', 'r')}
+       join payment_transactions p on p.id = r.txn_id
+      where r.status = 'succeeded'
+        and r.evidence_issue = ''
+        and r.succeeded_at >= $2::timestamptz and r.succeeded_at < $3::timestamptz
+      order by r.succeeded_at, r.refund_no`, params);
+
+  const partRows = await db.query(
+    `select ar.refund_no, ar.order_no, ar.amount_cents, ar.succeeded_at, rq.request_no
+       from after_sales_refunds ar
+       ${stationOrderJoin.replace('%ALIAS%', 'ar')}
+       join after_sales_requests rq on rq.id = ar.request_id
+      where ar.status = 'succeeded'
+        and ar.evidence_issue = ''
+        and ar.succeeded_at >= $2::timestamptz and ar.succeeded_at < $3::timestamptz
+      order by ar.succeeded_at, ar.refund_no`, params);
+
+  const receivedEntries: CloseEntry[] = payRows.map((r: any) => ({
+    orderNo: r.order_no, txnNo: r.txn_no,
+    amountCents: Number(r.amount_cents), at: iso(r.succeeded_at)
+  }));
+  const fullEntries: CloseEntry[] = fullRows.map((r: any) => ({
+    orderNo: r.order_no, refundNo: r.refund_no, txnNo: r.txn_no,
+    amountCents: Number(r.amount_cents), at: iso(r.succeeded_at)
+  }));
+  const partEntries: CloseEntry[] = partRows.map((r: any) => ({
+    orderNo: r.order_no, refundNo: r.refund_no, requestNo: r.request_no,
+    amountCents: Number(r.amount_cents), at: iso(r.succeeded_at)
+  }));
+
+  /* 不计入净收的单据：不按日期切 —— 它们没有可靠的成功时间，
+     一旦按 created_at 塞进某一天，就等于又用申请日归了一次日。 */
+  const openRows = await db.query(
+    `select 'full' as kind, r.refund_no, r.order_no, null::text as request_no,
+            r.amount_cents, r.status, r.evidence_issue, r.created_at, r.succeeded_at
+       from refunds r
+       ${stationOrderJoin.replace('%ALIAS%', 'r')}
+      where r.status <> 'succeeded' or r.evidence_issue <> '' or r.succeeded_at is null
+      union all
+     select 'partial', ar.refund_no, ar.order_no, rq.request_no,
+            ar.amount_cents, ar.status, ar.evidence_issue, ar.created_at, ar.succeeded_at
+       from after_sales_refunds ar
+       ${stationOrderJoin.replace('%ALIAS%', 'ar')}
+       join after_sales_requests rq on rq.id = ar.request_id
+      where ar.status <> 'succeeded' or ar.evidence_issue <> '' or ar.succeeded_at is null
+      order by created_at desc
+      limit 200`, [manager.stationId]);
+
+  const open: CloseOpenItem[] = openRows.map((r: any) => {
+    const status = r.status as CloseOpenStatus;
+    const evidence = String(r.evidence_issue || '');
+    let reason: string;
+    if (status === 'succeeded' && r.succeeded_at === null) reason = OPEN_REASON['succeeded:time'];
+    else if (status === 'succeeded' && evidence) reason = OPEN_REASON['succeeded:evidence'];
+    else reason = OPEN_REASON[`${status}:`] || '未确认成功';
+    return {
+      kind: r.kind === 'partial' ? 'partial' as const : 'full' as const,
+      orderNo: r.order_no, refundNo: r.refund_no,
+      requestNo: r.request_no || undefined,
+      amountCents: Number(r.amount_cents),
+      status, statusLabel: STATUS_LABEL[status] || status,
+      reason, evidenceIssue: evidence,
+      requestedAt: iso(r.created_at)
+    };
+  });
+
+  /* 映射缺口：本校区的收款里，楼栋没有任何站点负责的那些 */
+  const unRows = await db.query(
+    `select p.txn_no, p.order_no, p.amount_cents, p.succeeded_at
+       from payment_transactions p
+       join orders o on o.no = p.order_no
+      where o.site_id = $1
+        and p.succeeded_at >= $2::timestamptz and p.succeeded_at < $3::timestamptz
+        and not exists (
+          select 1 from station_buildings sb
+           where sb.building_id = o.building_id and sb.site_id = o.site_id)
+      order by p.succeeded_at, p.txn_no`,
+    [manager.siteId, win.startIso, win.endIso]);
+
+  const unEntries: CloseEntry[] = unRows.map((r: any) => ({
+    orderNo: r.order_no, txnNo: r.txn_no,
+    amountCents: Number(r.amount_cents), at: iso(r.succeeded_at)
+  }));
+
+  const received = { totalCents: sumOf(receivedEntries), count: receivedEntries.length, entries: receivedEntries };
+  const fullRefunds = { totalCents: sumOf(fullEntries), count: fullEntries.length, entries: fullEntries };
+  const partialRefunds = { totalCents: sumOf(partEntries), count: partEntries.length, entries: partEntries };
+
+  return {
+    manager: { id: manager.id, name: manager.name },
+    station: {
+      id: manager.stationId, name: manager.stationName,
+      siteId: manager.siteId, siteName: manager.siteName
+    },
+    date,
+    window: { startIso: win.startIso, endIso: win.endIso, tz: '+08:00', label: win.label },
+    received, fullRefunds, partialRefunds,
+    /* 允许为负：跨日退款当天会把净收打穿，截成 0 就成了「没这回事」 */
+    netCents: received.totalCents - fullRefunds.totalCents - partialRefunds.totalCents,
+    open,
+    unattributed: { totalCents: sumOf(unEntries), count: unEntries.length, entries: unEntries }
+  };
+}
+
+/* 明细入口：点某一笔单据时看这一单的全部资金动作。
+ * 站点校验在这里做：不是本站的订单返回 404（不告诉调用方「这单在别站存在」）。 */
+export interface OrderMoneyDetail {
+  order: {
+    no: string; status: string; buildingId: string; buildingName: string;
+    shopId: string; shopName: string; totalCents: number; createdAt: string;
+  };
+  payments: { txnNo: string; amountCents: number; succeededAt: string; gateway: string; gatewayRef: string }[];
+  fullRefunds: {
+    refundNo: string; amountCents: number; status: string;
+    succeededAt: string; requestedAt: string; evidenceIssue: string; viaTxnNo: string;
+  }[];
+  partialRefunds: {
+    refundNo: string; requestNo: string; amountCents: number; status: string;
+    succeededAt: string; requestedAt: string; evidenceIssue: string;
+  }[];
+}
+
+export async function stationOrderMoney(
+  db: Db, manager: ManagerSessionInfo, orderNo: string
+): Promise<OrderMoneyDetail> {
+  const rows = await db.query(
+    `select o.no, o.status, o.building_id, o.building_name, o.shop_id, o.shop_name,
+            o.total_cents, o.created_at
+       from orders o
+       join station_buildings sb
+         on sb.building_id = o.building_id
+        and sb.site_id = o.site_id
+        and sb.station_id = $1
+      where o.no = $2`, [manager.stationId, orderNo]);
+  const order = rows[0];
+  if (!order) {
+    throw notFound('ORDER_NOT_IN_STATION', '这一单不在你负责的站点，不能查看明细', { orderNo });
+  }
+
+  const pays = await db.query(
+    `select p.txn_no, p.amount_cents, p.succeeded_at, p.gateway, a.gateway_ref
+       from payment_transactions p
+       left join payment_attempts a on a.id = p.attempt_id
+      where p.order_no = $1 order by p.succeeded_at`, [orderNo]);
+  const fulls = await db.query(
+    `select r.refund_no, r.amount_cents, r.status, r.succeeded_at, r.created_at,
+            r.evidence_issue, p.txn_no
+       from refunds r left join payment_transactions p on p.id = r.txn_id
+      where r.order_no = $1 order by r.created_at`, [orderNo]);
+  const parts = await db.query(
+    `select ar.refund_no, rq.request_no, ar.amount_cents, ar.status, ar.succeeded_at,
+            ar.created_at, ar.evidence_issue
+       from after_sales_refunds ar
+       join after_sales_requests rq on rq.id = ar.request_id
+      where ar.order_no = $1 order by ar.created_at`, [orderNo]);
+
+  return {
+    order: {
+      no: order.no, status: order.status,
+      buildingId: order.building_id, buildingName: order.building_name,
+      shopId: order.shop_id, shopName: order.shop_name,
+      totalCents: Number(order.total_cents), createdAt: iso(order.created_at)
+    },
+    payments: pays.map((r: any) => ({
+      txnNo: r.txn_no, amountCents: Number(r.amount_cents),
+      succeededAt: iso(r.succeeded_at), gateway: r.gateway, gatewayRef: r.gateway_ref || ''
+    })),
+    fullRefunds: fulls.map((r: any) => ({
+      refundNo: r.refund_no, amountCents: Number(r.amount_cents), status: r.status,
+      succeededAt: iso(r.succeeded_at), requestedAt: iso(r.created_at),
+      evidenceIssue: r.evidence_issue || '', viaTxnNo: r.txn_no || ''
+    })),
+    partialRefunds: parts.map((r: any) => ({
+      refundNo: r.refund_no, requestNo: r.request_no,
+      amountCents: Number(r.amount_cents), status: r.status,
+      succeededAt: iso(r.succeeded_at), requestedAt: iso(r.created_at),
+      evidenceIssue: r.evidence_issue || ''
+    }))
+  };
+}
+
 export async function listStations(db: Db, siteId?: string): Promise<{ id: string; name: string; siteId: string }[]> {
   const rows = siteId
     ? await db.query(`select id, name, site_id from stations where site_id = $1 order by sort`, [siteId])
@@ -2392,8 +2698,9 @@ async function applyChargeResult(
   const paid = await db.withTransaction(async (tx) => {
     const seq = await tx.query(`select nextval('payment_txn_seq')::int as n`);
     const inserted = await tx.query(
-      `insert into payment_transactions (txn_no, order_no, student_id, amount_cents, attempt_id, gateway)
-       values ($1, $2, $3, $4, $5, $6)
+      `insert into payment_transactions
+         (txn_no, order_no, student_id, amount_cents, attempt_id, gateway, succeeded_at)
+       values ($1, $2, $3, $4, $5, $6, now())
        on conflict (order_no) do nothing
        returning *`,
       [txnNo(seq[0].n), order.no, studentId, Number(order.total_cents), attempt.id, attempt.gateway]);
@@ -2843,6 +3150,7 @@ async function applyRefundResult(
     await db.query(
       `update refunds
           set status = 'succeeded', gateway_ref = $2,
+              succeeded_at = now(),
               failure_code = null, failure_message = null, updated_at = now()
         where order_no = $1 and status = 'processing'`, [orderNo, res.gatewayRef]);
     return null;
@@ -3524,6 +3832,7 @@ async function applyAsRefundResult(db: Db, requestId: number, res: RefundResult)
       await tx.query(
         `update after_sales_refunds
             set status = 'succeeded', gateway_ref = $2,
+                succeeded_at = now(),
                 failure_code = null, failure_message = null, updated_at = now()
           where request_id = $1 and status = 'processing'`, [requestId, res.gatewayRef]);
       afterSalesWriteHook?.('refund');

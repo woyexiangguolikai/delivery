@@ -719,6 +719,30 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     });
   }));
 
+  /* ---------------- 站长：日终收退款对账（只读） ----------------
+   * 站点来自站长会话，查询参数里带 stationId 也不读 —— 跨站既进不了汇总，
+   * 也读不到明细。日期按北京时间解释：YYYY-MM-DD，不传就用北京时间的今天。
+   */
+  const closeDateOf = (raw: unknown): string => {
+    if (raw === undefined || raw === null || raw === '') {
+      return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    }
+    return need(raw, 'date');
+  };
+
+  app.get('/api/manager/daily-close', wrap(async (req, res) => {
+    const m = await requireManager(req);
+    const date = closeDateOf(req.query.date);
+    res.json({ close: await repo.stationDailyClose(db, m, date) });
+  }));
+
+  /* 明细入口：点某笔单据看这一单的全部资金动作；不是本站的订单 404 */
+  app.get('/api/manager/daily-close/orders/:no', wrap(async (req, res) => {
+    const m = await requireManager(req);
+    const no = need(req.params.no, 'no');
+    res.json({ detail: await repo.stationOrderMoney(db, m, no) });
+  }));
+
   /* ---------------- 演示接口（默认关闭） ---------------- */
 
   app.get('/api/demo/overview', demoGate, wrap(async (_req, res) => {
