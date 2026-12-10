@@ -16,7 +16,8 @@
     "test:concurrency": "tsx tests/concurrency.pg.test.ts",
     "preflight": "tsx src/preflight-cli.ts",
     "stage:drill": "tsx scripts/stage-drill.ts",
-    "stage:walkthrough": "node scripts/stage-walkthrough.mjs"
+    "stage:walkthrough": "node scripts/stage-walkthrough.mjs",
+    "test:stage-ops": "tsx tests/stage-ops.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",

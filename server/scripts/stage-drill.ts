@@ -5,22 +5,67 @@
  * 这**不是** Linux 实机演练：真正的 Linux 版本见 ops/stage/drill-linux.sh。
  * 两者共用同一个走查脚本 scripts/stage-scenario.mjs，判据一致。
  *
- * 用法：npm run stage:drill
- * 产物：临时目录（跑完删除）里的 drill-report.json 会打印到 stdout。
+ * 用法：
+ *   npm run stage:drill                       # 临时目录跑完即删，只打印结论
+ *   npm run stage:drill -- --out-dir ./out    # 报告另存到 ./out（调用方显式要求留存）
+ *   npm run stage:drill -- --keep             # 临时目录保留（排查用，路径会打印）
+ *
+ * 临时目录的语义只有一处实现（scripts/drill-workspace.ts）：
+ *   - 默认：子进程结束后删除，删完还要**确认真的没了**（T13）；
+ *   - 删不掉：打印路径 + 非零退出码，不假装成功；
+ *   - 要留存报告：由调用方用 --out-dir 指定，不靠「悄悄留下临时目录」。
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from '../src/db.ts';
 import { migrate } from '../src/migrate.ts';
 import { seed } from '../src/seed.ts';
+import { createWorkspace, disposeWorkspace } from './drill-workspace.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER = path.resolve(HERE, '..');
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-stage-drill-'));
+
+/* ---------------- 参数：只认显式传入的留存要求 ---------------- */
+interface Options {
+  outDir: string | null;
+  keep: boolean;
+}
+
+function parseArgs(argv: string[]): Options {
+  let outDir: string | null = null;
+  let keep = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--out-dir') {
+      const v = argv[++i];
+      if (!v) throw new Error('--out-dir 需要一个目录参数');
+      outDir = path.resolve(v);
+    } else if (a.startsWith('--out-dir=')) {
+      outDir = path.resolve(a.slice('--out-dir='.length));
+    } else if (a === '--keep') {
+      keep = true;
+    } else if (a === '--help' || a === '-h') {
+      console.log('用法：npm run stage:drill [-- --out-dir <目录>] [-- --keep]');
+      process.exit(0);
+    } else {
+      throw new Error(`不认识的参数：${a}`);
+    }
+  }
+  return { outDir, keep };
+}
+
+let opts: Options;
+try {
+  opts = parseArgs(process.argv.slice(2));
+} catch (e) {
+  console.error('[drill] ' + (e as Error).message);
+  process.exit(2);
+}
+
+const TMP = createWorkspace('dsh-stage-drill-');
 const DB_DIR = path.join(TMP, 'db');
 const STORE = path.join(TMP, 'refunds', 'mock-refunds.json');
 const PORT = 5600 + Math.floor(Math.random() * 300);
@@ -155,6 +200,8 @@ async function fingerprint(db: any) {
   };
 }
 
+let srv: ChildProcess | null = null;
+
 async function main() {
   console.log('[drill] 临时目录 ' + TMP);
 
@@ -180,7 +227,7 @@ async function main() {
   check('T5 迁移齐全 → 预检退出 0', t3.code === 0, t3.err.slice(0, 300));
 
   /* T6 启动 + 走查（另起一个进程，和真实部署一样） */
-  let srv = startServer({ DEMO_OPS: '1', NODE_ENV: 'staging' });
+  srv = startServer({ DEMO_OPS: '1', NODE_ENV: 'staging' });
   let up = await waitHealthy();
   check('T6 服务在迁移齐全后监听', up, '健康检查超时');
   const summaryFile = path.join(TMP, 'scenario.json');
@@ -196,6 +243,7 @@ async function main() {
     { BASE }, 60000);
   check('T8 重启后订单/支付/拒单/部分退款都还在', up && vf.code === 0, (vf.out + vf.err).slice(-400));
   await stop(srv);
+  srv = null;
 
   /* T9 备份 → 恢复到新目录 → 指纹一致 */
   const srcDb = await openDb({ dataDir: DB_DIR });
@@ -219,7 +267,8 @@ async function main() {
   /* T11 生产模式：即使误设 DEMO_OPS=1 也关闭演示能力 */
   srv = startServer({ DEMO_OPS: '1', NODE_ENV: 'production' });
   up = await waitHealthy();
-  const h = await fetch(BASE + '/api/health').then(r => r.json()).catch(() => null);
+  const h = await fetch(BASE + '/api/health').then(r => r.json()).catch(() => null) as
+    { mode?: { demoEnabled?: boolean } } | null;
   const demoSession = await fetch(BASE + '/api/session', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ studentId: 'stu-a' })
@@ -227,6 +276,7 @@ async function main() {
   check('T11 生产模式关闭演示能力', up && h?.mode?.demoEnabled === false && demoSession.status === 403,
     JSON.stringify({ up, demo: h?.mode?.demoEnabled, session: demoSession.status }));
   await stop(srv);
+  srv = null;
 
   /* T12 日志不含密码/连接串（启动日志脱敏） */
   const logCheck = await run(process.execPath, ['--import', 'tsx', 'src/preflight-cli.ts'], {
@@ -236,18 +286,75 @@ async function main() {
     !logCheck.err.includes('not_a_secret_test_canary') && !/postgres:\/\/app/.test(logCheck.err),
     logCheck.err.slice(0, 300));
 
-  const failed = checks.filter(c => !c.ok).length;
-  const report = { tmp: TMP, checks, failed };
-  fs.writeFileSync(path.join(TMP, 'drill-report.json'), JSON.stringify(report, null, 2), 'utf8');
-  console.log(`\n[drill] ${checks.length - failed}/${checks.length} 通过`);
-  if (fs.existsSync(summaryFile)) {
-    console.log('[drill] 走查摘要：' + fs.readFileSync(summaryFile, 'utf8').replace(/\s+/g, ' ').slice(0, 400));
-  }
-  console.log('[drill] 报告：' + path.join(TMP, 'drill-report.json'));
-  process.exit(failed ? 1 : 0);
+  return summaryFile;
 }
 
-main().catch(async e => {
-  console.error('[drill] 失败：' + (e && e.stack || e));
-  process.exit(1);
-});
+/* ---------------- 收尾：删临时目录，并确认真的没了（T13） ---------------- */
+async function finish(summaryFile: string | null) {
+  let t13ok: boolean;
+  let detail = '';
+
+  // 先把要留存的证据搬出临时目录，再删临时目录 —— 顺序反了就会「报告在、附件没了」
+  if (opts.outDir) {
+    fs.mkdirSync(opts.outDir, { recursive: true });
+    if (summaryFile && fs.existsSync(summaryFile)) {
+      fs.copyFileSync(summaryFile, path.join(opts.outDir, 'scenario.json'));
+    }
+  }
+
+  if (opts.keep) {
+    t13ok = fs.existsSync(TMP);
+    detail = t13ok ? `--keep：保留在 ${TMP}` : `--keep 指定保留，但目录不见了：${TMP}`;
+  } else {
+    const r = await disposeWorkspace(TMP);
+    const gone = !fs.existsSync(TMP);
+    t13ok = r.ok && gone;
+    detail = t13ok ? '' : `清理失败：${r.error ?? '未知'}；残留 ${TMP}`;
+  }
+  check(opts.keep ? 'T13 --keep：临时目录按请求保留' : 'T13 默认临时目录已清理（删完复查）', t13ok, detail);
+
+  const failed = checks.filter(c => !c.ok).length;
+  const report = {
+    tmp: TMP,
+    kept: opts.keep,
+    outDir: opts.outDir,
+    env: {
+      platform: process.platform,
+      node: process.version,
+      arch: process.arch
+    },
+    checks,
+    failed
+  };
+
+  if (opts.outDir) {
+    const reportPath = path.join(opts.outDir, 'drill-report.json');
+    fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), 'utf8');
+    console.log('[drill] 报告（调用方指定留存）：' + reportPath);
+  } else {
+    console.log('[drill] 报告未留存（默认只打印结论；要留存请用 --out-dir <目录>）');
+  }
+
+  console.log(`\n[drill] ${checks.length - failed}/${checks.length} 通过`);
+  if (summaryFile && fs.existsSync(summaryFile)) {
+    console.log('[drill] 走查摘要：' + fs.readFileSync(summaryFile, 'utf8').replace(/\s+/g, ' ').slice(0, 400));
+  }
+  if (!t13ok) console.error('[drill] 临时目录没有按预期处理：' + detail);
+  process.exitCode = failed ? 1 : 0;
+}
+
+main()
+  .then(async summaryFile => { await finish(summaryFile); })
+  .catch(async e => {
+    console.error('[drill] 失败：' + ((e && e.stack) || e));
+    // 异常也要收尾：先停子进程，再按默认语义清理（--keep 时保留）
+    if (srv) await stop(srv);
+    if (!opts.keep) {
+      const r = await disposeWorkspace(TMP);
+      if (!r.ok) console.error('[drill] 清理失败：' + r.error + '；残留 ' + TMP);
+      else console.error('[drill] 临时目录已清理：' + TMP);
+    } else {
+      console.error('[drill] --keep：临时目录保留在 ' + TMP);
+    }
+    process.exitCode = 1;
+  });

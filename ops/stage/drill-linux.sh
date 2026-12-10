@@ -23,9 +23,16 @@ bad()  { echo "FAIL  $*"; FAIL=$((FAIL+1)); }
 
 APP_PID=""
 cleanup() {
+  local rc=$?
   [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null || true
   pg_ctl -D "$TMP/pg" -m immediate stop >/dev/null 2>&1 || true
-  rm -rf "$TMP"
+  rm -rf "$TMP" 2>/dev/null || true
+  # 说删就得真删：删不掉要报出来，并把退出码改成非 0（否则「跑完即删」只是句口号）
+  if [ -e "$TMP" ]; then
+    echo "[drill] 清理失败：临时目录仍在 $TMP" >&2
+    rc=1
+  fi
+  exit "$rc"
 }
 trap cleanup EXIT
 
@@ -36,6 +43,9 @@ echo "[drill] 临时集群 $TMP/pg（端口 $PGPORT）"
 "$BIN/pg_ctl" -D "$TMP/pg" -o "-p $PGPORT -k $TMP" -l "$TMP/pg.log" start >/dev/null
 "$BIN/createdb" -h 127.0.0.1 -p "$PGPORT" -U postgres dsh_drill
 
+# 临时集群用 trust 认证，连接串里没有口令 —— 这里不需要 PGPASSFILE。
+# 注意：换成带口令的连接串时，不要再把 URL 塞进 -d/--dbname（argv 会泄漏），
+# 走 stage-lib.sh 的 stage_pg_connect。
 export DATABASE_URL="postgresql://postgres@127.0.0.1:${PGPORT}/dsh_drill"
 export MOCK_REFUND_STORE="$TMP/refunds/mock-refunds.json"
 export HOST=127.0.0.1 PORT=5179 SERVE_STATIC=1
