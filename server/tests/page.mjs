@@ -2776,6 +2776,183 @@ try {
   check('21.30 第二十一节跑完后无未捕获的页面异常',
     pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
+  /* ================= 第二十二节 · 未支付取消与支付竞态（Issue #38） =================
+   *
+   * 页面要证的事：
+   *   1. 待支付订单也有「取消订单」，确认面板写「不会再产生扣款」而不写
+   *      「全额退回」；取消后没有退款块、没有付款入口，时间线停在「下单」；
+   *   2. 支付尝试明确失败后仍可取消，原有失败尝试保留；
+   *   3. 支付确认中（结果未知）不出取消按钮，直接调接口被 409 拦下、
+   *      订单保持可恢复；核对出失败后允许再次取消；
+   *   4. 纯未支付取消不影响商家端；重启后状态与尝试都还在。
+   */
+  async function studentOrderNoPay() {
+    const CHECKOUT3 = WEB + '/checkout.html?site=xh&building=xh-b3&shop=xh-xiang';
+    await evalIn(sidA, "localStorage.setItem('dshServerCart', JSON.stringify({"
+      + "shopId:'xh-xiang',siteId:'xh',buildingId:'xh-b3',items:{'xh-xiang-beef':1}}))");
+    await gotoIn(sidA, CHECKOUT3);
+    await waitIn(sidA, "!!document.querySelector('#confirm-btn')");
+    await clickIn(sidA, '#confirm-btn');
+    await waitIn(sidA, "location.pathname === '/order.html'", 10000);
+    await waitIn(sidA,
+      "((document.querySelector('#order-no')||{}).innerText||'').trim().length > 0", 10000);
+    return String(await evalIn(sidA,
+      "(document.querySelector('#order-no')||{}).innerText || ''")).trim();
+  }
+
+  /* ---- 纯未支付取消：页面全程 ---- */
+  const noU1 = await studentOrderNoPay();
+  check('22.1 学生下单一笔待支付订单（还没付款）', /^SO\d{8}-\d{4}$/.test(noU1), noU1);
+  await gotoIn(sidA, orderUrl(noU1));
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('22.2 待支付订单有取消入口、还没有退款块',
+    { pub: 'pending_payment', cancel: true, refund: false },
+    {
+      pub: await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"),
+      cancel: await evalIn(sidA, "!!document.querySelector('#cancel-btn')"),
+      refund: await evalIn(sidA, "!!document.querySelector('#rf-status')")
+    });
+  await clickIn(sidA, '#cancel-btn');
+  check('22.3 点「取消订单」展开确认面板',
+    await waitIn(sidA, "!!document.querySelector('#cancel-sheet') && !!document.querySelector('#cancel-confirm')"));
+  const unpaidSheet22 = await evalIn(sidA, "(document.querySelector('#cancel-sheet')||{}).innerText || ''");
+  check('22.4 面板写「还没有付款 / 不会再产生扣款」，不写「全额退回」',
+    unpaidSheet22.includes('还没有付款') && unpaidSheet22.includes('不会再产生扣款') &&
+    !unpaidSheet22.includes('全额退回'), unpaidSheet22.replace(/\n/g, ' | '));
+  await scrollToBottomIn(sidA);
+  await shotIn(sidA, '58-student-unpaid-cancel-confirm.png');
+  await clickIn(sidA, '#cancel-confirm');
+  check('22.5 确认后订单变成「已取消」',
+    await waitIn(sidA,
+      "(document.querySelector('#order-hero')||{}).dataset.public === 'cancelled'", 10000),
+    await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"));
+  eq('22.6 已取消但没有退款块（未支付取消没有钱可退）',
+    { paybox: 'cancelled', refund: false },
+    {
+      paybox: await evalIn(sidA, "(document.querySelector('#pay-box')||{}).dataset.state || ''"),
+      refund: await evalIn(sidA, "!!document.querySelector('#rf-status')")
+    });
+  eq('22.7 时间线停在「下单」，支付成功没打勾',
+    { current: 'created', paid: false },
+    {
+      current: await evalIn(sidA, "(document.querySelector('#order-steps')||{}).dataset.current || ''"),
+      paid: await evalIn(sidA,
+        "(()=>{var e=document.querySelector('#order-steps [data-step=\"paid\"]');"
+        + "return e?e.classList.contains('done'):true})()")
+    });
+  check('22.8 取消后没有任何付款入口',
+    await evalIn(sidA, "!document.querySelector('#pay-btn')"));
+  const payAfterU1 = await fetchIn(sidA, `/api/orders/${noU1}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-p22-after' })
+  });
+  eq('22.9 已取消的单再调支付接口也是 409', 409, payAfterU1.status);
+  await scrollToBottomIn(sidA);
+  await shotIn(sidA, '59-student-unpaid-cancelled.png');
+
+  /* ---- 商家端：未支付取消的单不在待接单里 ---- */
+  await gotoIn(sidM, WEB + '/merchant.html');
+  await waitIn(sidM, "!!document.querySelector('#mq-head')");
+  await sleep(400);
+  check('22.10 商家待接单里没有这笔未支付取消的单',
+    await evalIn(sidM, `!document.querySelector('#acc-${noU1}') && !document.querySelector('#rej-${noU1}')`));
+  const accU1 = await fetchIn(sidM, `/api/merchant/orders/${noU1}/accept`, { method: 'POST' });
+  eq('22.11 商家绕过页面直接调接单接口也是 409', 409, accU1.status);
+
+  /* ---- 支付尝试明确失败：仍有取消入口，失败尝试保留 ---- */
+  const noU2 = await studentOrderNoPay();
+  await fetchIn(sidA, `/api/orders/${noU2}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-p22-fail', simulate: 'failure' })
+  });
+  await gotoIn(sidA, orderUrl(noU2));
+  await waitIn(sidA, "(document.querySelector('#pay-box')||{}).dataset.state === 'failed'", 8000);
+  check('22.12 支付失败后仍有取消入口（失败是明确结果，不是在途）',
+    await evalIn(sidA, "!!document.querySelector('#cancel-btn')"));
+  await clickIn(sidA, '#cancel-btn');
+  await waitIn(sidA, "!!document.querySelector('#cancel-confirm')");
+  await clickIn(sidA, '#cancel-confirm');
+  check('22.13 失败过的单取消成功',
+    await waitIn(sidA,
+      "(document.querySelector('#order-hero')||{}).dataset.public === 'cancelled'", 10000));
+  const payU2 = await fetchIn(sidA, `/api/orders/${noU2}/payments`);
+  eq('22.14 原有失败尝试原样保留（一条、failed），没有收款流水',
+    { attempts: 1, last: 'failed', txn: null },
+    {
+      attempts: ((payU2.body.payment || {}).attempts || []).length,
+      last: ((payU2.body.payment || {}).attempts || []).map(a => a.status).pop() || '',
+      txn: (payU2.body.payment || {}).transaction || null
+    });
+
+  /* ---- 支付确认中（结果未知）：页面不出取消按钮，接口被拦、订单可恢复 ---- */
+  const noU3 = await studentOrderNoPay();
+  await fetchIn(sidA, `/api/orders/${noU3}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-p22-pend', simulate: 'pending' })
+  });
+  await gotoIn(sidA, orderUrl(noU3));
+  await waitIn(sidA, "(document.querySelector('#pay-box')||{}).dataset.state === 'confirming'", 8000);
+  check('22.15 确认中（结果未知）不出取消按钮',
+    await evalIn(sidA, "!document.querySelector('#cancel-btn')"));
+  const cxU3 = await fetchIn(sidA, `/api/orders/${noU3}/cancel`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+  });
+  eq('22.16 绕过页面直接调取消接口被拦：409 PAYMENT_RESULT_UNKNOWN',
+    { status: 409, code: 'PAYMENT_RESULT_UNKNOWN' },
+    { status: cxU3.status, code: cxU3.body && cxU3.body.error && cxU3.body.error.code });
+  await gotoIn(sidA, orderUrl(noU3));
+  await waitIn(sidA, "!!document.querySelector('#order-hero')");
+  eq('22.17 刷新后订单仍是待支付（可恢复，没有被误取消）',
+    { pub: 'pending_payment', paybox: 'confirming' },
+    {
+      pub: await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"),
+      paybox: await evalIn(sidA, "(document.querySelector('#pay-box')||{}).dataset.state || ''")
+    });
+  /* 核对原尝试：同一请求号再提交，查出明确失败 */
+  await fetchIn(sidA, `/api/orders/${noU3}/pay`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clientToken: 'pay-p22-pend', simulate: 'failure' })
+  });
+  await gotoIn(sidA, orderUrl(noU3));
+  await waitIn(sidA, "(document.querySelector('#pay-box')||{}).dataset.state === 'failed'", 8000);
+  check('22.18 核对出失败后取消入口回来了',
+    await evalIn(sidA, "!!document.querySelector('#cancel-btn')"));
+  await clickIn(sidA, '#cancel-btn');
+  await waitIn(sidA, "!!document.querySelector('#cancel-confirm')");
+  await clickIn(sidA, '#cancel-confirm');
+  check('22.19 核对失败后允许再次取消并成功',
+    await waitIn(sidA,
+      "(document.querySelector('#order-hero')||{}).dataset.public === 'cancelled'", 10000));
+  const payU3 = await fetchIn(sidA, `/api/orders/${noU3}/payments`);
+  eq('22.20 在途尝试已收敛为失败并保留，没有收款与退款',
+    { attempts: 1, last: 'failed', txn: null, refund: null },
+    {
+      attempts: ((payU3.body.payment || {}).attempts || []).length,
+      last: ((payU3.body.payment || {}).attempts || []).map(a => a.status).pop() || '',
+      txn: (payU3.body.payment || {}).transaction || null,
+      refund: (payU3.body.payment || {}).refund || null
+    });
+
+  /* ---- 重启：未支付取消的状态与失败尝试都还在 ---- */
+  await stopApi();
+  await startApi();
+  await gotoIn(sidA, orderUrl(noU1));
+  await waitIn(sidA, "!!document.querySelector('#pay-box')", 12000);
+  eq('22.21 重启后未支付取消的单仍是已取消、无退款块',
+    { pub: 'cancelled', paybox: 'cancelled', refund: false },
+    {
+      pub: await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"),
+      paybox: await evalIn(sidA, "(document.querySelector('#pay-box')||{}).dataset.state || ''"),
+      refund: await evalIn(sidA, "!!document.querySelector('#rf-status')")
+    });
+  const payU2b = await fetchIn(sidA, `/api/orders/${noU2}/payments`);
+  eq('22.22 重启后失败尝试仍在',
+    { attempts: 1, last: 'failed' },
+    { attempts: ((payU2b.body.payment || {}).attempts || []).length,
+      last: ((payU2b.body.payment || {}).attempts || []).map(a => a.status).pop() || '' });
+
+  check('22.23 第二十二节跑完后无未捕获的页面异常',
+    pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
 
   /* ---------------- 汇总 ---------------- */
 

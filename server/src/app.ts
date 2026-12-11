@@ -346,12 +346,13 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     res.json({ payment: await repo.paymentsOf(db, sess.studentId, need(req.params.no, 'no')) });
   }));
 
-  /* ---------------- 学生在商家接单前取消 ----------------
-   * 只对「本人 + 已支付 + 商家还没接单」开放，其余一律拒绝：
+  /* ---------------- 学生取消（未支付 / 已支付未接单） ----------------
+   * 只对「本人 + 待支付或已支付待接单」开放，其余一律拒绝：
    *   别人的单 → 404（不泄露存在性）；没有会话 → 401；
-   *   已接单或更后面 → 409 ORDER_NOT_CANCELLABLE。
-   * 取消会连带一笔全额模拟退款，所以和支付一样挂在演示闸门后面：
-   * 默认模式与生产模式连入口都不给（403 DEMO_DISABLED）。 */
+   *   已接单或更后面 → 409 ORDER_NOT_CANCELLABLE；
+   *   支付结果未知（有确认中的尝试）→ 409 PAYMENT_RESULT_UNKNOWN，先核对原尝试。
+   * 未支付取消不产生任何资金记录；已支付取消连带一笔全额模拟退款，
+   * 所以和支付一样挂在演示闸门后面：默认与生产模式连入口都不给（403）。 */
   app.post('/api/orders/:no/cancel', demoGate, wrap(async (req, res) => {
     const sess = await requireSession(req);
 

@@ -367,8 +367,26 @@ try {
     return no;
   }
 
+  /** 下一笔未支付的 25 元订单（从未发起过支付） */
+  async function unpaidOrder(): Promise<string> {
+    orderSeq++;
+    const made = await request('POST', '/api/orders', { cookie: stuCookie }, {
+      siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+      clientToken: 'tok-c38-' + orderSeq,
+      expected: {
+        totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+        deliveryCents: 0, discountCents: 300,
+        items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+      }
+    });
+    const no = made.body?.order?.no;
+    if (!no) throw new Error('下单失败: ' + JSON.stringify(made.body));
+    return no;
+  }
+
   /* 计数网关：核对「渠道实际发起退款 / 查询」的次数 */
-  const { localMockRefundGateway } = await import('../src/payment.ts');
+  const { localMockRefundGateway, localMockGateway } = await import('../src/payment.ts');
   const counting = () => {
     const calls = { refund: 0, queryRefund: 0 };
     return {
@@ -837,6 +855,204 @@ try {
           net: p.reconciliation.netCents, refundable: p.reconciliation.refundableCents
         };
       })());
+  }
+
+  /* ================= 第六组：未支付取消与支付的两种顺序（Issue #38） =================
+   *
+   * 还是同一套办法（外部连接锁行 + pg_stat_activity 等待证据），证两种交错：
+   *   M 取消先取得订单锁：取消落定之后支付被拒，渠道一次都没扣；
+   *   N 支付先建立有效尝试（闸门网关把渠道堵在事务提交之后）：
+   *     结果未知时取消被拒、订单保持可恢复；放行后支付成功，
+   *     商家未接单时再取消走 #36 全额退款；
+   *   O 真竞争：谁先抢到锁谁定结局，无论哪种顺序资金动作都至多一笔。
+   */
+
+  /* M：取消先取得订单锁 */
+  const noM = await unpaidOrder();
+  {
+    const cgM = { charge: 0, query: 0 };
+    const chargeCountM = {
+      name: localMockGateway.name,
+      async charge(i: any) { cgM.charge++; return localMockGateway.charge(i); },
+      async query(i: any) { cgM.query++; return localMockGateway.query(i); }
+    } as any;
+
+    const holder = new pg.Client({ connectionString: connStr(dbName) });
+    await holder.connect(); holders.push(holder);
+    await holder.query('begin');
+    await holder.query(`select no from orders where no = $1 for update`, [noM]);
+    const cancelM = settle(repo.cancelOrder(dbA, 'stu-a', noM, { reason: '取消先到' }));
+    let waitedM = 0;
+    {
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        const r = await holder.query(
+          `select count(*)::int as n from pg_stat_activity
+            where datname = $1 and wait_event_type = 'Lock'`, [dbName]);
+        waitedM = Math.max(waitedM, Number(r.rows[0].n));
+        if (waitedM >= 1) break;
+        await sleep(30);
+      }
+    }
+    await holder.query('commit'); await holder.end();
+    holders.splice(holders.indexOf(holder), 1);
+    const rcM = await cancelM;
+
+    check('M1 取消在外部持锁期间确实阻塞在订单行锁上', waitedM >= 1,
+      '实测等锁的后端数 ' + waitedM);
+    eq('M2 取消先拿到锁：取消成功且没有退款对象',
+      { ok: true, changed: true, refund: null },
+      { ok: rcM.ok, changed: rcM.ok && rcM.value.changed,
+        refund: rcM.ok ? rcM.value.refund : 'no' });
+    const payM = await settle(repo.payOrder(dbB, 'stu-a', noM,
+      { clientToken: 'pay-c38-m' }, chargeCountM));
+    eq('M3 取消之后支付被拒（ORDER_NOT_PAYABLE）',
+      { ok: false, code: 'ORDER_NOT_PAYABLE' },
+      { ok: payM.ok, code: payM.ok ? '' : payM.code });
+    eq('M4 渠道零扣款：没有尝试、没有流水',
+      { charge: 0, query: 0, attempts: 0, txns: 0 },
+      await (async () => {
+        const at = Number((await dbMain.query(
+          `select count(*)::int as n from payment_attempts where order_no = $1`, [noM]))[0].n);
+        const tx = Number((await dbMain.query(
+          `select count(*)::int as n from payment_transactions where order_no = $1`, [noM]))[0].n);
+        return { charge: cgM.charge, query: cgM.query, attempts: at, txns: tx };
+      })());
+    eq('M5 也没有退款', 0, Number((await dbMain.query(
+      `select count(*)::int as n from refunds where order_no = $1`, [noM]))[0].n));
+  }
+
+  /* N：支付先建立有效尝试 */
+  const noN = await unpaidOrder();
+  {
+    let releaseN!: () => void;
+    const gateN = new Promise<void>(res => { releaseN = res; });
+    let chargeN = 0;
+    const chargeGateN = {
+      name: localMockGateway.name,
+      /* 闸门：尝试事务已提交、渠道已收到扣款请求，但结果被挡在业务外 ——
+         正是「支付已发起且结果未知」的确定性重现 */
+      async charge(i: any) { chargeN++; await gateN; return localMockGateway.charge(i); },
+      async query(i: any) { return localMockGateway.query(i); }
+    } as any;
+
+    const payNP = settle(repo.payOrder(dbA, 'stu-a', noN,
+      { clientToken: 'pay-c38-n' }, chargeGateN));
+
+    let attN: any = null;
+    {
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        attN = (await dbMain.query(
+          `select * from payment_attempts where order_no = $1 order by id limit 1`, [noN]))[0];
+        if (attN && attN.status === 'processing') break;
+        await sleep(30);
+      }
+    }
+    check('N1 支付先建立有效尝试：确认中、渠道已收到 1 次扣款但结果被挡住',
+      !!attN && attN.status === 'processing' && chargeN === 1,
+      JSON.stringify({ status: attN && attN.status, charge: chargeN }));
+
+    const cancelN1 = await settle(repo.cancelOrder(dbB, 'stu-a', noN, { reason: '支付还没结果' }));
+    eq('N2 结果未知时取消被拒（409 PAYMENT_RESULT_UNKNOWN）',
+      { ok: false, status: 409, code: 'PAYMENT_RESULT_UNKNOWN' },
+      { ok: cancelN1.ok, status: cancelN1.ok ? 0 : cancelN1.status,
+        code: cancelN1.ok ? '' : cancelN1.code });
+    eq('N3 订单保持可恢复：仍是待支付、没有取消事件、没有资金动作',
+      { status: 'pending_payment', events: 0, txns: 0, refunds: 0 },
+      await (async () => {
+        const st = (await dbMain.query(`select status from orders where no = $1`, [noN]))[0].status;
+        const ev = Number((await dbMain.query(
+          `select count(*)::int as n from order_events
+            where order_no = $1 and event = 'cancelled'`, [noN]))[0].n);
+        const tx = Number((await dbMain.query(
+          `select count(*)::int as n from payment_transactions where order_no = $1`, [noN]))[0].n);
+        const rf = Number((await dbMain.query(
+          `select count(*)::int as n from refunds where order_no = $1`, [noN]))[0].n);
+        return { status: st, events: ev, txns: tx, refunds: rf };
+      })());
+
+    releaseN();
+    const rPayN = await payNP;
+    eq('N4 闸门放行后支付成功', { ok: true, outcome: 'succeeded' },
+      { ok: rPayN.ok, outcome: rPayN.ok ? rPayN.value.outcome : '' });
+    eq('N5 渠道总扣款恰好 1 次、尝试已成功、有一条 2,500 流水',
+      { charge: 1, attempt: 'succeeded', txns: 1, amount: 2500 },
+      await (async () => {
+        const a = (await dbMain.query(
+          `select status from payment_attempts where order_no = $1`, [noN]))[0].status;
+        const t = (await dbMain.query(
+          `select count(*)::int as n, coalesce(max(amount_cents),0)::int as amt
+             from payment_transactions where order_no = $1`, [noN]))[0];
+        return { charge: chargeN, attempt: a, txns: Number(t.n), amount: Number(t.amt) };
+      })());
+
+    const cancelN2 = await settle(repo.cancelOrder(dbB, 'stu-a', noN, { reason: '确认付完了再取消' }));
+    eq('N6 支付确认成功且商家未接单：再取消走 #36 全额退款',
+      { ok: true, previous: 'pending_acceptance', amount: 2500, refund: 'succeeded' },
+      { ok: cancelN2.ok,
+        previous: cancelN2.ok ? cancelN2.value.previousStatus : '',
+        amount: cancelN2.ok && cancelN2.value.refund ? cancelN2.value.refund.amountCents : 0,
+        refund: cancelN2.ok && cancelN2.value.refund ? cancelN2.value.refund.status : '' });
+    eq('N7 对账：收款 2,500、退款 2,500、净收 0',
+      { paid: 2500, refunded: 2500, net: 0 },
+      await (async () => {
+        const p = await repo.paymentsOf(dbMain, 'stu-a', noN);
+        return { paid: p.reconciliation.paidCents,
+          refunded: p.reconciliation.refundedCents, net: p.reconciliation.netCents };
+      })());
+  }
+
+  /* O：真竞争 —— 取消与支付同时抢锁 */
+  const noO = await unpaidOrder();
+  {
+    const cgO = { charge: 0, query: 0 };
+    const chargeCountO = {
+      name: localMockGateway.name,
+      async charge(i: any) { cgO.charge++; return localMockGateway.charge(i); },
+      async query(i: any) { cgO.query++; return localMockGateway.query(i); }
+    } as any;
+    const { waiters: waitO, ra: rcO, rb: rpO } = await raceOnOrder(noO,
+      async () => settle(repo.cancelOrder(dbA, 'stu-a', noO, { reason: '竞争取消' })),
+      async () => settle(repo.payOrder(dbB, 'stu-a', noO,
+        { clientToken: 'pay-c38-o' }, chargeCountO)));
+
+    check('O1 两条连接确实同时在等同一把订单行锁', waitO >= 2,
+      '实测同时等锁的后端数 ' + waitO);
+    const rowO = (await dbMain.query(`select status from orders where no = $1`, [noO]))[0];
+    check('O2 订单最终只有确定的一种状态',
+      ['cancelled', 'pending_acceptance'].includes(rowO.status), rowO.status);
+    const sumO = await (async () => {
+      const tx = Number((await dbMain.query(
+        `select count(*)::int as n from payment_transactions where order_no = $1`, [noO]))[0].n);
+      const rf = Number((await dbMain.query(
+        `select count(*)::int as n from refunds where order_no = $1`, [noO]))[0].n);
+      const at = Number((await dbMain.query(
+        `select count(*)::int as n from payment_attempts where order_no = $1`, [noO]))[0].n);
+      return { txns: tx, refunds: rf, attempts: at };
+    })();
+
+    if (rowO.status === 'cancelled') {
+      /* 取消先赢：要么支付被拒且零资金动作，要么支付已完整成功后取消走退款 */
+      const payWon = rpO.ok;
+      check('O3 取消先赢：支付被拒零扣款，或支付完整成功后按原流水退款',
+        payWon
+          ? (cgO.charge === 1 && sumO.txns === 1 && sumO.refunds === 1)
+          : (rpO.code === 'ORDER_NOT_PAYABLE' && cgO.charge === 0 &&
+             sumO.txns === 0 && sumO.refunds === 0 && sumO.attempts === 0),
+        JSON.stringify({ payOk: rpO.ok, code: rpO.ok ? '' : rpO.code,
+          charge: cgO.charge, ...sumO }));
+    } else {
+      /* 支付先建立尝试：取消被拒（结果未知）、支付成功、没有退款 */
+      check('O3 支付先赢：取消被拒（PAYMENT_RESULT_UNKNOWN）、支付成功、零退款',
+        !rcO.ok && rcO.code === 'PAYMENT_RESULT_UNKNOWN' && rpO.ok &&
+        cgO.charge === 1 && sumO.txns === 1 && sumO.refunds === 0,
+        JSON.stringify({ cancelOk: rcO.ok, code: rcO.ok ? '' : rcO.code,
+          payOk: rpO.ok, charge: cgO.charge, ...sumO }));
+    }
+    check('O4 无论哪种顺序：收款、退款都至多一笔，渠道扣款至多一次',
+      sumO.txns <= 1 && sumO.refunds <= 1 && cgO.charge <= 1,
+      JSON.stringify({ charge: cgO.charge, ...sumO, status: rowO.status }));
   }
 } catch (e: any) {
   check('致命错误', false, e && e.stack || String(e));
