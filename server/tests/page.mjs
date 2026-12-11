@@ -3034,6 +3034,62 @@ try {
 
     check('23.8 第二十三节跑完后无未捕获的页面异常',
       pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+
+    /* ---- 端到端：台账键存在但值是 null，重放不得记为成功（#40 复验项） ---- */
+    const noP40b = await (async () => {
+      await evalIn(sidA, "localStorage.setItem('dshServerCart', JSON.stringify({"
+        + "shopId:'xh-xiang',siteId:'xh',buildingId:'xh-b7',items:{'xh-xiang-beef':1}}))");
+      await gotoIn(sidA, CHECKOUT7);
+      await waitIn(sidA, "!!document.querySelector('#confirm-btn')");
+      await clickIn(sidA, '#confirm-btn');
+      await waitIn(sidA, "location.pathname === '/order.html'", 10000);
+      await waitIn(sidA,
+        "((document.querySelector('#order-no')||{}).innerText||'').trim().length > 0", 10000);
+      return String(await evalIn(sidA,
+        "(document.querySelector('#order-no')||{}).innerText || ''")).trim();
+    })();
+
+    /* 台账里预放一个「键存在、值为 null」的记录（库里没有这个尝试） */
+    const store23 = payLedger23();
+    store23.records['pay-p23-null'] = null;
+    fs.writeFileSync(MOCK_PAY_STORE_P23, JSON.stringify(store23, null, 2), 'utf8');
+    const bytes23 = fs.readFileSync(MOCK_PAY_STORE_P23);
+    await fetchIn(sidA, `/api/orders/${noP40b}/pay`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientToken: 'pay-p23-null', simulate: 'success' })
+    });
+    await gotoIn(sidA, orderUrl(noP40b));
+    await waitIn(sidA, "!!document.querySelector('#pay-box')", 10000);
+    eq('23.9 重放撞上 null 值键：页面仍是待支付 + 确认中，无成功显示',
+      { pub: 'pending_payment', paybox: 'confirming',
+        label: '待支付', noPaidText: true },
+      {
+        pub: await evalIn(sidA, "(document.querySelector('#order-hero')||{}).dataset.public || ''"),
+        paybox: await evalIn(sidA, "(document.querySelector('#pay-box')||{}).dataset.state || ''"),
+        label: await evalIn(sidA, "(document.querySelector('#order-status-label')||{}).innerText || ''"),
+        noPaidText: await evalIn(sidA, "!document.body.innerText.includes('已支付 · ')")
+      });
+    eq('23.10 台账文件逐字节未变（null 没有被新受理覆盖）',
+      true, Buffer.compare(bytes23, fs.readFileSync(MOCK_PAY_STORE_P23)) === 0);
+
+    /* 恢复有效凭据 → 按原尝试查回 */
+    const store23b = payLedger23();
+    store23b.records['pay-p23-null'] = {
+      attemptToken: 'pay-p23-null', orderNo: noP40b, amountCents: 2500,
+      status: 'pending', gatewayRef: 'mock-pay23null', requests: 1,
+      failureCode: null, failureMessage: null,
+      acceptedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+    };
+    fs.writeFileSync(MOCK_PAY_STORE_P23, JSON.stringify(store23b, null, 2), 'utf8');
+    await fetchIn(sidA, `/api/orders/${noP40b}/pay`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientToken: 'pay-p23-null', simulate: 'success' })
+    });
+    await gotoIn(sidA, orderUrl(noP40b));
+    check('23.11 恢复后页面进入已支付',
+      await waitIn(sidA, payStateIs('paid'), 10000), await evalIn(sidA, payBoxState));
+    eq('23.12 恢复没有另发起扣款：受理次数仍 1',
+      1, payLedger23().records['pay-p23-null'].requests);
   }
 
   /* ---------------- 汇总 ---------------- */

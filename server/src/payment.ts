@@ -136,7 +136,10 @@ export const localMockGateway: PaymentGateway = {
   name: 'local-mock',
 
   /* 发起扣款：同一 attemptToken 只受理一次，重放回受理过的同一结论。
-     已有记录但凭据不完整/对不上 → 结果未知，且不覆盖原记录（requests 不动）。 */
+     先判断台账里**是否存在这个键**（hasOwnProperty，不看值的真假）：
+     键存在时无论值是什么都先校验 —— 校验失败一律待核实，不新受理、
+     不覆盖文件（#40 复验退回：null/false/0/空字符串原会绕过校验、
+     被首次受理覆盖）。只有可信台账中确实没有这个键，才走首次受理。 */
   async charge(intent) {
     return withStoreLock(() => {
       const file = mockPayStorePath();
@@ -146,8 +149,8 @@ export const localMockGateway: PaymentGateway = {
       const now = new Date().toISOString();
 
       if (read.state === 'ok') {
-        const rec = read.store.records[intent.attemptToken] as MockPayRecord | undefined;
-        if (rec) {
+        if (Object.prototype.hasOwnProperty.call(read.store.records, intent.attemptToken)) {
+          const rec = read.store.records[intent.attemptToken] as MockPayRecord;
           const chk = checkPayRecord(rec, intent);
           if (!chk.ok) return payUnknown();
           rec.requests += 1;
@@ -181,7 +184,7 @@ export const localMockGateway: PaymentGateway = {
 
   /* 查询同一笔扣款的结论：只有渠道受理台账里**凭据完整且与请求一致**的记录
      才给明确结论（succeeded / failed，均 proven=true）。
-     记录不存在（扣款可能仍在途、或从未送达渠道）、凭据不完整（状态未知、
+     键不存在（扣款可能仍在途、或从未送达渠道）、键存在但凭据不完整（状态未知、
      缺流水号、受理次数不对）、对不上原尝试号/订单/金额 → 结果未知（待核实），
      绝不当失败，也不当成功，更不覆盖原记录。 */
   async query(intent) {
@@ -190,7 +193,10 @@ export const localMockGateway: PaymentGateway = {
       const read = readLedgerAt(file);
       if (read.state !== 'ok') return payUnknown();
 
-      const rec = read.store.records[intent.attemptToken] as MockPayRecord | undefined;
+      if (!Object.prototype.hasOwnProperty.call(read.store.records, intent.attemptToken)) {
+        return payUnknown();
+      }
+      const rec = read.store.records[intent.attemptToken] as MockPayRecord;
       const chk = checkPayRecord(rec, intent);
       if (!chk.ok) return payUnknown();
 

@@ -5420,6 +5420,202 @@ try {
     fs.rmSync(tmp46, { recursive: true, force: true });
   }
 
+  /* ================= 第四十七节 · 台账键存在但值无效：重放不得覆盖 =================
+   *
+   * #40 复验退回：扣款重放用「值的真假」判断键是否存在 —— null/false/0/空字符串
+   * 都绕过校验、被首次受理覆盖。修复后先按 hasOwnProperty 判断键，
+   * 键存在时无论值是什么都先校验；校验失败一律待核实，不新受理、不覆盖文件。
+   */
+  console.log('\n四十七、台账键存在但值无效：重放不得覆盖');
+  {
+    const tmp47 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i40-replay-'));
+    const payStore47 = path.join(tmp47, 'mock-payments.json');
+    process.env.MOCK_REFUND_STORE = path.join(tmp47, 'mock-refunds.json');
+    process.env.MOCK_PAY_STORE = payStore47;
+
+    const db47 = await openDb({ dataDir: tmp47 });
+    await migrate(db47);
+    await seed(db47);
+
+    const srv47 = createApp(db47, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    const base47 = await baseOf(srv47);
+
+    const cA47 = cookieOf(await openSession(base47, 'stu-a'));
+    const openManager47 = async (managerId: string) => {
+      const r = await fetch(base47 + '/api/manager/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ managerId })
+      });
+      const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+      const m = /dsh_mgr=([^;]+)/.exec(raw);
+      return { Cookie: `dsh_mgr=${m ? m[1] : ''}` };
+    };
+    const mgr47 = await openManager47('mgr-z1');
+    const beijingToday47 = () =>
+      new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    const close47 = async () =>
+      (await getAt(base47, `/api/manager/daily-close?date=${beijingToday47()}`, mgr47)).body.close;
+
+    const body47 = (token: string) => ({
+      siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+      clientToken: token,
+      expected: {
+        totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+        deliveryCents: 0, discountCents: 300,
+        items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+      }
+    });
+    let seq47 = 0;
+    async function unpaidOrder47(): Promise<string> {
+      seq47++;
+      return (await postAt(base47, '/api/orders', body47('tok-47-' + seq47), cA47)).body.order.no;
+    }
+    const pendingPay47 = async (no: string, token: string) => {
+      await postAt(base47, `/api/orders/${no}/pay`,
+        { clientToken: token, simulate: 'pending' }, cA47);
+    };
+    const attempt47 = async (no: string) => (await db47.query(
+      `select status from payment_attempts where order_no = $1 order by id limit 1`, [no]))[0];
+    const status47 = async (no: string) =>
+      (await db47.query(`select status from orders where no = $1`, [no]))[0].status;
+    const txns47 = async (no: string) => Number((await db47.query(
+      `select count(*)::int as n from payment_transactions where order_no = $1`, [no]))[0].n);
+    const payBytes47 = () => fs.readFileSync(payStore47);
+    const readLedger47 = () => JSON.parse(fs.readFileSync(payStore47, 'utf8'));
+    const setKey47 = (token: string, value: any) => {
+      const store = readLedger47();
+      store.records[token] = value;
+      fs.writeFileSync(payStore47, JSON.stringify(store, null, 2), 'utf8');
+    };
+    const restore47 = (token: string, ref: string) => {
+      const store = readLedger47();
+      store.records[token] = {
+        attemptToken: token, orderNo: '', amountCents: 2500,
+        status: 'pending', gatewayRef: ref, requests: 1,
+        failureCode: null, failureMessage: null,
+        acceptedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+      };
+      fs.writeFileSync(payStore47, JSON.stringify(store, null, 2), 'utf8');
+    };
+    /** 断言一次「待核实」查询：结果未知、尝试确认中、无收款、订单待支付、文件未变 */
+    async function expectPending47(no: string, token: string, bytes: Buffer, name: string) {
+      const q = await postAt(base47, `/api/orders/${no}/pay`,
+        { clientToken: token, simulate: 'success' }, cA47);
+      eq(name,
+        { outcome: 'pending', attempt: 'processing', txns: 0,
+          order: 'pending_payment', same: true },
+        { outcome: q.body.outcome, attempt: (await attempt47(no)).status,
+          txns: await txns47(no), order: await status47(no),
+          same: Buffer.compare(bytes, payBytes47()) === 0 });
+    }
+    /** 断言一次「待核实」重放：库里没有尝试，扣款撞上无效键 */
+    async function expectPendingReplay47(no: string, token: string, bytes: Buffer, name: string) {
+      const r = await postAt(base47, `/api/orders/${no}/pay`,
+        { clientToken: token, simulate: 'success' }, cA47);
+      eq(name,
+        { outcome: 'pending', attempt: 'processing', txns: 0,
+          order: 'pending_payment', same: true },
+        { outcome: r.body.outcome, attempt: (await attempt47(no)).status,
+          txns: await txns47(no), order: await status47(no),
+          same: Buffer.compare(bytes, payBytes47()) === 0 });
+    }
+
+    const BAD47: Array<[string, any]> = [
+      ['null', null], ['false', false], ['0', 0], ['空字符串', '']
+    ];
+
+    /* ---- 查询路径：键存在、值是四种异常值之一（47.1–47.4） ---- */
+    let q47 = 0;
+    for (const [label, value] of BAD47) {
+      q47++;
+      const no = await unpaidOrder47();
+      const token = 'pay-47-q' + q47;
+      await pendingPay47(no, token);
+      setKey47(token, value);
+      const bytes = payBytes47();
+      await expectPending47(no, token, bytes,
+        `47.${q47} 查询撞上「键=${label}」→ 待核实且文件逐字节不变`);
+    }
+
+    /* ---- 扣款重放路径：键存在、值是四种异常值之一、库里没有尝试（47.5–47.8） ---- */
+    let r47 = 0;
+    for (const [label, value] of BAD47) {
+      r47++;
+      const no = await unpaidOrder47();
+      const token = 'pay-47-r' + r47;
+      setKey47(token, value);
+      const bytes = payBytes47();
+      await expectPendingReplay47(no, token, bytes,
+        `47.${4 + r47} 重放撞上「键=${label}」→ 待核实、不新受理、文件逐字节不变`);
+    }
+
+    /* ---- 正例：键确实不存在 → 首次受理正常成功（47.9） ---- */
+    const noG47 = await unpaidOrder47();
+    {
+      const pay47 = await postAt(base47, `/api/orders/${noG47}/pay`,
+        { clientToken: 'pay-47-g', simulate: 'success' }, cA47);
+      eq('47.9 键确实不存在：正常首付受理成功',
+        { outcome: 'succeeded', order: 'pending_acceptance', txns: 1, requests: 1 },
+        { outcome: pay47.body.outcome, order: await status47(noG47),
+          txns: await txns47(noG47),
+          requests: readLedger47().records['pay-47-g'].requests });
+    }
+
+    /* ---- 端到端：重放撞 null → 恢复 → 按原尝试查回一笔成功流水（47.10–47.14） ---- */
+    const noH47 = await unpaidOrder47();
+    {
+      const day47Before = await close47();
+      setKey47('pay-47-h', null);
+      const bytes47 = payBytes47();
+      const first47 = await postAt(base47, `/api/orders/${noH47}/pay`,
+        { clientToken: 'pay-47-h', simulate: 'success' }, cA47);
+      eq('47.10 重放撞上 null：尝试仍确认中、无成功流水、订单待支付',
+        { outcome: 'pending', attempt: 'processing', txns: 0, order: 'pending_payment' },
+        { outcome: first47.body.outcome, attempt: (await attempt47(noH47)).status,
+          txns: await txns47(noH47), order: await status47(noH47) });
+      const day47Mid = await close47();
+      eq('47.11 日报不计入：收款、退款、净收与基线一致',
+        { received: day47Before.received.totalCents, refunds: day47Before.fullRefunds.totalCents,
+          net: day47Before.netCents },
+        { received: day47Mid.received.totalCents, refunds: day47Mid.fullRefunds.totalCents,
+          net: day47Mid.netCents });
+
+      /* 恢复有效凭据（订单号对准这一单）→ 按原尝试查回 */
+      const store47 = readLedger47();
+      store47.records['pay-47-h'] = {
+        attemptToken: 'pay-47-h', orderNo: noH47, amountCents: 2500,
+        status: 'pending', gatewayRef: 'mock-pay47h', requests: 1,
+        failureCode: null, failureMessage: null,
+        acceptedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+      };
+      fs.writeFileSync(payStore47, JSON.stringify(store47, null, 2), 'utf8');
+      const heal47 = await postAt(base47, `/api/orders/${noH47}/pay`,
+        { clientToken: 'pay-47-h', simulate: 'success' }, cA47);
+      eq('47.12 恢复后按原尝试查回成功：恰好一笔 2,500 流水',
+        { outcome: 'succeeded', order: 'pending_acceptance', txns: 1, txn: 2500 },
+        { outcome: heal47.body.outcome, order: await status47(noH47),
+          txns: await txns47(noH47),
+          txn: (await db47.query(
+            `select coalesce(max(amount_cents),0)::int as a from payment_transactions
+              where order_no = $1`, [noH47]))[0].a });
+      eq('47.13 没有另发起扣款：受理次数仍 1、尝试扣款次数仍 1',
+        { requests: 1, calls: 1 },
+        { requests: readLedger47().records['pay-47-h'].requests,
+          calls: Number((await db47.query(
+            `select gateway_calls from payment_attempts where order_no = $1`, [noH47]))[0].gateway_calls) });
+      const day47After = await close47();
+      eq('47.14 日报：恢复成功后收款 +2,500（净收 +2,500）',
+        { received: day47Before.received.totalCents + 2500,
+          net: day47Before.netCents + 2500 },
+        { received: day47After.received.totalCents, net: day47After.netCents });
+    }
+
+    await new Promise<void>(r => srv47.close(() => r()));
+    await db47.close();
+    fs.rmSync(tmp47, { recursive: true, force: true });
+  }
+
   /* ---------------- 汇总 ---------------- */
   const failed = CHECKS.filter(c => !c.ok);
   console.log(`\n${CHECKS.length - failed.length}/${CHECKS.length} 通过`);
