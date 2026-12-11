@@ -3238,7 +3238,46 @@ try {
         `(document.querySelector('#pay-export-print')||{href:''}).href.includes('/payroll-export.html') && `
         + `(document.querySelector('#pay-export-csv')||{href:''}).href.includes('/api/payroll/station/export.csv')`));
 
-    check('24.24 第二十四节跑完后无未捕获的页面异常',
+    /* ---- 快照一致性与北京时间（#42 验收退回修复） ---- */
+    await gotoIn(sidPex, `${WEB}/payroll-export.html?period=${PERIOD24}`);
+    check('24.24 打印版重新加载',
+      await waitIn(sidPex, "!!document.querySelector('#pex-doc')"));
+    const snapPage = await ds24('#pex-head', 'snapshot');
+    const expSnap = (await fetchIn(sidPex,
+      `/api/payroll/station/export?period=${PERIOD24}`)).body.export.snapshot;
+    eq('24.25 打印版显示的快照与接口一致', expSnap, snapPage);
+    /* 模拟 UTC 设备（getTimezoneOffset=0）：北京时间必须不变，且跨日正确 */
+    const bjCross = await evalIn(sidPex,
+      "(function(){var o=Date.prototype.getTimezoneOffset;"
+      + "Date.prototype.getTimezoneOffset=function(){return 0};"
+      + "var a=(window.__pexClockBJ||function(){return 'NOFN'})('2026-12-31T22:30:00+08:00');"
+      + "var b=(window.__pexClockBJ||function(){return 'NOFN'})('2027-01-01T00:30:00+08:00');"
+      + "Date.prototype.getTimezoneOffset=o;return [a,b];})()");
+    eq('24.26 UTC 设备下打印版仍是北京时间（含跨日）',
+      ['2026-12-31 22:30', '2027-01-01 00:30'], bjCross);
+    eq('24.27 页面快照的 CSV 下载 → 200', 200,
+      (await fetchIn(sidPex,
+        `/api/payroll/station/export.csv?period=${PERIOD24}&snapshot=${snapPage}`)).status);
+    /* 数据更新后旧快照 → 409 EXPORT_STALE；页面重新打开拿到新快照与新数字 */
+    await fetchIn(sidPex, '/api/payroll/payouts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ riderId: 'rider-e', period: PERIOD24, amountCents: 50,
+        voucherNo: 'PV-2425-001' })
+    });
+    eq('24.28 数据更新后旧快照 CSV → 409 EXPORT_STALE',
+      { status: 409, code: 'EXPORT_STALE' },
+      await (async () => {
+        const r = await fetchIn(sidPex,
+          `/api/payroll/station/export.csv?period=${PERIOD24}&snapshot=${snapPage}`);
+        return { status: r.status, code: r.body && r.body.error && r.body.error.code };
+      })());
+    await gotoIn(sidPex, `${WEB}/payroll-export.html?period=${PERIOD24}`);
+    check('24.29 重新打开打印版：快照已更新、余额含新付款',
+      await waitIn(sidPex, "!!document.querySelector('#pex-doc')") &&
+      (await ds24('#pex-head', 'snapshot')) !== snapPage &&
+      (await evalIn(sidPex, "(document.querySelector('#pex-rider-rider-e')||{innerText:''}).innerText"))
+        .includes('¥1.50'));
+    check('24.30 第二十四节跑完后无未捕获的页面异常',
       pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
   }
 

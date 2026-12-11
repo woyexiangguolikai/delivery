@@ -13,7 +13,8 @@
         "name": "阿青",
         "employment": "part_time",
         "stationId": "xh-z1",
-        "stationName": "星湖·东门站"
+        "stationName": "星湖·东门站",
+        "active": true
       },
       "employment": "covered",
       "prorationPending": false,
@@ -34,7 +35,8 @@
         "name": "小林",
         "employment": "part_time",
         "stationId": "xh-z1",
-        "stationName": "星湖·东门站"
+        "stationName": "星湖·东门站",
+        "active": true
       },
       "employment": "covered",
       "prorationPending": false,
@@ -55,7 +57,8 @@
         "name": "老周",
         "employment": "full_time",
         "stationId": "xh-z1",
-        "stationName": "星湖·东门站"
+        "stationName": "星湖·东门站",
+        "active": true
       },
       "employment": "covered",
       "prorationPending": false,
@@ -76,7 +79,8 @@
         "name": "小付",
         "employment": "full_time",
         "stationId": "xh-z1",
-        "stationName": "星湖·东门站"
+        "stationName": "星湖·东门站",
+        "active": true
       },
       "employment": "partial",
       "prorationPending": true,

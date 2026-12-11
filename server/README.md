@@ -119,8 +119,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（1099 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（478 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm test                       # 接口级集成测试（1115 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（484 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
 npm run test:concurrency       # 真并发（105 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记、拒单退款、售后部分退款与未支付取消）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
@@ -675,6 +675,7 @@ curl -b /tmp/dsh-r.txt 'http://127.0.0.1:5178/api/payroll/me?period=2027-05'
 | `BAD_PERIOD` / `BAD_AMOUNT` / `BAD_VOUCHER` | 400 | 期间不是 `YYYY-MM` / 金额不是正整数分 / 凭证号空或超 64 字 |
 | `VOUCHER_USED` | 409 | 这张凭证已经登记给别的骑手 |
 | `PAYOUT_OVER_BALANCE` | 409 | 实付超过了待付余额 |
+| `EXPORT_STALE` | 409 | CSV 下载携带的快照指纹与当前数据不符（重新打开打印版即可） |
 | `RATE_MISSING` | 409 | 这一天 / 这个月没有生效的单价 |
 
 ### 工资单导出（只读，#42）
@@ -683,7 +684,7 @@ curl -b /tmp/dsh-r.txt 'http://127.0.0.1:5178/api/payroll/me?period=2027-05'
 
 ```
 GET /api/payroll/station/export?period=YYYY-MM[&riderId=…]
-GET /api/payroll/station/export.csv?period=YYYY-MM[&riderId=…]
+GET /api/payroll/station/export.csv?period=YYYY-MM[&riderId=…&snapshot=…]
 ```
 
 - **与页面同源**：导出文档里每个骑手的应付/实付/余额直接复用 `payrollDetail`
@@ -695,12 +696,22 @@ GET /api/payroll/station/export.csv?period=YYYY-MM[&riderId=…]
   或制表符开头时加前缀 `'`，防止表格软件当公式执行。金额列是纯数字（分），
   不过注入防护道 —— 负余额是合法对账值，不能被改写。CSV 不含生成时间，
   同一份数据重复导出、重启后再导出，逐字节一致。
-- **只读**：不写任何表、不改付款与核算结果。接口导出前后库行数不变。
+- **快照一致性**（#42 验收补充）：整个导出跑在 `repeatable read` 只读事务里，
+  多条 SQL、多个骑手看到同一时间点；JSON 与 CSV 都带业务内容指纹（`snapshot`）。
+  打印版下载 CSV 时携带页面快照，服务端与当前数据核对：一致才返回同一份文件，
+  不一致返回 409 `EXPORT_STALE`（附当前指纹），页面自动重取最新数据再渲染 ——
+  绝不提供「旧页面配新文件」的错位组合。
+- **历史不因停用消失**（#42 验收退回修复）：导出与站长总览都不按 `active` 过滤，
+  停用/离职骑手的历史应付、实付与余额照样在列，行上带 `active` 标记
+  （页面显示「已停用」）。
+- **只读指业务账目**：不写工资 / 订单 / 付款任何表；会话鉴权仍会刷新会话活跃时间。
 - **权限**：站点只由站长会话推出（查询串带 `stationId` 也不读）；
   `riderId` 是可选过滤，不是本站的人一律 403 `NOT_YOUR_STATION`；
   学生 / 商家 / 骑手 / 未登录 401。CSV 与 JSON 同一道闸。
 - **折算待定**：月中入职 / 离职的月份照常导出，任职状态标 `partial`，
   汇总区标注「折算待定」，不出账也不估算 —— 与明细口径一致。
+- **打印版时间**：完成时间与生成时间显式按 `Asia/Shanghai` 格式化，
+  与 CSV 的 UTC+8 口径逐字一致，跨时区设备、跨日完成都成立。
 
 ## 商家拒单与本地模拟全额退款
 
@@ -1041,8 +1052,8 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（1099 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（478 项，CDP 真点击，多浏览器上下文）
+  tests/integration.test.ts     接口级（1115 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（484 项，CDP 真点击，多浏览器上下文）
   tests/concurrency.pg.test.ts  真并发（105 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图

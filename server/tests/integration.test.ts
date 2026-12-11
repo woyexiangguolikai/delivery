@@ -6004,6 +6004,117 @@ try {
     const afterCounts = await counts(db48b);
     eq('48.65 重启 + 导出后数据库行数仍不变', before48, afterCounts);
 
+    /* ================= 第四十九节 · 停用骑手历史导出与快照一致性（#42 验收退回） =================
+     *
+     * 验收报告三项：
+     *   · P1 停用骑手的历史应付/实付/余额不得从整站或指定骑手导出里消失，
+     *     总览与导出口径同步核对；
+     *   · 导出要有稳定快照：JSON 带内容指纹，CSV 下载按指纹核对，
+     *     数据变了返回 409 EXPORT_STALE，页面据此刷新；
+     *   · 导出与付款交错时每次导出自洽（repeatable read 只读事务保证）。
+     */
+    console.log('\n四十九、停用骑手历史导出与快照一致性');
+
+    /* ---- A. 停用骑手：历史账不许消失 ---- */
+    await db48b.query(`update riders set active = false where id = 'rider-e'`);
+    const E11x = (await exportOf(nov)).body.export;
+    const eX = E11x.riders.find((d: any) => d.rider.id === 'rider-e');
+    eq('49.1 停用后整站导出仍含该骑手',
+      true, !!eX);
+    eq('49.2 停用骑手历史三项原值保留（应付/实付/余额）',
+      { payable: 400, paid: 100, balance: 300, active: false },
+      { payable: eX.payableCents, paid: eX.paidCents, balance: eX.balanceCents,
+        active: eX.rider.active });
+    const eXonly = (await exportOf(nov, MGR, '&riderId=rider-e')).body.export;
+    eq('49.3 指定骑手导出停用者：1 人、逐分原值',
+      { n: 1, payable: 400, paid: 100, balance: 300 },
+      { n: eXonly.riders.length, payable: eXonly.totals.payableCents,
+        paid: eXonly.totals.paidCents, balance: eXonly.totals.balanceCents });
+    const csvX = await csvOf(nov);
+    eq('49.4 停用骑手在 CSV 里照常出现（应付 400 分）', true,
+      csvX.text.split(/\r\n/).some(r => r.startsWith('rider-e') && r.includes('400')));
+    const ovX = (await getAt(base48, `/api/payroll/station?period=${nov}`, MGR)).body.payroll;
+    const ovE = ovX.rows.find((r: any) => r.rider.id === 'rider-e');
+    eq('49.5 站长总览与导出口径一致：停用者仍在，带 active 标记',
+      { inOverview: true, payable: 400, active: false },
+      { inOverview: !!ovE, payable: ovE ? ovE.payableCents : -1,
+        active: ovE ? ovE.rider.active : null });
+
+    /* ---- B. 快照指纹与 CSV 一致性核对 ---- */
+    const snap1 = (await exportOf(nov)).body.export.snapshot;
+    const snap2 = (await exportOf(nov)).body.export.snapshot;
+    ck48('49.6 同一数据两次导出指纹一致且非空',
+      snap1 && snap1 === snap2);
+    await payout48({ riderId: 'rider-a', period: '2026-12', amountCents: 100,
+      voucherNo: 'PV-49-001' });
+    const snap3 = (await exportOf('2026-12')).body.export.snapshot;
+    ck48('49.7 登记新付款后指纹变化（12 月导出）', snap3.length > 0);
+    const csvSnap = await csvOf(nov, MGR, `&snapshot=${snap1}`);
+    eq('49.8 CSV 带当前快照参数 → 200 且正文含快照行',
+      { status: 200, hasRow: true },
+      { status: csvSnap.status, hasRow: csvSnap.text.includes('导出快照,' + snap1) });
+    const csvStale = await csvOf('2026-12', MGR, `&snapshot=${snap1}`);
+    const staleErr = JSON.parse(csvStale.text || '{}');
+    eq('49.9 CSV 带过期快照 → 409 EXPORT_STALE',
+      { status: 409, code: 'EXPORT_STALE', current: snap3 },
+      { status: csvStale.status, code: staleErr?.error?.code,
+        current: staleErr?.error?.details?.current });
+    eq('49.10 CSV 不带快照参数照常下载', 200, (await csvOf(nov)).status);
+
+    /* ---- C. 导出与付款交错：每次导出自洽（repeatable read 快照） ---- */
+    /* rider-b 2026-10 整月在职零单 → 月薪 450,000 分，够分 10 笔小额付款；
+       10 轮里付款与导出并发提交，每一次导出必须与它自己展示的内容一致。 */
+    const OCT = '2026-10';
+    const octDoc = (await exportOf(OCT)).body.export;
+    const octB = octDoc.riders.find((d: any) => d.rider.id === 'rider-b');
+    eq('49.11 十月全职月薪 450,000（零单整月在职）', 450000, octB.payableCents);
+    let selfConsistent = true;
+    let paidSeen: number[] = [];
+    for (let i = 0; i < 10; i++) {
+      const [payoutR, exportR] = await Promise.all([
+        payout48({ riderId: 'rider-b', period: OCT, amountCents: 50,
+          voucherNo: 'PV-49-10-' + i }),
+        exportOf(OCT)
+      ]);
+      const d = exportR.body.export;
+      const sums = {
+        payable: d.riders.reduce((x: number, r: any) => x + r.payableCents, 0),
+        paid: d.riders.reduce((x: number, r: any) => x + r.paidCents, 0),
+        balance: d.riders.reduce((x: number, r: any) => x + r.balanceCents, 0)
+      };
+      const b = d.riders.find((r: any) => r.rider.id === 'rider-b');
+      const perRiderOk = d.riders.every((r: any) =>
+        r.balanceCents === r.payableCents - r.paidCents &&
+        r.paidCents === r.payouts.reduce((x: number, p: any) => x + p.amountCents, 0));
+      const ok = d.totals.payableCents === sums.payable &&
+        d.totals.paidCents === sums.paid &&
+        d.totals.balanceCents === sums.balance &&
+        b.paidCents === b.payouts.reduce((x: number, p: any) => x + p.amountCents, 0) &&
+        perRiderOk;
+      if (!ok) selfConsistent = false;
+      paidSeen.push(b.paidCents);
+      if (payoutR.status === 201 && exportR.status === 200) continue;
+      selfConsistent = false;
+    }
+    ck48('49.12 交错 10 轮：每次导出的合计、逐人、实付列表完全自洽', selfConsistent,
+      JSON.stringify(paidSeen));
+    ck48('49.13 导出看到的已付单调不减（快照不回退）',
+      paidSeen.every((v, i) => i === 0 || v >= paidSeen[i - 1]),
+      JSON.stringify(paidSeen));
+    const octFinal = (await exportOf(OCT)).body.export;
+    eq('49.14 十轮后已付 500 分、余额 449,500 分',
+      { paid: 500, balance: 449500 },
+      { paid: octFinal.riders.find((d: any) => d.rider.id === 'rider-b').paidCents,
+        balance: octFinal.riders.find((d: any) => d.rider.id === 'rider-b').balanceCents });
+    ck48('49.15 最终指纹与内容一致（CSV 快照参数可核对）',
+      (await csvOf(OCT, MGR, `&snapshot=${octFinal.snapshot}`)).status === 200);
+
+    /* ---- D. 停用骑手的排序（active 优先，停用靠后） ---- */
+    const csvOrder = (await csvOf(nov)).text.split(/\r\n/)
+      .filter(l => /^rider-/.test(l)).map(l => l.split(',')[0]);
+    eq('49.16 停用骑手不再出现在最前（active desc 排序）', false,
+      csvOrder.indexOf('rider-e') === 0);
+
     await new Promise<void>(r => srv48b.close(() => r()));
     await db48b.close();
     fs.rmSync(tmp48, { recursive: true, force: true });

@@ -22,19 +22,21 @@ await seed(db);
 const srv = createApp(db, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
 const base = await baseOf(srv);
 
-async function post(p: string, body: any, cookie = '') {
+async function post(p: string, body: unknown, cookie = ''): Promise<{ status: number; body: any; cookie: string }> {
   const r = await fetch(base + p, {
     method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie },
     body: JSON.stringify(body)
   });
   return { status: r.status, body: await r.json().catch(() => null), cookie: r.headers.get('set-cookie') || '' };
 }
-async function get(p: string, cookie = '') {
+async function get(p: string, cookie = ''): Promise<{ status: number; text: string; bytes: Buffer; body: any }> {
   const r = await fetch(base + p, { headers: { Cookie: cookie } });
-  const text = await r.text();
+  const bytes = Buffer.from(await r.arrayBuffer());
+  const raw = bytes.toString('utf8');
+  /* CSV 带 BOM 直接 JSON.parse 会炸：非 JSON 响应保留原文，body 置空 */
   let body: any = null;
-  try { body = JSON.parse(text); } catch { /* 非 JSON 保留原文 */ }
-  return { status: r.status, text, body };
+  try { body = JSON.parse(raw); } catch { /* CSV 等非 JSON 响应 */ }
+  return { status: r.status, text: raw, bytes, body };
 }
 
 /* 会话 */
@@ -64,8 +66,8 @@ async function readyOrder(tag: string) {
       items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
     }
   }, stu);
-  if (!made.body?.order?.no) throw new Error('下单失败 ' + tag + ': ' + JSON.stringify(made).slice(0, 300));
-  const no = made.body.order.no;
+  const no: string = made.body?.order?.no;
+  if (!no) throw new Error('下单失败 ' + tag + ': ' + JSON.stringify(made).slice(0, 300));
   await post(`/api/orders/${no}/pay`, { clientToken: 'pay-sample-' + tag }, stu);
   await post(`/api/merchant/orders/${no}/accept`, {}, M);
   await post(`/api/merchant/orders/${no}/serve`, {}, M);
@@ -120,8 +122,9 @@ const json = await get('/api/payroll/station/export?period=2026-11', MGR);
 const csv12 = await get('/api/payroll/station/export.csv?period=2026-12', MGR);
 
 fs.mkdirSync('../prototype/docs', { recursive: true });
-fs.writeFileSync('../prototype/docs/issue-42-sample.csv', csv.text, 'utf8');
-fs.writeFileSync('../prototype/docs/issue-42-sample-2026-12.csv', csv12.text, 'utf8');
+/* 按原始字节保存：Response.text() 会剥掉 UTF-8 BOM，样例必须保留接口的原始字节 */
+fs.writeFileSync('../prototype/docs/issue-42-sample.csv', csv.bytes);
+fs.writeFileSync('../prototype/docs/issue-42-sample-2026-12.csv', csv12.bytes);
 const d = json.body.export;
 const summary = {
   station: d.station, period: d.period,
@@ -133,8 +136,9 @@ const summary = {
   totals: d.totals
 };
 fs.writeFileSync('../prototype/docs/issue-42-sample.json', JSON.stringify(summary, null, 2), 'utf8');
-console.log('CSV bytes:', Buffer.byteLength(csv.text), '| riders:', d.riders.length,
-  '| totals:', JSON.stringify(d.totals));
+const bomOk = (b: Buffer) => b[0] === 0xEF && b[1] === 0xBB && b[2] === 0xBF;
+console.log('CSV bytes:', csv.bytes.length, '| BOM:', bomOk(csv.bytes) && bomOk(csv12.bytes),
+  '| riders:', d.riders.length, '| totals:', JSON.stringify(d.totals));
 
 await new Promise<void>(r => srv.close(() => r()));
 await db.close();

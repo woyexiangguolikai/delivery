@@ -231,6 +231,7 @@
         return '<button class="pr-rider' + (on ? ' on' : '') + '" id="pay-rider-' + esc(r.rider.id) + '"' +
           ' data-rider="' + esc(r.rider.id) + '" onclick="openRider(\'' + esc(r.rider.id) + '\')">' +
           '<span class="nm">' + esc(r.rider.name) + '<i>' + EMP[r.rider.employment] + '</i>' +
+            (!r.rider.active ? '<i class="warn">已停用</i>' : '') +
             (r.employment && r.employment.prorationPending ? '<i class="warn">折算未定</i>' : '') + '</span>' +
           '<span class="amt"><b>' + money(r.payableCents) + '</b>' +
             '<em class="' + (r.balanceCents > 0 ? 'due' : 'clear') + '">待付 ' + money(r.balanceCents) + '</em></span>' +

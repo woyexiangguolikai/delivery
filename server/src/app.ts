@@ -749,11 +749,18 @@ export function createApp(db: Db, options: AppOptions = {}): express.Express {
     res.json({ export: await repo.stationPayrollExport(db, m, period, exportRiderOf(req)) });
   }));
 
-  /* CSV 版：UTF-8 带 BOM 下载；不含生成时间，同一份数据重复导出逐字节一致 */
+  /* CSV 版：UTF-8 带 BOM 下载；不含生成时间，同一份数据重复导出逐字节一致。
+     带 snapshot 参数时做一致性核对：打印页拿到的 JSON 指纹若与当前数据不符，
+     返回 409 EXPORT_STALE，页面据此自动刷新，避免「旧页面 + 新 CSV」错位。 */
   app.get('/api/payroll/station/export.csv', wrap(async (req, res) => {
     const m = await requireManager(req);
     const period = periodOf(req.query.period);
     const doc = await repo.stationPayrollExport(db, m, period, exportRiderOf(req));
+    const want = typeof req.query.snapshot === 'string' ? req.query.snapshot : '';
+    if (want && want !== doc.snapshot) {
+      throw new ApiError(409, 'EXPORT_STALE', '工资单数据已更新，与页面展示的快照不一致',
+        { current: doc.snapshot, expected: want });
+    }
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition',
       `attachment; filename="payroll-${m.stationId}-${period}.csv"`);
