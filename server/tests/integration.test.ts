@@ -5192,6 +5192,430 @@ try {
     fs.rmSync(tmp45, { recursive: true, force: true });
   }
 
+  /* ================= 第四十六节 · 无效受理凭据不得记为支付成功 =================
+   *
+   * #40 的原始案例：渠道受理台账里一条记录「订单与金额都对得上」，
+   * 但 status=unknown、缺渠道流水号 —— 查询仍返回 succeeded。
+   *
+   * 约束：只有「明确、有效且与原支付尝试匹配」的受理凭据才能确认成功或失败。
+   * 凭据缺失、不完整、状态未知或与请求不符 → 待核实：
+   *   尝试保持确认中、不写收款、不允许按未支付取消、不覆盖原台账记录；
+   * 恢复有效台账后按原尝试查回，不另发起支付。
+   */
+  console.log('\n四十六、无效受理凭据不得记为支付成功');
+  {
+    const tmp46 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i40-'));
+    const payStore46 = path.join(tmp46, 'mock-payments.json');
+    process.env.MOCK_REFUND_STORE = path.join(tmp46, 'mock-refunds.json');
+    process.env.MOCK_PAY_STORE = payStore46;
+
+    let db46 = await openDb({ dataDir: tmp46 });
+    await migrate(db46);
+    await seed(db46);
+
+    let srv46 = createApp(db46, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base46 = await baseOf(srv46);
+
+    const cA46 = cookieOf(await openSession(base46, 'stu-a'));
+    const repo46 = await import('../src/repo.ts');
+
+    const openManager46 = async (managerId: string) => {
+      const r = await fetch(base46 + '/api/manager/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ managerId })
+      });
+      const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+      const m = /dsh_mgr=([^;]+)/.exec(raw);
+      return { Cookie: `dsh_mgr=${m ? m[1] : ''}` };
+    };
+    const mgr46 = await openManager46('mgr-z1');
+    const beijingToday46 = () =>
+      new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    const close46 = async () =>
+      (await getAt(base46, `/api/manager/daily-close?date=${beijingToday46()}`, mgr46)).body.close;
+
+    const body46 = (token: string) => ({
+      siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+      clientToken: token,
+      expected: {
+        totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+        deliveryCents: 0, discountCents: 300,
+        items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+      }
+    });
+    let seq46 = 0;
+    async function unpaidOrder46(): Promise<string> {
+      seq46++;
+      return (await postAt(base46, '/api/orders', body46('tok-46-' + seq46), cA46)).body.order.no;
+    }
+    /** 下单后发起一次「确认中」的支付（渠道受理台账留下 pending 记录） */
+    async function pendingPay46(no: string, token: string) {
+      await postAt(base46, `/api/orders/${no}/pay`,
+        { clientToken: token, simulate: 'pending' }, cA46);
+    }
+    const attempt46 = async (no: string) => (await db46.query(
+      `select status from payment_attempts where order_no = $1 order by id limit 1`, [no]))[0];
+    const status46 = async (no: string) =>
+      (await db46.query(`select status from orders where no = $1`, [no]))[0].status;
+    const txns46 = async (no: string) => Number((await db46.query(
+      `select count(*)::int as n from payment_transactions where order_no = $1`, [no]))[0].n);
+    const readPayLedger46 = () => JSON.parse(fs.readFileSync(payStore46, 'utf8'));
+    const payBytes46 = () => fs.readFileSync(payStore46);
+    /** 把某条受理记录改写成 patch 指定的样子 */
+    const patchRecord46 = (token: string, patch: any) => {
+      const store = readPayLedger46();
+      Object.assign(store.records[token], patch);
+      fs.writeFileSync(payStore46, JSON.stringify(store, null, 2), 'utf8');
+    };
+    /** 恢复成一条凭据完整、停在受理中的记录（保留原受理次数与流水号形状） */
+    const restoreRecord46 = (token: string, ref: string) => {
+      patchRecord46(token, {
+        attemptToken: token, status: 'pending', gatewayRef: ref,
+        requests: 1, failureCode: null, failureMessage: null
+      });
+    };
+
+    /* ---- 原始案例：status=unknown、无渠道流水号 ---- */
+    const noA46 = await unpaidOrder46();
+    const tokenA46 = 'pay-46-A';
+    {
+      const day46Before = await close46();
+      await pendingPay46(noA46, tokenA46);
+      eq('46.1 发起后尝试停在确认中、订单仍是待支付、没有收款',
+        { s: 'processing', order: 'pending_payment', txns: 0 },
+        { s: (await attempt46(noA46)).status, order: await status46(noA46),
+          txns: await txns46(noA46) });
+      eq('46.2 渠道受理台账里有一条受理中的记录',
+        { status: 'pending', requests: 1 },
+        { status: readPayLedger46().records[tokenA46].status,
+          requests: readPayLedger46().records[tokenA46].requests });
+
+      /* 原始案例：订单与金额匹配，但状态未知、没有渠道流水号 */
+      patchRecord46(tokenA46, { status: 'unknown', gatewayRef: '' });
+      const bytesA46 = payBytes46();
+      const qA46 = await postAt(base46, `/api/orders/${noA46}/pay`,
+        { clientToken: tokenA46, simulate: 'success' }, cA46);
+      eq('46.3 查询无凭据记录 → 待核实（outcome pending，不报成功）',
+        { outcome: 'pending', attempt: 'processing', txns: 0, order: 'pending_payment' },
+        { outcome: qA46.body.outcome, attempt: (await attempt46(noA46)).status,
+          txns: await txns46(noA46), order: await status46(noA46) });
+      eq('46.4 原台账记录逐字节未被覆盖', true,
+        Buffer.compare(bytesA46, payBytes46()) === 0);
+      const blockedA46 = await postAt(base46, `/api/orders/${noA46}/cancel`, {}, cA46);
+      eq('46.5 待核实时不允许按未支付取消（PAYMENT_RESULT_UNKNOWN）',
+        { status: 409, code: 'PAYMENT_RESULT_UNKNOWN' },
+        { status: blockedA46.status, code: blockedA46.body.error?.code });
+      const day46Mid = await close46();
+      eq('46.6 日报：收款、退款、净收分毫未动，明细里没有这一单',
+        { received: day46Before.received.totalCents, refunds: day46Before.fullRefunds.totalCents,
+          net: day46Before.netCents, rows: 0 },
+        { received: day46Mid.received.totalCents, refunds: day46Mid.fullRefunds.totalCents,
+          net: day46Mid.netCents,
+          rows: day46Mid.received.entries.filter((e: any) => e.orderNo === noA46).length });
+
+      /* 恢复有效台账：按原尝试查回，不另发起支付 */
+      restoreRecord46(tokenA46, 'mock-pay46a');
+      const heal46 = await postAt(base46, `/api/orders/${noA46}/pay`,
+        { clientToken: tokenA46, simulate: 'success' }, cA46);
+      eq('46.7 恢复后按原尝试查回成功：订单待接单、流水 2,500',
+        { outcome: 'succeeded', order: 'pending_acceptance', txns: 1 },
+        { outcome: heal46.body.outcome, order: await status46(noA46),
+          txns: await txns46(noA46) });
+      const ledgerA46 = readPayLedger46().records[tokenA46];
+      eq('46.8 恢复没有另发起支付：受理次数仍 1、尝试的渠道扣款次数仍 1',
+        { requests: 1, calls: 1 },
+        { requests: ledgerA46.requests,
+          calls: Number((await db46.query(
+            `select gateway_calls from payment_attempts where order_no = $1`, [noA46]))[0].gateway_calls) });
+      const day46After = await close46();
+      eq('46.9 日报：恢复成功后收款 +2,500（净收 +2,500）',
+        { received: day46Before.received.totalCents + 2500,
+          net: day46Before.netCents + 2500 },
+        { received: day46After.received.totalCents, net: day46After.netCents });
+    }
+
+    /* ---- 金额不符 ---- */
+    const noB46 = await unpaidOrder46();
+    {
+      await pendingPay46(noB46, 'pay-46-B');
+      patchRecord46('pay-46-B', { amountCents: 9999 });
+      const bytesB46 = payBytes46();
+      const qB46 = await postAt(base46, `/api/orders/${noB46}/pay`,
+        { clientToken: 'pay-46-B', simulate: 'success' }, cA46);
+      eq('46.10 金额与请求不符 → 待核实：无收款、订单未推进、台账未覆盖',
+        { outcome: 'pending', txns: 0, order: 'pending_payment', same: true },
+        { outcome: qB46.body.outcome, txns: await txns46(noB46),
+          order: await status46(noB46),
+          same: Buffer.compare(bytesB46, payBytes46()) === 0 });
+    }
+
+    /* ---- 原尝试号不符 ---- */
+    const noC46 = await unpaidOrder46();
+    {
+      await pendingPay46(noC46, 'pay-46-C');
+      patchRecord46('pay-46-C', { attemptToken: 'pay-46-other' });
+      const bytesC46 = payBytes46();
+      const qC46 = await postAt(base46, `/api/orders/${noC46}/pay`,
+        { clientToken: 'pay-46-C', simulate: 'success' }, cA46);
+      eq('46.11 原尝试号不符 → 待核实：不覆盖、不记收款',
+        { outcome: 'pending', txns: 0, order: 'pending_payment', same: true },
+        { outcome: qC46.body.outcome, txns: await txns46(noC46),
+          order: await status46(noC46),
+          same: Buffer.compare(bytesC46, payBytes46()) === 0 });
+      restoreRecord46('pay-46-C', 'mock-pay46c');
+      const heal46c = await postAt(base46, `/api/orders/${noC46}/pay`,
+        { clientToken: 'pay-46-C', simulate: 'success' }, cA46);
+      eq('46.12 台账恢复后同样按原尝试查回成功',
+        { outcome: 'succeeded', txns: 1, order: 'pending_acceptance' },
+        { outcome: heal46c.body.outcome, txns: await txns46(noC46),
+          order: await status46(noC46) });
+    }
+
+    /* ---- 受理次数无效 ---- */
+    const noD46 = await unpaidOrder46();
+    {
+      await pendingPay46(noD46, 'pay-46-D');
+      patchRecord46('pay-46-D', { requests: 0 });
+      const qD46 = await postAt(base46, `/api/orders/${noD46}/pay`,
+        { clientToken: 'pay-46-D', simulate: 'success' }, cA46);
+      eq('46.13 受理次数无效（0）→ 待核实：无收款、订单未推进',
+        { outcome: 'pending', txns: 0, order: 'pending_payment' },
+        { outcome: qD46.body.outcome, txns: await txns46(noD46),
+          order: await status46(noD46) });
+    }
+
+    /* ---- 重放路径：台账里已有记录但库里没有尝试（库与台账分叉） ---- */
+    const noE46 = await unpaidOrder46();
+    {
+      /* 手工在台账里放一条「对得上但不完整」的记录：无渠道流水号、状态未知 */
+      const store = readPayLedger46();
+      store.records['pay-46-E'] = {
+        attemptToken: 'pay-46-E', orderNo: noE46, amountCents: 2500,
+        status: 'unknown', gatewayRef: '', requests: 1,
+        failureCode: null, failureMessage: null,
+        acceptedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+      };
+      fs.writeFileSync(payStore46, JSON.stringify(store, null, 2), 'utf8');
+      const bytesE46 = payBytes46();
+      const e46 = await postAt(base46, `/api/orders/${noE46}/pay`,
+        { clientToken: 'pay-46-E', simulate: 'success' }, cA46);
+      eq('46.14 重放撞上无效凭据 → 待核实：新建的尝试保持确认中、不覆盖台账',
+        { outcome: 'pending', s: 'processing', txns: 0, order: 'pending_payment', same: true },
+        { outcome: e46.body.outcome, s: (await attempt46(noE46)).status,
+          txns: await txns46(noE46), order: await status46(noE46),
+          same: Buffer.compare(bytesE46, payBytes46()) === 0 });
+      restoreRecord46('pay-46-E', 'mock-pay46e');
+      const healE46 = await postAt(base46, `/api/orders/${noE46}/pay`,
+        { clientToken: 'pay-46-E', simulate: 'success' }, cA46);
+      eq('46.15 台账恢复后重放按原记录查回成功：不另发起扣款',
+        { outcome: 'succeeded', txns: 1, order: 'pending_acceptance', requests: 1 },
+        { outcome: healE46.body.outcome, txns: await txns46(noE46),
+          order: await status46(noE46),
+          requests: readPayLedger46().records['pay-46-E'].requests });
+    }
+
+    await new Promise<void>(r => srv46.close(() => r()));
+    await db46.close();
+    fs.rmSync(tmp46, { recursive: true, force: true });
+  }
+
+  /* ================= 第四十七节 · 台账键存在但值无效：重放不得覆盖 =================
+   *
+   * #40 复验退回：扣款重放用「值的真假」判断键是否存在 —— null/false/0/空字符串
+   * 都绕过校验、被首次受理覆盖。修复后先按 hasOwnProperty 判断键，
+   * 键存在时无论值是什么都先校验；校验失败一律待核实，不新受理、不覆盖文件。
+   */
+  console.log('\n四十七、台账键存在但值无效：重放不得覆盖');
+  {
+    const tmp47 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i40-replay-'));
+    const payStore47 = path.join(tmp47, 'mock-payments.json');
+    process.env.MOCK_REFUND_STORE = path.join(tmp47, 'mock-refunds.json');
+    process.env.MOCK_PAY_STORE = payStore47;
+
+    const db47 = await openDb({ dataDir: tmp47 });
+    await migrate(db47);
+    await seed(db47);
+
+    const srv47 = createApp(db47, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    const base47 = await baseOf(srv47);
+
+    const cA47 = cookieOf(await openSession(base47, 'stu-a'));
+    const openManager47 = async (managerId: string) => {
+      const r = await fetch(base47 + '/api/manager/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ managerId })
+      });
+      const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+      const m = /dsh_mgr=([^;]+)/.exec(raw);
+      return { Cookie: `dsh_mgr=${m ? m[1] : ''}` };
+    };
+    const mgr47 = await openManager47('mgr-z1');
+    const beijingToday47 = () =>
+      new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    const close47 = async () =>
+      (await getAt(base47, `/api/manager/daily-close?date=${beijingToday47()}`, mgr47)).body.close;
+
+    const body47 = (token: string) => ({
+      siteId: 'xh', buildingId: 'xh-b7', shopId: 'xh-xiang',
+      items: [{ dishId: 'xh-xiang-beef', qty: 1 }],
+      clientToken: token,
+      expected: {
+        totalCents: 2500, subtotalCents: 2600, packingCents: 200,
+        deliveryCents: 0, discountCents: 300,
+        items: [{ dishId: 'xh-xiang-beef', unitPriceCents: 2600 }]
+      }
+    });
+    let seq47 = 0;
+    async function unpaidOrder47(): Promise<string> {
+      seq47++;
+      return (await postAt(base47, '/api/orders', body47('tok-47-' + seq47), cA47)).body.order.no;
+    }
+    const pendingPay47 = async (no: string, token: string) => {
+      await postAt(base47, `/api/orders/${no}/pay`,
+        { clientToken: token, simulate: 'pending' }, cA47);
+    };
+    const attempt47 = async (no: string) => (await db47.query(
+      `select status from payment_attempts where order_no = $1 order by id limit 1`, [no]))[0];
+    const status47 = async (no: string) =>
+      (await db47.query(`select status from orders where no = $1`, [no]))[0].status;
+    const txns47 = async (no: string) => Number((await db47.query(
+      `select count(*)::int as n from payment_transactions where order_no = $1`, [no]))[0].n);
+    const payBytes47 = () => fs.readFileSync(payStore47);
+    const readLedger47 = () => JSON.parse(fs.readFileSync(payStore47, 'utf8'));
+    const setKey47 = (token: string, value: any) => {
+      const store = readLedger47();
+      store.records[token] = value;
+      fs.writeFileSync(payStore47, JSON.stringify(store, null, 2), 'utf8');
+    };
+    const restore47 = (token: string, ref: string) => {
+      const store = readLedger47();
+      store.records[token] = {
+        attemptToken: token, orderNo: '', amountCents: 2500,
+        status: 'pending', gatewayRef: ref, requests: 1,
+        failureCode: null, failureMessage: null,
+        acceptedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+      };
+      fs.writeFileSync(payStore47, JSON.stringify(store, null, 2), 'utf8');
+    };
+    /** 断言一次「待核实」查询：结果未知、尝试确认中、无收款、订单待支付、文件未变 */
+    async function expectPending47(no: string, token: string, bytes: Buffer, name: string) {
+      const q = await postAt(base47, `/api/orders/${no}/pay`,
+        { clientToken: token, simulate: 'success' }, cA47);
+      eq(name,
+        { outcome: 'pending', attempt: 'processing', txns: 0,
+          order: 'pending_payment', same: true },
+        { outcome: q.body.outcome, attempt: (await attempt47(no)).status,
+          txns: await txns47(no), order: await status47(no),
+          same: Buffer.compare(bytes, payBytes47()) === 0 });
+    }
+    /** 断言一次「待核实」重放：库里没有尝试，扣款撞上无效键 */
+    async function expectPendingReplay47(no: string, token: string, bytes: Buffer, name: string) {
+      const r = await postAt(base47, `/api/orders/${no}/pay`,
+        { clientToken: token, simulate: 'success' }, cA47);
+      eq(name,
+        { outcome: 'pending', attempt: 'processing', txns: 0,
+          order: 'pending_payment', same: true },
+        { outcome: r.body.outcome, attempt: (await attempt47(no)).status,
+          txns: await txns47(no), order: await status47(no),
+          same: Buffer.compare(bytes, payBytes47()) === 0 });
+    }
+
+    const BAD47: Array<[string, any]> = [
+      ['null', null], ['false', false], ['0', 0], ['空字符串', '']
+    ];
+
+    /* ---- 查询路径：键存在、值是四种异常值之一（47.1–47.4） ---- */
+    let q47 = 0;
+    for (const [label, value] of BAD47) {
+      q47++;
+      const no = await unpaidOrder47();
+      const token = 'pay-47-q' + q47;
+      await pendingPay47(no, token);
+      setKey47(token, value);
+      const bytes = payBytes47();
+      await expectPending47(no, token, bytes,
+        `47.${q47} 查询撞上「键=${label}」→ 待核实且文件逐字节不变`);
+    }
+
+    /* ---- 扣款重放路径：键存在、值是四种异常值之一、库里没有尝试（47.5–47.8） ---- */
+    let r47 = 0;
+    for (const [label, value] of BAD47) {
+      r47++;
+      const no = await unpaidOrder47();
+      const token = 'pay-47-r' + r47;
+      setKey47(token, value);
+      const bytes = payBytes47();
+      await expectPendingReplay47(no, token, bytes,
+        `47.${4 + r47} 重放撞上「键=${label}」→ 待核实、不新受理、文件逐字节不变`);
+    }
+
+    /* ---- 正例：键确实不存在 → 首次受理正常成功（47.9） ---- */
+    const noG47 = await unpaidOrder47();
+    {
+      const pay47 = await postAt(base47, `/api/orders/${noG47}/pay`,
+        { clientToken: 'pay-47-g', simulate: 'success' }, cA47);
+      eq('47.9 键确实不存在：正常首付受理成功',
+        { outcome: 'succeeded', order: 'pending_acceptance', txns: 1, requests: 1 },
+        { outcome: pay47.body.outcome, order: await status47(noG47),
+          txns: await txns47(noG47),
+          requests: readLedger47().records['pay-47-g'].requests });
+    }
+
+    /* ---- 端到端：重放撞 null → 恢复 → 按原尝试查回一笔成功流水（47.10–47.14） ---- */
+    const noH47 = await unpaidOrder47();
+    {
+      const day47Before = await close47();
+      setKey47('pay-47-h', null);
+      const bytes47 = payBytes47();
+      const first47 = await postAt(base47, `/api/orders/${noH47}/pay`,
+        { clientToken: 'pay-47-h', simulate: 'success' }, cA47);
+      eq('47.10 重放撞上 null：尝试仍确认中、无成功流水、订单待支付',
+        { outcome: 'pending', attempt: 'processing', txns: 0, order: 'pending_payment' },
+        { outcome: first47.body.outcome, attempt: (await attempt47(noH47)).status,
+          txns: await txns47(noH47), order: await status47(noH47) });
+      const day47Mid = await close47();
+      eq('47.11 日报不计入：收款、退款、净收与基线一致',
+        { received: day47Before.received.totalCents, refunds: day47Before.fullRefunds.totalCents,
+          net: day47Before.netCents },
+        { received: day47Mid.received.totalCents, refunds: day47Mid.fullRefunds.totalCents,
+          net: day47Mid.netCents });
+
+      /* 恢复有效凭据（订单号对准这一单）→ 按原尝试查回 */
+      const store47 = readLedger47();
+      store47.records['pay-47-h'] = {
+        attemptToken: 'pay-47-h', orderNo: noH47, amountCents: 2500,
+        status: 'pending', gatewayRef: 'mock-pay47h', requests: 1,
+        failureCode: null, failureMessage: null,
+        acceptedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+      };
+      fs.writeFileSync(payStore47, JSON.stringify(store47, null, 2), 'utf8');
+      const heal47 = await postAt(base47, `/api/orders/${noH47}/pay`,
+        { clientToken: 'pay-47-h', simulate: 'success' }, cA47);
+      eq('47.12 恢复后按原尝试查回成功：恰好一笔 2,500 流水',
+        { outcome: 'succeeded', order: 'pending_acceptance', txns: 1, txn: 2500 },
+        { outcome: heal47.body.outcome, order: await status47(noH47),
+          txns: await txns47(noH47),
+          txn: (await db47.query(
+            `select coalesce(max(amount_cents),0)::int as a from payment_transactions
+              where order_no = $1`, [noH47]))[0].a });
+      eq('47.13 没有另发起扣款：受理次数仍 1、尝试扣款次数仍 1',
+        { requests: 1, calls: 1 },
+        { requests: readLedger47().records['pay-47-h'].requests,
+          calls: Number((await db47.query(
+            `select gateway_calls from payment_attempts where order_no = $1`, [noH47]))[0].gateway_calls) });
+      const day47After = await close47();
+      eq('47.14 日报：恢复成功后收款 +2,500（净收 +2,500）',
+        { received: day47Before.received.totalCents + 2500,
+          net: day47Before.netCents + 2500 },
+        { received: day47After.received.totalCents, net: day47After.netCents });
+    }
+
+    await new Promise<void>(r => srv47.close(() => r()));
+    await db47.close();
+    fs.rmSync(tmp47, { recursive: true, force: true });
+  }
+
   /* ---------------- 汇总 ---------------- */
   const failed = CHECKS.filter(c => !c.ok);
   console.log(`\n${CHECKS.length - failed.length}/${CHECKS.length} 通过`);
