@@ -254,6 +254,12 @@ try {
   const againJson: any = await again.json();
   eq('3.6 订单金额没被改动', orderJson.order.amounts, againJson.order.amounts);
   eq('3.7 订单状态仍是待支付', 'pending_payment', againJson.order.status);
+
+  /* #42 回归：工资单导出路由存在且默认拒绝（无站长会话 401），CSV/JSON 同 */
+  const expJson = await fetch(`http://127.0.0.1:${port3}/api/payroll/station/export?period=2026-11`);
+  eq('3.8 导出接口无会话 → 401', 401, expJson.status);
+  const expCsv = await fetch(`http://127.0.0.1:${port3}/api/payroll/station/export.csv?period=2026-11`);
+  eq('3.9 CSV 导出无会话 → 401', 401, expCsv.status);
   await stop(s4);
 
   {

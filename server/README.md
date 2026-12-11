@@ -119,8 +119,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（1034 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（454 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm test                       # 接口级集成测试（1099 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（478 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
 npm run test:concurrency       # 真并发（105 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记、拒单退款、售后部分退款与未支付取消）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
@@ -677,6 +677,31 @@ curl -b /tmp/dsh-r.txt 'http://127.0.0.1:5178/api/payroll/me?period=2027-05'
 | `PAYOUT_OVER_BALANCE` | 409 | 实付超过了待付余额 |
 | `RATE_MISSING` | 409 | 这一天 / 这个月没有生效的单价 |
 
+### 工资单导出（只读，#42）
+
+站长可以按月导出本站工资单，两个只读入口，同一份核算结果：
+
+```
+GET /api/payroll/station/export?period=YYYY-MM[&riderId=…]
+GET /api/payroll/station/export.csv?period=YYYY-MM[&riderId=…]
+```
+
+- **与页面同源**：导出文档里每个骑手的应付/实付/余额直接复用 `payrollDetail`
+  —— 打印版页面（`/payroll-export.html`）、CSV、薪酬页三处看到的数字来自同一次计算，
+  逐分一致是结构保证。兼职逐笔带订单号 / 段次 / 完成时间 / 完成当天生效单价；
+  全职一行月薪并注明任职覆盖状态与工作量；线下实付逐笔列凭证号 / 经办人 / 付款时间。
+- **CSV 形态**：UTF-8 带 BOM（Excel 直接打开不乱码）、RFC 4180 转义
+  （含逗号 / 引号 / 换行的字段加引号、内部引号翻倍）；文本字段以 `=` `+` `-` `@`
+  或制表符开头时加前缀 `'`，防止表格软件当公式执行。金额列是纯数字（分），
+  不过注入防护道 —— 负余额是合法对账值，不能被改写。CSV 不含生成时间，
+  同一份数据重复导出、重启后再导出，逐字节一致。
+- **只读**：不写任何表、不改付款与核算结果。接口导出前后库行数不变。
+- **权限**：站点只由站长会话推出（查询串带 `stationId` 也不读）；
+  `riderId` 是可选过滤，不是本站的人一律 403 `NOT_YOUR_STATION`；
+  学生 / 商家 / 骑手 / 未登录 401。CSV 与 JSON 同一道闸。
+- **折算待定**：月中入职 / 离职的月份照常导出，任职状态标 `partial`，
+  汇总区标注「折算待定」，不出账也不估算 —— 与明细口径一致。
+
 ## 商家拒单与本地模拟全额退款
 
 拒单只对**「已支付 · 待商家接单」**开放：钱已经收了，餐还没做。所以拒单必须连带一笔全额退款，
@@ -1016,8 +1041,8 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（1034 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（454 项，CDP 真点击，多浏览器上下文）
+  tests/integration.test.ts     接口级（1099 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（478 项，CDP 真点击，多浏览器上下文）
   tests/concurrency.pg.test.ts  真并发（105 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图

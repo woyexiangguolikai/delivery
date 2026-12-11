@@ -5616,6 +5616,399 @@ try {
     fs.rmSync(tmp47, { recursive: true, force: true });
   }
 
+  /* ================= 第四十八节 · 站长工资单导出（Issue #42） =================
+   *
+   * 导出必须与页面同源：JSON / CSV 里的每一个数字都来自 payrollDetail，
+   * 逐分一致是结构保证。这里重点核：
+   *   · 兼职逐笔（订单号/段次/完成时间/当天生效单价）、全职月薪 + 任职状态、
+   *     线下实付逐笔（凭证号/经办人/付款时间）、汇总应付/已付/余额逐分一致；
+   *   · CSV：BOM、RFC4180 转义（逗号/引号/换行/Unicode）、公式注入防护、
+   *     重复导出与重启后逐字节一致；
+   *   · 权限：站点只由会话推出，跨站 403，学生/商家/骑手/未登录 401；
+   *   · 导出只读：前后表行数不变。
+   * 场景：兼职计件 + 全职月薪 + 空月零单 + 跨年归期 + 历史调价 + 折算待定
+   *       + 分次线下实付。
+   */
+  console.log('\n四十八、站长工资单导出');
+  {
+    const tmp48 = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-i42-'));
+    const db48 = await openDb({ dataDir: tmp48 });
+    await migrate(db48);
+    await seed(db48);
+
+    const srv48 = createApp(db48, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    let base48 = await baseOf(srv48);
+
+    const ck48 = (name: string, cond: boolean, detail = '') => check(name, cond, detail);
+
+    const openManager48 = async (managerId: string) => {
+      const r = await fetch(base48 + '/api/manager/session', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ managerId })
+      });
+      const raw = (r.headers as any).getSetCookie?.()[0] || r.headers.get('set-cookie') || '';
+      const m = /dsh_mgr=([^;]+)/.exec(raw);
+      return { status: r.status, cookie: m ? `dsh_mgr=${m[1]}` : '' };
+    };
+
+    const MGR = cookieOf(await openManager48('mgr-z1'));       // 东门站 xh-z1
+    const MGRZ2 = cookieOf(await openManager48('mgr-z2'));     // 南门站 xh-z2
+    const stuC48 = cookieOf(await openSession(base48, 'stu-a'));
+    const mC48 = cookieOf(await openMerchant(base48, 'staff-xiang-1'));
+    const rA48 = cookieOf(await openRider(base48, 'rider-a'));
+    const rB48 = cookieOf(await openRider(base48, 'rider-b'));
+    const rE48 = cookieOf(await openRider(base48, 'rider-e'));
+
+    /* 折算待定样本：11 月 20 日入职的全职 —— 11 月 partial、12 月起 covered */
+    await db48.query(
+      `insert into riders (id, name, employment, station_id, active, hired_on)
+       values ('rider-f', '小付', 'full_time', 'xh-z1', true, '2026-11-20')`);
+
+    /* 历史调价：12-15 起一段 2.5 元。11 月的账不许被它动。 */
+    await db48.query(
+      `insert into pay_rates (id, kind, amount_cents, effective_from, note)
+       values ('rate-seg1-2026b', 'seg1', 250, '2026-12-15', '验收：调价从 12-15 起')`);
+
+    const pay48 = (no: string, token: string) =>
+      postAt(base48, `/api/orders/${no}/pay`, { clientToken: token }, stuC48);
+    const board48 = (cookie: any) => getAt(base48, '/api/rider/board', cookie);
+    const move48 = (id: number, action: string, cookie: any, body: any = {}) =>
+      postAt(base48, `/api/rider/tasks/${id}/${action}`, body, cookie);
+    const shift48 = (orderNo: string, segment: 1 | 2, at: string) =>
+      postAt(base48, '/api/demo/payroll/shift-completion', { orderNo, segment, at });
+    const payout48 = (body: any, cookie: any = MGR) =>
+      postAt(base48, '/api/payroll/payouts', body, cookie);
+
+    const exportOf = async (period: string, cookie: any = MGR, extra = '') =>
+      getAt(base48, `/api/payroll/station/export?period=${period}${extra}`, cookie);
+    const csvOf = async (period: string, cookie: any = MGR, extra = '') => {
+      const r = await fetch(base48 + `/api/payroll/station/export.csv?period=${period}${extra}`,
+        { headers: cookie });
+      return { status: r.status, text: await r.text(), headers: r.headers };
+    };
+
+    async function readyOrder48(tag: string): Promise<string> {
+      const made = await postAt(base48, '/api/orders', orderBody('tok-48-' + tag), stuC48);
+      const no = made.body.order.no;
+      await pay48(no, 'pay-48-' + tag);
+      await postAt(base48, `/api/merchant/orders/${no}/accept`, {}, mC48);
+      await postAt(base48, `/api/merchant/orders/${no}/serve`, {}, mC48);
+      return no;
+    }
+    const taskFor48 = async (no: string, cookie: any) =>
+      (await board48(cookie)).body.open.find((t: any) => t.order.no === no);
+    async function relay48(no: string, first: any, second: any) {
+      const t1 = await taskFor48(no, first);
+      for (const act of ['claim', 'pickup']) await move48(t1.id, act, first);
+      await move48(t1.id, 'arrive', first, { stationId: 'xh-z1' });
+      const t2 = await taskFor48(no, second);
+      for (const act of ['claim', 'pickup', 'deliver']) await move48(t2.id, act, second);
+    }
+    async function direct48(no: string, who: any) {
+      const t = await taskFor48(no, who);
+      for (const act of ['claim', 'pickup', 'deliver']) await move48(t.id, act, who);
+    }
+
+    /* ---- 造数据：11 月三笔、跨年一笔 ---- */
+    const NO48_1 = await readyOrder48('p1');
+    await relay48(NO48_1, rA48, rB48);        // A 一段 2 元 · B 二段（只计工作量）
+    const NO48_2 = await readyOrder48('p2');
+    await relay48(NO48_2, rB48, rA48);        // B 一段 · A 二段 3 元
+    const NO48_3 = await readyOrder48('p3');
+    await direct48(NO48_3, rE48);             // 小林直送 4 元
+    const NO48_4 = await readyOrder48('ny');
+    await relay48(NO48_4, rA48, rE48);        // A 一段 12-31（新单价 2.5）· 小林二段 1-1
+    await shift48(NO48_1, 1, '2026-11-10T18:00:00+08:00');
+    await shift48(NO48_1, 2, '2026-11-10T19:00:00+08:00');
+    await shift48(NO48_2, 1, '2026-11-11T18:00:00+08:00');
+    await shift48(NO48_2, 2, '2026-11-11T19:00:00+08:00');
+    await shift48(NO48_3, 1, '2026-11-12T12:00:00+08:00');
+    await shift48(NO48_4, 1, '2026-12-31T22:30:00+08:00');
+    await shift48(NO48_4, 2, '2027-01-01T00:30:00+08:00');
+
+    /* 分次线下实付；凭证号与备注故意带公式前缀 / 逗号 / 引号 / 换行 / Unicode */
+    await payout48({ riderId: 'rider-a', period: '2026-11', amountCents: 100,
+      voucherNo: '=SUM(A1:A2)' });
+    await payout48({ riderId: 'rider-a', period: '2026-11', amountCents: 200,
+      voucherNo: 'PV-48-002', note: '备注，含"引号"与\n换行🌟' });
+    await payout48({ riderId: 'rider-e', period: '2026-11', amountCents: 100,
+      voucherNo: '+cmd|"/C calc"!A0', note: '@提醒，星期五' });
+    await payout48({ riderId: 'rider-b', period: '2026-11', amountCents: 200000,
+      voucherNo: 'PV-48-101' });
+    await payout48({ riderId: 'rider-b', period: '2026-11', amountCents: 250000,
+      voucherNo: 'PV-48-102' });
+
+    const nov = '2026-11';
+    const E11 = (await exportOf(nov)).body.export;
+    const E12 = (await exportOf('2026-12')).body.export;
+    const E01 = (await exportOf('2027-01')).body.export;
+    const E09 = (await exportOf('2026-09')).body.export;
+
+    /* ---- A. 导出文档结构：站点只由会话推出 ---- */
+    eq('48.1 导出站点来自站长会话（查询参数塞不进别的站）', 'xh-z1', E11.station.id);
+    eq('48.2 导出只含本站在册骑手（兼职在前，再按编号）',
+      ['rider-a', 'rider-e', 'rider-b', 'rider-f'],
+      E11.riders.map((d: any) => d.rider.id));
+    eq('48.3 期间原样带回', nov, E11.period);
+    ck48('48.4 生成时间可读', !isNaN(Date.parse(E11.generatedAt)));
+
+    /* riderId 过滤：只导一个人 */
+    const E11a = (await exportOf(nov, MGR, '&riderId=rider-a')).body.export;
+    eq('48.5 riderId 过滤后只含这个人', ['rider-a'], E11a.riders.map((d: any) => d.rider.id));
+    eq('48.6 过滤后合计就是这一个人的合计',
+      { payable: 500, paid: 300, balance: 200 },
+      { payable: E11a.totals.payableCents, paid: E11a.totals.paidCents, balance: E11a.totals.balanceCents });
+
+    /* ---- B. 兼职逐笔应付：订单号 / 段次 / 完成时间 / 完成当天生效单价 ---- */
+    const a11 = E11.riders.find((d: any) => d.rider.id === 'rider-a');
+    eq('48.7 兼职 A 十一月两笔计件，逐笔带订单与段次',
+      [
+        { no: NO48_1, seg: 1, unit: 200, amount: 200 },
+        { no: NO48_2, seg: 2, unit: 300, amount: 300 }
+      ],
+      a11.lines.map((l: any) => ({
+        no: l.orderNo, seg: l.segment, unit: l.unitCents, amount: l.amountCents
+      })));
+    ck48('48.8 完成时间都是北京时间 11 月落点',
+      a11.lines.every((l: any) => /^2026-11/.test(l.completedAt)));
+    ck48('48.9 每笔都带单价版本与生效日（能回溯）',
+      a11.lines.every((l: any) => l.rateId === 'rate-seg1-2026' || l.rateId === 'rate-seg2-2026'));
+
+    /* 历史调价：11 月仍是 2 元，12-31 完成的那段用 12-15 生效的 2.5 元 */
+    const a12 = E12.riders.find((d: any) => d.rider.id === 'rider-a');
+    eq('48.10 历史调价不改动过去的月份：11 月每行单价不变',
+      [200, 300], a11.lines.map((l: any) => l.unitCents));
+    eq('48.11 十二月 31 日完成的一段用新单价 2.5 元',
+      { unit: 250, rate: 'rate-seg1-2026b', no: NO48_4 },
+      { unit: a12.lines[0].unitCents, rate: a12.lines[0].rateId, no: a12.lines[0].orderNo });
+
+    /* 跨年：同一段不落到两个月 */
+    const e01 = E01.riders.find((d: any) => d.rider.id === 'rider-e');
+    eq('48.12 跨年归期：二段落 1 月 1 日（北京时间）',
+      { no: NO48_4, seg: 2, amount: 300 },
+      { no: e01.lines[0].orderNo, seg: e01.lines[0].segment, amount: e01.lines[0].amountCents });
+    eq('48.13 12 月导出里没有这笔二段', [],
+      E12.riders.find((d: any) => d.rider.id === 'rider-e').lines);
+
+    /* ---- C. 全职：固定月薪 + 任职覆盖状态 + 工作量 ---- */
+    const b11 = E11.riders.find((d: any) => d.rider.id === 'rider-b');
+    eq('48.14 全职 B 一笔月薪 4,500 元、无订单号',
+      { n: 1, kind: 'monthly', amount: 450000, no: null },
+      { n: b11.lines.length, kind: b11.lines[0].kind, amount: b11.lines[0].amountCents,
+        no: b11.lines[0].orderNo });
+    eq('48.15 任职覆盖状态是整月在职', 'covered', b11.employment.monthStatus);
+    eq('48.16 月薪之外的工作量：一段 1、二段 1、直送 0',
+      { s1: 1, s2: 1, d: 0 },
+      { s1: b11.workload.seg1, s2: b11.workload.seg2, d: b11.workload.direct });
+
+    /* 零单全职：整月在职、一单没跑 → 照样月薪 */
+    const b09 = E09.riders.find((d: any) => d.rider.id === 'rider-b');
+    eq('48.17 零单全职九月照样月薪 4,500',
+      { status: 'covered', lines: 1, payable: 450000, work: 0 },
+      { status: b09.employment.monthStatus, lines: b09.lines.length,
+        payable: b09.payableCents,
+        work: b09.workload.seg1 + b09.workload.seg2 + b09.workload.direct });
+
+    /* 兼职零单与不在职 */
+    const a09 = E09.riders.find((d: any) => d.rider.id === 'rider-a');
+    const f09 = E09.riders.find((d: any) => d.rider.id === 'rider-f');
+    eq('48.18 兼职零单：没有应付行、应付 0',
+      { lines: 0, payable: 0 }, { lines: a09.lines.length, payable: a09.payableCents });
+    eq('48.19 入职前的月份不出月薪', 'outside', f09.employment.monthStatus);
+
+    /* 折算待定 */
+    const f11 = E11.riders.find((d: any) => d.rider.id === 'rider-f');
+    eq('48.20 月中入职：partial、折算待定、不出月薪、覆盖 11/30 天',
+      { status: 'partial', pending: true, lines: 0, covered: 11, monthDays: 30 },
+      { status: f11.employment.monthStatus, pending: f11.employment.prorationPending,
+        lines: f11.lines.length,
+        covered: f11.employment.coveredDays, monthDays: f11.employment.monthDays });
+
+    /* ---- D. 线下实付逐笔：凭证号 / 经办人 / 付款时间 ---- */
+    const aPay = a11.payouts;
+    eq('48.21 分次实付逐笔在案（2 笔、合计 300 分）',
+      { n: 2, paid: 300 }, { n: aPay.length, paid: a11.paidCents });
+    ck48('48.22 每笔实付都带凭证号、经办人与可读付款时间',
+      aPay.every((p: any) => p.voucherNo && p.handlerId === 'mgr-z1' && !isNaN(Date.parse(p.paidAt))));
+    const bPay = b11.payouts;
+    eq('48.23 全职工资分两次结清：两笔凭证、余额 0',
+      { n: 2, paid: 450000, balance: 0 },
+      { n: bPay.length, paid: b11.paidCents, balance: b11.balanceCents });
+
+    /* ---- E. 汇总逐分一致 ---- */
+    eq('48.24 导出合计 = 逐人应付之和（逐分）',
+      E11.riders.reduce((x: number, d: any) => x + d.payableCents, 0), E11.totals.payableCents);
+    eq('48.25 导出合计 = 逐人已付之和（逐分）',
+      E11.riders.reduce((x: number, d: any) => x + d.paidCents, 0), E11.totals.paidCents);
+    eq('48.26 导出合计 = 逐人余额之和（逐分）',
+      E11.riders.reduce((x: number, d: any) => x + d.balanceCents, 0), E11.totals.balanceCents);
+    eq('48.27 每人余额 = 应付 − 已付（逐人逐分）', true,
+      E11.riders.every((d: any) => d.balanceCents === d.payableCents - d.paidCents));
+    eq('48.28 十一月合计口径', { payable: 450900, paid: 450400, balance: 500 },
+      { payable: E11.totals.payableCents, paid: E11.totals.paidCents,
+        balance: E11.totals.balanceCents });
+
+    /* ---- F. CSV：结构、金额逐分一致、转义与注入防护 ---- */
+    function parseCsv(text: string): string[][] {
+      const t = text.replace(/^\uFEFF/, '');
+      const rows: string[][] = [];
+      let row: string[] = [], cell = '', q = false;
+      for (let i = 0; i < t.length; i++) {
+        const c = t[i];
+        if (q) {
+          if (c === '"') {
+            if (t[i + 1] === '"') { cell += '"'; i++; } else q = false;
+          } else cell += c;
+        } else if (c === '"') q = true;
+        else if (c === ',') { row.push(cell); cell = ''; }
+        else if (c === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
+        else if (c === '\r') { /* CRLF 的 CR 由 LF 统一收行 */ }
+        else cell += c;
+      }
+      if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+      return rows;
+    }
+
+    const CSV11 = await csvOf(nov);
+    eq('48.29 CSV 下载 200', 200, CSV11.status);
+    ck48('48.30 Content-Type 是 UTF-8 的 text/csv',
+      /text\/csv/i.test(String(CSV11.headers.get('content-type'))) &&
+      /utf-8/i.test(String(CSV11.headers.get('content-type'))));
+    ck48('48.31 Content-Disposition 附件下载',
+      /attachment/i.test(String(CSV11.headers.get('content-disposition'))) &&
+      /payroll-xh-z1-2026-11\.csv/.test(String(CSV11.headers.get('content-disposition'))));
+    /* res.text() 按 fetch 规则会剥掉 BOM，所以用原始字节验证 BOM（EF BB BF） */
+    const raw11 = await (await fetch(base48 + '/api/payroll/station/export.csv?period=' + nov,
+      { headers: MGR })).arrayBuffer();
+    eq('48.32 UTF-8 BOM 开头（EF BB BF）', 'efbbbf',
+      Array.from(new Uint8Array(raw11).slice(0, 3))
+        .map(b => b.toString(16).padStart(2, '0')).join(''));
+
+    const rows11 = parseCsv(CSV11.text);
+    const idx = (title: string) => rows11.findIndex(r => r[0] === '## ' + title);
+    const payIdx = idx('一、应付明细');
+    const payHead = rows11[payIdx + 1];
+    const sumIdx = idx('三、逐人汇总');
+    const totIdx = idx('四、合计');
+    ck48('48.33 四个分区都在',
+      payIdx > 0 && idx('二、线下实付明细') > payIdx && sumIdx > idx('二、线下实付明细') && totIdx > sumIdx);
+
+    /* 应付明细行与 JSON 逐分对账：骑手+订单+段次 → 金额 */
+    const csvPay = new Map<string, { unit: number; amount: number; completed: string }>();
+    for (let i = payIdx + 2; i < rows11.length; i++) {
+      const r = rows11[i];
+      if (r[0].startsWith('##') || r[0] === '') break;
+      csvPay.set(`${r[0]}|${r[6]}|${r[7]}`,
+        { unit: Number(r[11]), amount: Number(r[12]), completed: r[9] });
+    }
+    const aLines = a11.lines;
+    eq('48.34 CSV 应付行与 JSON 逐笔逐分一致（单价）',
+      aLines.map((l: any) => l.unitCents),
+      aLines.map((l: any) => csvPay.get(`${'rider-a'}|${l.orderNo}|${String(l.segment)}`)?.unit));
+    eq('48.35 CSV 应付行与 JSON 逐笔逐分一致（金额）',
+      aLines.map((l: any) => l.amountCents),
+      aLines.map((l: any) => csvPay.get(`${'rider-a'}|${l.orderNo}|${String(l.segment)}`)?.amount));
+    ck48('48.36 完成时间是北京时间（无 Z/毫秒）',
+      aLines.every((l: any) =>
+        /^2026-1[01]-\d{2} \d{2}:\d{2}$/.test(csvPay.get(`rider-a|${l.orderNo}|${l.segment}`)?.completed || '')));
+    const bCsv = rows11.find(r => r[0] === 'rider-b' && r[8] === '全职月薪')!;
+    eq('48.37 全职月薪行：CSV 写「按月计发」，金额 450000 分',
+      { unit: 450000, amount: 450000, completed: '按月计发', no: '（固定月薪）' },
+      { unit: Number(bCsv[11]), amount: Number(bCsv[12]),
+        completed: bCsv[9], no: bCsv[6] });
+
+    /* 汇总区逐人逐分 */
+    const sumRows = rows11.slice(sumIdx + 2).filter(r => /^rider-/.test(r[0]));
+    eq('48.38 汇总区每人应付与 JSON 逐分一致',
+      E11.riders.map((d: any) => d.payableCents),
+      sumRows.map(r => Number(r[10])));
+    eq('48.39 汇总区每人已付与 JSON 逐分一致',
+      E11.riders.map((d: any) => d.paidCents),
+      sumRows.map(r => Number(r[11])));
+    eq('48.40 汇总区每人余额与 JSON 逐分一致',
+      E11.riders.map((d: any) => d.balanceCents),
+      sumRows.map(r => Number(r[12])));
+    eq('48.41 合计行三项与 JSON 逐分一致',
+      [E11.totals.payableCents, E11.totals.paidCents, E11.totals.balanceCents],
+      rows11[totIdx + 1].slice(3).map(Number));
+
+    /* 转义与公式注入 */
+    eq('48.42 折算待定在汇总区标注为「是」', '是（折算规则未定，本月不出基本工资）',
+      sumRows.find(r => r[0] === 'rider-f')![4]);
+    ck48('48.43 公式注入防护：= 开头的凭证号被加前缀（不再是裸公式）',
+      CSV11.text.includes("'=SUM(A1:A2)") && !CSV11.text.includes(',=SUM(A1:A2)'));
+    const payoutSeg = rows11.slice(idx('二、线下实付明细') + 2, sumIdx);
+    const injRow = payoutSeg.find(r => r[3] === "'=SUM(A1:A2)");
+    ck48('48.44 = 凭证号在解析后仍可辨认（带前缀原样保留）', !!injRow, CSV11.text.slice(0, 400));
+    const plusRow = payoutSeg.find(r => r[3] === "'+cmd|\"/C calc\"!A0");
+    ck48('48.45 + 开头的凭证号同样加前缀，引号翻倍转义后完整还原', !!plusRow);
+    const noteRow = payoutSeg.find(r => r[3] === 'PV-48-002');
+    eq('48.46 逗号/引号/换行/Unicode 备注完整往返',
+      '备注，含"引号"与\n换行🌟', noteRow ? noteRow[7] : '');
+    const atRow = payoutSeg.find(r => r[3] === "'+cmd|\"/C calc\"!A0");
+    eq('48.47 @ 开头的备注也加前缀', "'@提醒，星期五", atRow ? atRow[7] : '');
+    eq('48.48 中文字段无乱码（骑手姓名完整）',
+      ['阿青', '小林', '老周', '小付'], sumRows.map(r => r[1]));
+    eq('48.49 金额列是纯数字（没有前缀污染）', true,
+      sumRows.every(r => /^\d+$/.test(r[10]) && /^\d+$/.test(r[11]) && /^\d+$/.test(r[12])));
+
+    /* ---- G. 只读与可重复：导出不写库、重复导出字节一致 ---- */
+    const counts = async (d: any) => {
+      const q = async (sql: string) => Number((await d.query(sql))[0].c);
+      return {
+        payouts: await q(`select count(*)::int c from payroll_payouts`),
+        tasks: await q(`select count(*)::int c from delivery_tasks`),
+        rates: await q(`select count(*)::int c from pay_rates`),
+        orders: await q(`select count(*)::int c from orders`)
+      };
+    };
+    const before48 = await counts(db48);
+    const csv11Again = await csvOf(nov);
+    eq('48.50 同一条件重复导出逐字节一致', CSV11.text, csv11Again.text);
+    const E11again = (await exportOf(nov)).body.export;
+    const { generatedAt: _g, ...biz11 } = E11 as any;
+    const { generatedAt: _g2, ...biz11again } = E11again as any;
+    eq('48.51 重复导出的业务内容一致（生成时间除外）', biz11, biz11again);
+    eq('48.52 导出前后数据库行数不变（只读）', before48, await counts(db48));
+
+    /* ---- H. 权限：跨站 403、其他身份 401 ---- */
+    eq('48.53 别的站长导出本站骑手 → 403',
+      403, (await exportOf(nov, MGRZ2, '&riderId=rider-a')).status);
+    eq('48.54 错误码 NOT_YOUR_STATION', 'NOT_YOUR_STATION',
+      (await exportOf(nov, MGRZ2, '&riderId=rider-a')).body.error.code);
+    eq('48.55 CSV 同样 403', 403, (await csvOf(nov, MGRZ2, '&riderId=rider-a')).status);
+    eq('48.56 查询参数里的 stationId 被无视（站点只由会话推出）',
+      'xh-z1', (await exportOf(nov, MGR, '&stationId=xh-z2&siteId=yg')).body.export.station.id);
+    eq('48.57 骑手会话导出 → 401', 401, (await exportOf(nov, rA48)).status);
+    eq('48.58 学生会话导出 → 401', 401, (await exportOf(nov, stuC48)).status);
+    eq('48.59 商家会话导出 → 401', 401, (await exportOf(nov, mC48)).status);
+    eq('48.60 CSV 无会话 → 401', 401, (await csvOf(nov, {})).status);
+    eq('48.61 riderId 不存在 → 404',
+      404, (await exportOf(nov, MGR, '&riderId=nope')).status);
+    eq('48.62 期间格式不对 → 400', 'BAD_PERIOD',
+      (await exportOf('2026-13')).body.error.code);
+
+    /* ---- I. 重启后导出内容不变 ---- */
+    await new Promise<void>(r => srv48.close(() => r()));
+    await db48.close();
+    const db48b = await openDb({ dataDir: tmp48 });
+    const srv48b = createApp(db48b, { demoEnabled: true, isProd: false, serveStatic: false }).listen(0, '127.0.0.1');
+    base48 = await baseOf(srv48b);
+    /* 新进程新会话：重新登录站长（数据都在库里，会话表也是持久的，
+       但 cookie 指向旧连接池的会话表 —— 同一库，旧会话仍有效） */
+    const afterCsv = await csvOf(nov, MGR);
+    eq('48.63 重启后 CSV 逐字节一致', CSV11.text, afterCsv.text);
+    const afterExport = (await exportOf(nov)).body.export;
+    const { generatedAt: _g3, ...bizAfter } = afterExport as any;
+    eq('48.64 重启后业务内容一致（应付/实付/凭证/工作量）', biz11, bizAfter);
+    const afterCounts = await counts(db48b);
+    eq('48.65 重启 + 导出后数据库行数仍不变', before48, afterCounts);
+
+    await new Promise<void>(r => srv48b.close(() => r()));
+    await db48b.close();
+    fs.rmSync(tmp48, { recursive: true, force: true });
+  }
+
   /* ---------------- 汇总 ---------------- */
   const failed = CHECKS.filter(c => !c.ok);
   console.log(`\n${CHECKS.length - failed.length}/${CHECKS.length} 通过`);
