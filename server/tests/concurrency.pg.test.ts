@@ -1054,6 +1054,96 @@ try {
       sumO.txns <= 1 && sumO.refunds <= 1 && cgO.charge <= 1,
       JSON.stringify({ charge: cgO.charge, ...sumO, status: rowO.status }));
   }
+  /* ================= 第七组：工资单导出与付款交错（Issue #42 快照一致性） =================
+   *
+   * 导出跑在 repeatable read 只读事务里；真实 PG 上付款与导出并发时，
+   * 每一次导出必须是同一时间点的自洽快照，不能把不同时刻的数据拼在一起。
+   */
+  console.log('\n第七组：工资单导出与付款交错（导出快照一致性）');
+  {
+    const PPERIOD = '2027-08';
+    const MGRH = { Cookie: 'dsh_mgr=' + mSidA };
+
+    const expReq = () => request('GET',
+      `/api/payroll/station/export?period=${PPERIOD}`, MGRH);
+    const payoutReq = (voucher: string) => request('POST', '/api/payroll/payouts', {
+      Cookie: 'dsh_mgr=' + mSidA
+    }, { riderId: 'rider-b', period: PPERIOD, amountCents: 50, voucherNo: voucher });
+
+    const selfOk = (doc: any) => {
+      const sums = doc.riders.reduce((a: any, r: any) => ({
+        payable: a.payable + r.payableCents,
+        paid: a.paid + r.paidCents,
+        balance: a.balance + r.balanceCents
+      }), { payable: 0, paid: 0, balance: 0 });
+      return doc.totals.payableCents === sums.payable &&
+        doc.totals.paidCents === sums.paid &&
+        doc.totals.balanceCents === sums.balance &&
+        doc.riders.every((r: any) =>
+          r.balanceCents === r.payableCents - r.paidCents &&
+          r.paidCents === r.payouts.reduce((x: number, p: any) => x + p.amountCents, 0));
+    };
+
+    eq('P0 八月全职月薪 450,000（整月在职零单）', 450000,
+      (await expReq()).body.export.riders.find((r: any) => r.rider.id === 'rider-b').payableCents);
+
+    /* 5 轮：付款与导出真并发。每次导出自洽，且已付等于它自己实付列表之和 */
+    let allSelf = true;
+    const seen: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const [payR, expR] = await Promise.all([
+        payoutReq('PG-P-' + i), expReq()
+      ]);
+      const doc = expR.body.export;
+      const b = doc.riders.find((r: any) => r.rider.id === 'rider-b');
+      const ok = payR.status === 201 && expR.status === 200 && selfOk(doc) &&
+        b.paidCents === b.payouts.reduce((x: number, p: any) => x + p.amountCents, 0);
+      if (!ok) allSelf = false;
+      seen.push(b.paidCents);
+    }
+    check('P1 并发 5 轮：每次导出的合计/逐人/实付列表自洽', allSelf, JSON.stringify(seen));
+    check('P2 导出看到的已付单调不减（快照不回退）',
+      seen.every((v, i) => i === 0 || v >= seen[i - 1]), JSON.stringify(seen));
+    const finalDoc = (await expReq()).body.export;
+    /* 第三组已在 2027-08 登记过一笔 300,000（PG-C-*），这里叠加本组五笔 50 分 */
+    eq('P3 五笔全部入账：已付 300,250、余额 149,750',
+      { paid: 300250, balance: 149750 },
+      { paid: finalDoc.riders.find((r: any) => r.rider.id === 'rider-b').paidCents,
+        balance: finalDoc.riders.find((r: any) => r.rider.id === 'rider-b').balanceCents });
+
+    /* 快照核对：CSV 带当前指纹 → 200 且正文含快照行；旧指纹 → 409 EXPORT_STALE */
+    const csvOk = await request('GET',
+      `/api/payroll/station/export.csv?period=${PPERIOD}&snapshot=${finalDoc.snapshot}`, MGRH);
+    check('P4 CSV 带当前快照 → 200 且含快照行',
+      csvOk.status === 200 && String(csvOk.body).includes('导出快照,' + finalDoc.snapshot),
+      'status ' + csvOk.status);
+    await payoutReq('PG-P-late');
+    const csvStale = await request('GET',
+      `/api/payroll/station/export.csv?period=${PPERIOD}&snapshot=${finalDoc.snapshot}`, MGRH);
+    eq('P5 新付款后旧快照 CSV → 409 EXPORT_STALE',
+      { status: 409, code: 'EXPORT_STALE' },
+      { status: csvStale.status, code: csvStale.body?.error?.code });
+    eq('P6 CSV 不带快照参数照常下载', 200,
+      (await request('GET', `/api/payroll/station/export.csv?period=${PPERIOD}`, MGRH)).status);
+
+    /* 停用骑手：不得从导出消失（真 PG 上再验一次；该库 rider-e 无历史数据，
+       断言「仍在 + 自洽 + active 标记」而不是具体金额） */
+    await dbMain.query(`update riders set active = false where id = 'rider-e'`);
+    const afterDeact = (await expReq()).body.export;
+    const e = afterDeact.riders.find((r: any) => r.rider.id === 'rider-e');
+    check('P7 停用骑手仍在整站导出，三项自洽并带 active=false',
+      !!e && e.rider.active === false &&
+      e.balanceCents === e.payableCents - e.paidCents,
+      JSON.stringify(e && { p: e.payableCents, pd: e.paidCents,
+        b: e.balanceCents, a: e.rider.active }));
+    const eOnly = await request('GET',
+      `/api/payroll/station/export?period=${PPERIOD}&riderId=rider-e`, MGRH);
+    check('P8 指定骑手导出停用者：1 人、自洽',
+      eOnly.status === 200 && eOnly.body.export.riders.length === 1 &&
+      eOnly.body.export.riders[0].rider.id === 'rider-e' &&
+      eOnly.body.export.totals.payableCents === eOnly.body.export.riders[0].payableCents,
+      JSON.stringify(eOnly.body.export?.totals));
+  }
 } catch (e: any) {
   check('致命错误', false, e && e.stack || String(e));
 } finally {

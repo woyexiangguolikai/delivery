@@ -204,6 +204,16 @@
       '</div>';
   }
 
+  /* 导出入口（#42）：打印版页面 + CSV 下载，都是只读导出 */
+  function exportHTML() {
+    if (!S.station) return '';
+    var q = '?period=' + encodeURIComponent(S.period || '');
+    return '<div class="pr-export" id="pay-export">' +
+      '<a class="btn btn--ghost" id="pay-export-print" href="/payroll-export.html' + q + '">打印版工资单</a>' +
+      '<a class="btn btn--ghost" id="pay-export-csv" href="/api/payroll/station/export.csv' + q + '" download>下载 CSV</a>' +
+      '</div>';
+  }
+
   function stationHTML() {
     var st = S.station;
     if (!st) return '';
@@ -211,6 +221,7 @@
         ' data-manager="' + esc(st.manager.id) + '">' +
       '<h2>' + esc(st.station.name) + '<span>' + esc(st.manager.name) + '</span></h2>' +
       '<div class="sub">' + esc(st.station.siteName) + ' · 只含本站骑手</div></div>' +
+      exportHTML() +
       totalsHTML({
         payableCents: st.totals.payableCents, paidCents: st.totals.paidCents,
         balanceCents: st.totals.balanceCents
@@ -220,6 +231,7 @@
         return '<button class="pr-rider' + (on ? ' on' : '') + '" id="pay-rider-' + esc(r.rider.id) + '"' +
           ' data-rider="' + esc(r.rider.id) + '" onclick="openRider(\'' + esc(r.rider.id) + '\')">' +
           '<span class="nm">' + esc(r.rider.name) + '<i>' + EMP[r.rider.employment] + '</i>' +
+            (!r.rider.active ? '<i class="warn">已停用</i>' : '') +
             (r.employment && r.employment.prorationPending ? '<i class="warn">折算未定</i>' : '') + '</span>' +
           '<span class="amt"><b>' + money(r.payableCents) + '</b>' +
             '<em class="' + (r.balanceCents > 0 ? 'due' : 'clear') + '">待付 ' + money(r.balanceCents) + '</em></span>' +

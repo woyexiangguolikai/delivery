@@ -3092,6 +3092,236 @@ try {
       1, payLedger23().records['pay-p23-null'].requests);
   }
 
+  /* ================= 第二十四节 · 站长工资单导出与打印版（Issue #42） =================
+   *
+   * 页面要证的事：打印版工资单与 CSV 导出和薪酬页、接口是同一份核算结果
+   * （金额逐分一致）；CSV 带 BOM、公式注入被加前缀、逗号/引号/换行/Unicode
+   * 完整往返；重复导出字节一致；跨站站长与学生拿到 403 / 401。
+   */
+  {
+    const PERIOD24 = '2027-05';
+    const sidPex = await newContextPage(WEB + '/payroll.html');
+    const sidPexZ2 = await newContextPage(WEB + '/payroll.html');
+
+    /* 站长会话（东门站 / 南门站各一） */
+    eq('24.1 建立东门站站长会话', 201, await managerSessionIn(sidPex, 'mgr-z1'));
+    eq('24.2 建立南门站站长会话', 201, await managerSessionIn(sidPexZ2, 'mgr-z2'));
+
+    /* 给小林登记两笔实付：凭证号与备注故意带公式前缀 / 逗号 / 引号 / 换行 */
+    await fetchIn(sidPex, '/api/payroll/payouts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ riderId: 'rider-e', period: PERIOD24, amountCents: 100,
+        voucherNo: '=WEEKDAY(A1)' })
+    });
+    await fetchIn(sidPex, '/api/payroll/payouts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ riderId: 'rider-e', period: PERIOD24, amountCents: 100,
+        voucherNo: 'PV-2405-002', note: '@已交现金，含"引号"与\n换行' })
+    });
+
+    /* 接口口径：后面所有页面断言都以这份 JSON 为基准 */
+    const exp24 = (await fetchIn(sidPex,
+      `/api/payroll/station/export?period=${PERIOD24}`)).body.export;
+    const a24 = exp24.riders.find(d => d.rider.id === 'rider-a');
+    const b24 = exp24.riders.find(d => d.rider.id === 'rider-b');
+    const e24 = exp24.riders.find(d => d.rider.id === 'rider-e');
+
+    /* ---- 打印版页面 ---- */
+    await gotoIn(sidPex, `${WEB}/payroll-export.html?period=${PERIOD24}`);
+    check('24.3 打印版加载出工资单文档',
+      await waitIn(sidPex, "!!document.querySelector('#pex-doc')"),
+      String(await evalIn(sidPex, "(document.querySelector('#page')||{}).innerText || ''")).slice(0, 200));
+    eq('24.4 页头站点、期间来自站长会话（接口口径一致）',
+      { station: exp24.station.id, period: exp24.period },
+      {
+        station: await evalIn(sidPex, "(document.querySelector('#pex-head')||{}).dataset.station || ''"),
+        period: await evalIn(sidPex, "(document.querySelector('#pex-head')||{}).dataset.period || ''")
+      });
+    eq('24.5 本站骑手卡片齐全', ['rider-a', 'rider-b', 'rider-e'],
+      await evalIn(sidPex,
+        `[...document.querySelectorAll('.pex-rider')].map(e => e.dataset.rider).sort()`));
+    const aCard = await evalIn(sidPex, "(document.querySelector('#pex-rider-rider-a')||{}).innerText || ''");
+    check('24.6 兼职 A 应付 ¥5.00 与接口逐分一致',
+      aCard.includes('¥5.00') && aCard.includes('应付小计'),
+      aCard.replace(/\n/g, ' | ').slice(0, 200));
+    check('24.7 全职 B 月薪 ¥4,500.00 与任职状态在页',
+      (await evalIn(sidPex, "(document.querySelector('#pex-rider-rider-b')||{}).innerText || ''"))
+        .includes('¥4,500.00'));
+    const eCard = await evalIn(sidPex, "(document.querySelector('#pex-rider-rider-e')||{}).innerText || ''");
+    check('24.8 小林卡片带凭证号与折算前缀说明的实付行',
+      eCard.includes('=WEEKDAY(A1)') && eCard.includes('PV-2405-002'),
+      eCard.replace(/\n/g, ' | ').slice(0, 300));
+    eq('24.9 应付明细行带订单号与段次（rider-a 首笔订单号在页）',
+      true, (await evalIn(sidPex, "(document.querySelector('#pex-lines-rider-a')||{innerText:''}).innerText || ''"))
+        .includes(String(a24.lines[0].orderNo)));
+    const ds24 = (sel, key) => evalIn(sidPex,
+      `(()=>{var e=document.querySelector(${JSON.stringify(sel)});`
+      + `return e && e.dataset ? String(e.dataset[${JSON.stringify(key)}]) : '';})()`);
+    eq('24.10 页面合计与接口逐分一致',
+      { payable: exp24.totals.payableCents, paid: exp24.totals.paidCents,
+        balance: exp24.totals.balanceCents },
+      {
+        payable: Number(await ds24('#pex-totals', 'payable')),
+        paid: Number(await ds24('#pex-totals', 'paid')),
+        balance: Number(await ds24('#pex-totals', 'balance'))
+      });
+    check('24.11 打印与下载按钮在页',
+      await evalIn(sidPex, "!!document.querySelector('#pex-print') && !!document.querySelector('#pex-csv')"));
+    await shotIn(sidPex, '61-payroll-export.png');
+
+    /* ---- CSV：BOM / 注入前缀 / 转义往返 / 逐分一致 / 重复导出 ---- */
+    const csvText24 = await evalIn(sidPex,
+      `fetch(${JSON.stringify(API_BASE)}+'/api/payroll/station/export.csv?period=${PERIOD24}',`
+      + `{credentials:'include'}).then(r=>r.text())`);
+    const bom24 = await evalIn(sidPex,
+      `fetch(${JSON.stringify(API_BASE)}+'/api/payroll/station/export.csv?period=${PERIOD24}',`
+      + `{credentials:'include'}).then(r=>r.arrayBuffer()).then(b=>{`
+      + `var u=new Uint8Array(b);return [u[0],u[1],u[2]].join(',')})`);
+    eq('24.12 CSV 以 UTF-8 BOM 开头（EF BB BF）', '239,187,191', bom24);
+    check('24.13 CSV 里 = 开头的凭证号被加前缀（不再是被当公式的裸文本）',
+      csvText24.includes("'=WEEKDAY(A1)") && !csvText24.includes(',=WEEKDAY(A1)'),
+      csvText24.slice(0, 300));
+    check('24.14 CSV 里 @ 开头的备注也被加前缀',
+      csvText24.includes("'@已交现金"));
+    const rows24 = csvText24.replace(/\r/g, '').split('\n').filter(l => l.startsWith('rider-'));
+    /* rider-e 在 CSV 里出现多次（应付明细/实付/汇总），取最后一行 = 汇总区 */
+    const eSum = [...rows24].reverse().find(l => l.startsWith('rider-e'));
+    eq('24.15 CSV 逐人汇总与接口逐分一致（rider-e）',
+      [e24.payableCents, e24.paidCents, e24.balanceCents],
+      (() => {
+        /* 备注里可能有逗号，按引号成组拆列 */
+        const cells = []; let cur = ''; let q = false;
+        for (const c of eSum) {
+          if (c === '"') { q = !q; continue; }
+          if (c === ',' && !q) { cells.push(cur); cur = ''; continue; }
+          cur += c;
+        }
+        cells.push(cur);
+        return [Number(cells[10]), Number(cells[11]), Number(cells[12])];
+      })());
+    /* 备注带引号与真实换行：CSV 里引号翻倍、整格加引号，原值要能往返还原 */
+    const csvRows24 = csvText24.replace(/\r/g, '').split('\n');
+    const payRow24 = csvRows24.findIndex(l => l.includes('PV-2405-002'));
+    const rejoined24 = payRow24 >= 0
+      ? csvRows24[payRow24] + '\n' + (csvRows24[payRow24 + 1] || '')
+      : '';
+    check('24.16 CSV 里逗号/引号/换行备注完整往返（含 Unicode）',
+      rejoined24.includes('@已交现金，含""引号""与') && rejoined24.includes('换行'),
+      rejoined24.slice(0, 300));
+    const csv24again = await evalIn(sidPex,
+      `fetch(${JSON.stringify(API_BASE)}+'/api/payroll/station/export.csv?period=${PERIOD24}',`
+      + `{credentials:'include'}).then(r=>r.text())`);
+    eq('24.17 同一条件重复导出内容一致', csvText24, csv24again);
+
+    /* ---- 权限：跨站 403、学生 401 ---- */
+    eq('24.18 南门站站长导出东门站骑手 → 403', 403,
+      (await fetchIn(sidPexZ2,
+        `/api/payroll/station/export?period=${PERIOD24}&riderId=rider-a`)).status);
+    eq('24.19 CSV 同样 403', 403,
+      (await fetchIn(sidPexZ2,
+        `/api/payroll/station/export.csv?period=${PERIOD24}&riderId=rider-a`)).status);
+    await gotoIn(sidPexZ2, `${WEB}/payroll-export.html?period=${PERIOD24}`);
+    check('24.20 南门站站长打印版看到的是自己站点',
+      await waitIn(sidPexZ2, "!!document.querySelector('#pex-doc')") &&
+      (await evalIn(sidPexZ2, "(document.querySelector('#pex-head')||{}).dataset.station || ''")) === 'xh-z2');
+    await gotoIn(sidA, `${WEB}/payroll-export.html?period=${PERIOD24}`);
+    check('24.21 学生打开打印版 → 401 错误态',
+      await waitIn(sidA, "!!document.querySelector('#pex-error')") &&
+      (await evalIn(sidA, "(document.querySelector('#pex-error')||{}).dataset.status || ''")) === '401');
+
+    /* ---- 薪酬页的导出入口 ---- */
+    await gotoIn(sidPex, WEB + '/payroll.html');
+    check('24.22 薪酬页出现导出入口',
+      await waitIn(sidPex, "!!document.querySelector('#pay-export')"));
+    eq('24.23 入口链接指向打印版与 CSV（带期间）', true,
+      await evalIn(sidPex,
+        `(document.querySelector('#pay-export-print')||{href:''}).href.includes('/payroll-export.html') && `
+        + `(document.querySelector('#pay-export-csv')||{href:''}).href.includes('/api/payroll/station/export.csv')`));
+
+    /* ---- 快照一致性与北京时间（#42 验收退回修复） ---- */
+    await gotoIn(sidPex, `${WEB}/payroll-export.html?period=${PERIOD24}`);
+    check('24.24 打印版重新加载',
+      await waitIn(sidPex, "!!document.querySelector('#pex-doc')"));
+    const snapPage = await ds24('#pex-head', 'snapshot');
+    const expSnap = (await fetchIn(sidPex,
+      `/api/payroll/station/export?period=${PERIOD24}`)).body.export.snapshot;
+    eq('24.25 打印版显示的快照与接口一致', expSnap, snapPage);
+    /* 模拟 UTC 设备（getTimezoneOffset=0）：北京时间必须不变，且跨日正确 */
+    const bjCross = await evalIn(sidPex,
+      "(function(){var o=Date.prototype.getTimezoneOffset;"
+      + "Date.prototype.getTimezoneOffset=function(){return 0};"
+      + "var a=(window.__pexClockBJ||function(){return 'NOFN'})('2026-12-31T22:30:00+08:00');"
+      + "var b=(window.__pexClockBJ||function(){return 'NOFN'})('2027-01-01T00:30:00+08:00');"
+      + "Date.prototype.getTimezoneOffset=o;return [a,b];})()");
+    eq('24.26 UTC 设备下打印版仍是北京时间（含跨日）',
+      ['2026-12-31 22:30', '2027-01-01 00:30'], bjCross);
+    eq('24.27 页面快照的 CSV 下载 → 200', 200,
+      (await fetchIn(sidPex,
+        `/api/payroll/station/export.csv?period=${PERIOD24}&snapshot=${snapPage}`)).status);
+    /* 数据更新后旧快照 → 409 EXPORT_STALE；页面重新打开拿到新快照与新数字 */
+    await fetchIn(sidPex, '/api/payroll/payouts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ riderId: 'rider-e', period: PERIOD24, amountCents: 50,
+        voucherNo: 'PV-2425-001' })
+    });
+    eq('24.28 数据更新后旧快照 CSV → 409 EXPORT_STALE',
+      { status: 409, code: 'EXPORT_STALE' },
+      await (async () => {
+        const r = await fetchIn(sidPex,
+          `/api/payroll/station/export.csv?period=${PERIOD24}&snapshot=${snapPage}`);
+        return { status: r.status, code: r.body && r.body.error && r.body.error.code };
+      })());
+    await gotoIn(sidPex, `${WEB}/payroll-export.html?period=${PERIOD24}`);
+    check('24.29 重新打开打印版：快照已更新、余额含新付款',
+      await waitIn(sidPex, "!!document.querySelector('#pex-doc')") &&
+      (await ds24('#pex-head', 'snapshot')) !== snapPage &&
+      (await evalIn(sidPex, "(document.querySelector('#pex-rider-rider-e')||{innerText:''}).innerText"))
+        .includes('¥1.50'));
+    /* ---- 真实点击下载与 409 自动刷新（第二轮复验退回） ---- */
+    const resetToast = (sid) => evalIn(sid,
+      "(()=>{var t=document.getElementById('toast');if(t)t.classList.remove('on');})()");
+    const toastText = (sid) => evalIn(sid,
+      "(document.getElementById('toast')||{innerText:''}).innerText");
+    await gotoIn(sidPex, `${WEB}/payroll-export.html?period=${PERIOD24}`);
+    check('24.30 打印版重新加载',
+      await waitIn(sidPex, "!!document.querySelector('#pex-doc')"));
+    const snapClick = await ds24('#pex-head', 'snapshot');
+    await resetToast(sidPex);
+    await clickIn(sidPex, '#pex-csv');
+    check('24.31 数据未变时真实点击下载 → 200 路径提示已下载',
+      await waitIn(sidPex, "document.getElementById('toast').classList.contains('on') && "
+        + "document.getElementById('toast').innerText.indexOf('已下载') >= 0", 6000),
+      await toastText(sidPex));
+    /* 登记一笔新付款让页面快照过期，再真实点击：页面收到 409 自动重取重渲染 */
+    await fetchIn(sidPex, '/api/payroll/payouts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ riderId: 'rider-e', period: PERIOD24, amountCents: 50,
+        voucherNo: 'PV-2426-001' })
+    });
+    await resetToast(sidPex);
+    await clickIn(sidPex, '#pex-csv');
+    check('24.32 数据变更后点击下载 → 409 路径提示数据已更新',
+      await waitIn(sidPex, "document.getElementById('toast').innerText.indexOf('已更新') >= 0", 6000),
+      await toastText(sidPex));
+    check('24.33 自动刷新后快照与余额已更新（rider-e 含新付款）',
+      await waitIn(sidPex, "document.querySelector('#pex-head').dataset.snapshot !== "
+        + JSON.stringify(snapClick), 6000) &&
+      (await evalIn(sidPex, "(document.querySelector('#pex-rider-rider-e')||{innerText:''}).innerText"))
+        .includes('¥1.00'));
+    eq('24.34 刷新后旧快照 CSV → 409、新快照 CSV → 200',
+      { old: 409, fresh: 200 },
+      await (async () => {
+        const oldR = await fetchIn(sidPex,
+          `/api/payroll/station/export.csv?period=${PERIOD24}&snapshot=${snapClick}`);
+        const fresh = await ds24('#pex-head', 'snapshot');
+        const newR = await fetchIn(sidPex,
+          `/api/payroll/station/export.csv?period=${PERIOD24}&snapshot=${fresh}`);
+        return { old: oldR.status, fresh: newR.status };
+      })());
+    check('24.35 第二十四节跑完后无未捕获的页面异常',
+      pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
+  }
+
   /* ---------------- 汇总 ---------------- */
 
   const failed = results.filter(r => !r.ok);

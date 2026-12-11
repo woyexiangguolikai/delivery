@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>工资单 · 打印版</title>
+<link rel="stylesheet" href="/prototype/assets/tokens.css">
+<link rel="stylesheet" href="/prototype/assets/app.css">
+<link rel="stylesheet" href="./pages.css">
+<style>
+/* 打印版自带一套极简样式：对账文件要的是清楚，不是装饰。
+   打印时隐藏操作条，白底黑字。 */
+.pex-doc { max-width: 860px; margin: 0 auto; padding: 20px 14px 60px; }
+.pex-doc h1 { font-size: 22px; margin: 4px 0 2px; }
+.pex-head { font-size: 13px; color: #444; margin-bottom: 14px; line-height: 1.8; }
+.pex-actions { display: flex; gap: 8px; margin: 10px 0 18px; flex-wrap: wrap; }
+.pex-rider { border: 1px solid #ccc; border-radius: 8px; padding: 14px; margin-bottom: 16px; page-break-inside: avoid; }
+.pex-rider h2 { font-size: 16px; margin: 0 0 6px; }
+.pex-warn { color: #a15c00; font-size: 12px; }
+.pex-rider table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 8px 0 4px; }
+.pex-rider th, .pex-rider td { border: 1px solid #bbb; padding: 4px 6px; text-align: left; }
+.pex-rider th { background: #f2f2f2; font-weight: 600; }
+.pex-rider td.num, .pex-rider th.num { text-align: right; }
+.pex-total { background: #f7f7f7; }
+.pex-totals table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.pex-totals th, .pex-totals td { border: 1px solid #bbb; padding: 6px 8px; text-align: right; }
+.pex-totals th { background: #f2f2f2; text-align: left; }
+.pex-foot { font-size: 11px; color: #666; margin-top: 18px; line-height: 1.7; }
+@media print {
+  .pex-actions, #status, #bar { display: none !important; }
+  body { background: #fff; }
+  .pex-rider { break-inside: avoid; }
+}
+</style>
+</head>
+<body class="app-body">
+<div class="app" id="app">
+  <div id="status"></div>
+  <div class="page" id="page"><div class="loading">正在读工资单…</div></div>
+  <div class="toast" id="toast"></div>
+</div>
+<script src="/prototype/assets/ui.js"></script>
+<script src="./api.js"></script>
+<script src="./payroll-export.js"></script>
+</body>
+</html>

@@ -3,7 +3,7 @@
  * 归属校验放在这一层而不是路由层，因为路由只负责取参数，
  * 而「这个楼栋属不属于这个校区」「这家店送不送这栋楼」是数据问题。
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { Db, Tx } from './db.ts';
 import { ApiError, bad, conflict, forbidden, notFound } from './errors.ts';
 import {
@@ -1590,7 +1590,7 @@ export interface PayrollEmployment {
 }
 
 export interface PayrollDetail {
-  rider: { id: string; name: string; employment: Employment; stationId: string; stationName: string };
+  rider: { id: string; name: string; employment: Employment; stationId: string; stationName: string; active: boolean };
   period: PayrollPeriod;
   employment: PayrollEmployment;
   lines: PayrollLine[];
@@ -1619,7 +1619,7 @@ export function notFoundRider(riderId: string): ApiError {
 
 async function riderRow(db: Db | Tx, riderId: string) {
   const rows = await db.query(
-    `select r.id, r.name, r.employment, r.station_id, r.hired_on, r.left_on,
+    `select r.id, r.name, r.employment, r.station_id, r.hired_on, r.left_on, r.active,
             st.name as station_name
        from riders r join stations st on st.id = r.station_id
       where r.id = $1`, [riderId]);
@@ -1734,7 +1734,8 @@ export async function payrollDetail(
   return {
     rider: {
       id: rider.id, name: rider.name, employment: rider.employment,
-      stationId: rider.station_id, stationName: rider.station_name
+      stationId: rider.station_id, stationName: rider.station_name,
+      active: rider.active === true || rider.active === 't'
     },
     period,
     employment: {
@@ -1838,7 +1839,7 @@ export async function shiftSegmentCompletion(
 /* ---------------- 站点的薪资总览 ---------------- */
 
 export interface StationPayrollRow {
-  rider: { id: string; name: string; employment: Employment };
+  rider: { id: string; name: string; employment: Employment; active: boolean };
   employment: PayrollEmployment;
   workload: PayrollWorkload;
   payableCents: number;
@@ -1854,19 +1855,22 @@ export interface StationPayroll {
   totals: { payableCents: number; paidCents: number; balanceCents: number };
 }
 
-/** 站长只看自己站点的人：站点来自会话，不接受查询参数 */
+/** 站长只看自己站点的人：站点来自会话，不接受查询参数。
+ *  不按 active 过滤（#42 验收退回修复）：停用/离职骑手的历史应付、
+ *  实付与余额照样在总览里，行的 active 标记供页面区分在册状态。 */
 export async function stationPayroll(
   db: Db, manager: ManagerSessionInfo, period: PayrollPeriod
 ): Promise<StationPayroll> {
   const riders = await db.query(
-    `select id, name, employment from riders where station_id = $1 and active order by employment desc, id`,
+    `select id, name, employment, active from riders where station_id = $1
+      order by active desc, employment desc, id`,
     [manager.stationId]);
 
   const rows: StationPayrollRow[] = [];
   for (const r of riders) {
     const d = await payrollDetail(db, r.id, period);
     rows.push({
-      rider: { id: r.id, name: r.name, employment: r.employment },
+      rider: { id: r.id, name: r.name, employment: r.employment, active: r.active === true },
       employment: d.employment,
       workload: d.workload,
       payableCents: d.payableCents, paidCents: d.paidCents, balanceCents: d.balanceCents
@@ -1886,6 +1890,234 @@ export async function stationPayroll(
       balanceCents: rows.reduce((a, r) => a + r.balanceCents, 0)
     }
   };
+}
+
+/* ---------------- 站长工资单导出（只读，#42） ----------------
+ *
+ * 导出是站长的对账文件，不是新的核算口径：
+ *   · 每个骑手的应付/实付/余额直接复用 payrollDetail —— 页面、JSON 导出、
+ *     CSV 三处看到的数字来自同一次计算，逐分一致是结构保证，不是碰巧。
+ *   · 站点只由站长会话推出；riderId 是可选过滤，不是本站的人一律 403。
+ *   · **不按 active 过滤**（#42 验收退回修复）：历史应付、实付与余额不因
+ *     骑手后来停用/离职而消失 —— 对账文件必须能回溯到人。
+ *   · 快照：整个导出跑在 repeatable read 只读事务里，多个 SQL 与多个骑手
+ *     看到的是同一个时间点；业务内容带内容指纹（snapshot），页面下载
+ *     CSV 时携带它做一致性核对（见 app.ts 的 EXPORT_STALE）。
+ *   · 只读指业务账目：不写工资/订单/付款任何表；会话鉴权仍会刷新会话活跃时间。
+ */
+
+export interface PayrollExportDoc {
+  station: { id: string; name: string; siteId: string; siteName: string };
+  manager: { id: string; name: string };
+  period: PayrollPeriod;
+  generatedAt: string;
+  /** 本次导出业务内容的指纹（sha256 前 16 位），页面与 CSV 一致性核对用 */
+  snapshot: string;
+  riders: PayrollDetail[];
+  totals: { payableCents: number; paidCents: number; balanceCents: number };
+}
+
+/** 导出业务内容的稳定指纹：与键序无关、与生成时间无关。
+ *  必须覆盖 CSV/打印版会展示的**全部**业务字段（#42 第二轮复验退回）：
+ *  站点/站长名称、骑手姓名与任职期间、每笔应付的类别/订单/段次/完成时间/
+ *  单价版本、每笔实付的凭证/经办人/付款时间/备注 —— 任何一处被改，
+ *  指纹必须变化，旧快照下载一律 409。生成时间等操作性元数据不参与。 */
+function exportFingerprint(doc: Omit<PayrollExportDoc, 'snapshot' | 'generatedAt'>): string {
+  const canon = {
+    station: {
+      id: doc.station.id, name: doc.station.name,
+      siteId: doc.station.siteId, siteName: doc.station.siteName
+    },
+    manager: doc.manager,
+    period: doc.period,
+    riders: doc.riders.map(d => ({
+      id: d.rider.id,
+      name: d.rider.name,
+      employment: d.rider.employment,
+      active: d.rider.active,
+      stationId: d.rider.stationId,
+      hiredOn: d.employment.hiredOn,
+      leftOn: d.employment.leftOn,
+      monthStatus: d.employment.monthStatus,
+      prorationPending: d.employment.prorationPending,
+      coveredDays: d.employment.coveredDays,
+      monthDays: d.employment.monthDays,
+      workload: d.workload,
+      lines: d.lines.map(l =>
+        [l.kind, l.label, l.orderNo, l.segment, l.completedAt,
+          l.rateId, l.rateEffectiveFrom, l.unitCents, l.amountCents]),
+      payouts: d.payouts.map(p =>
+        [p.id, p.voucherNo, p.handlerId, p.handlerName, p.paidAt, p.amountCents, p.note]),
+      payable: d.payableCents, paid: d.paidCents, balance: d.balanceCents
+    })),
+    totals: doc.totals
+  };
+  return createHash('sha256').update(JSON.stringify(canon)).digest('hex').slice(0, 16);
+}
+
+export async function stationPayrollExport(
+  db: Db, manager: ManagerSessionInfo, period: PayrollPeriod,
+  riderId: string | null = null
+): Promise<PayrollExportDoc> {
+  /* 指定 riderId 时先判归属：别的站的人连明细都不给看（与明细接口同一道闸） */
+  if (riderId) {
+    const rows = await db.query(`select station_id from riders where id = $1`, [riderId]);
+    if (!rows[0]) throw notFoundRider(riderId);
+    if (rows[0].station_id !== manager.stationId) {
+      throw forbidden('NOT_YOUR_STATION', '这位骑手不在你负责的站点',
+        { riderStationId: rows[0].station_id, managerStationId: manager.stationId });
+    }
+  }
+
+  /* repeatable read 只读事务：快照内的所有读共享同一时间点（#42 验收补充） */
+  const doc = await db.withTransaction(async tx => {
+    await tx.exec('set transaction isolation level repeatable read, read only');
+
+    const riders = await tx.query(
+      `select id, name, employment from riders where station_id = $1
+        order by active desc, employment desc, id`,
+      [manager.stationId]);
+    const scoped = riderId ? riders.filter((r: any) => r.id === riderId) : riders;
+
+    const details: PayrollDetail[] = [];
+    for (const r of scoped) {
+      details.push(await payrollDetail(tx, r.id, period));
+    }
+
+    return {
+      station: {
+        id: manager.stationId, name: manager.stationName,
+        siteId: manager.siteId, siteName: manager.siteName
+      },
+      manager: { id: manager.id, name: manager.name },
+      period,
+      riders: details,
+      totals: {
+        payableCents: details.reduce((a, d) => a + d.payableCents, 0),
+        paidCents: details.reduce((a, d) => a + d.paidCents, 0),
+        balanceCents: details.reduce((a, d) => a + d.balanceCents, 0)
+      }
+    } as Omit<PayrollExportDoc, 'snapshot' | 'generatedAt'>;
+  });
+
+  return {
+    ...doc,
+    generatedAt: new Date().toISOString(),
+    snapshot: exportFingerprint(doc)
+  };
+}
+
+/* ---------------- CSV ----------------
+ *
+ * 目标：Excel / WPS / Numbers 直接打开不乱码、不串列、不执行公式。
+ *   · UTF-8 带 BOM：没有 BOM 时 Excel 按 ANSI 读，中文必乱。
+ *   · RFC 4180：含逗号 / 引号 / 换行的字段整体加引号，内部引号翻倍。
+ *   · 公式注入防护：文本字段以 = + - @ 或制表符开头时加前缀 '
+ *     （表格软件会把它当文字而不是公式执行）。金额列是纯数字，
+ *     走专用格式化，不过这一道 —— 负余额是合法对账值，不能被改写。
+ *   · CSV 里不放生成时间：同一份数据重复导出逐字节一致，
+ *     重启后同样成立（页面打印版才显示生成时间）。
+ */
+
+const EMP_LABEL: Record<Employment, string> = { part_time: '兼职', full_time: '全职' };
+const MONTH_LABEL: Record<EmploymentMonth, string> = {
+  covered: '整月在职', partial: '月中入职或离职', outside: '不在职'
+};
+
+/** 文本字段：公式防护 + 按需加引号。 */
+function csvCell(raw: unknown): string {
+  let s = raw === null || raw === undefined ? '' : String(raw);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;   // 防止被表格软件当公式执行
+  if (/[",\n\r]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+
+/** 金额字段：分 → 纯数字字符串。不过公式防护道，负数照写。 */
+function csvMoney(cents: number): string {
+  return String(Math.round(cents));
+}
+
+function csvRow(cells: unknown[]): string {
+  return cells.map(c => (typeof c === 'number' ? csvMoney(c) : csvCell(c))).join(',');
+}
+
+const BEIJING_CLOCK = (iso: string | null): string => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  return new Date(d.getTime() + 8 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 16);
+};
+
+export function payrollCsv(doc: PayrollExportDoc): string {
+  const L: string[] = [];
+  const seg = (title: string) => { L.push(''); L.push('## ' + csvCell(title)); };
+
+  L.push('站点工资单（金额单位：分）');
+  L.push(csvRow(['站点', doc.station.name, '站点编号', doc.station.id]));
+  L.push(csvRow(['校区', doc.station.siteName, '站长', doc.manager.name]));
+  L.push(csvRow(['期间', doc.period, '生成方式', '按履约记录与当时生效单价核算']));
+  /* 快照行是业务内容的指纹：同一份数据它不变（页面用它核对下载一致性） */
+  L.push(csvRow(['导出快照', doc.snapshot]));
+
+  /* 一、应付明细：兼职每段一行、全职一笔月薪 */
+  seg('一、应付明细');
+  L.push(csvRow(['骑手编号', '姓名', '用工性质', '期间', '任职状态', '折算',
+    '订单号', '段次', '类别', '完成时间（北京时间）', '单价生效日', '单价（分）', '金额（分）']));
+  for (const d of doc.riders) {
+    if (!d.lines.length) {
+      L.push(csvRow([d.rider.id, d.rider.name, EMP_LABEL[d.rider.employment], d.period,
+        MONTH_LABEL[d.employment.monthStatus],
+        d.employment.prorationPending ? '折算待定' : '',
+        '（本月没有应付行）', '', '', '', '', 0, 0]));
+      continue;
+    }
+    for (const l of d.lines) {
+      L.push(csvRow([d.rider.id, d.rider.name, EMP_LABEL[d.rider.employment], l.period,
+        MONTH_LABEL[d.employment.monthStatus],
+        d.employment.prorationPending ? '折算待定' : '',
+        l.orderNo || '（固定月薪）',
+        l.segment ?? '',
+        l.label,
+        l.kind === 'monthly' ? '按月计发' : BEIJING_CLOCK(l.completedAt),
+        l.rateEffectiveFrom, l.unitCents, l.amountCents]));
+    }
+  }
+
+  /* 二、线下实付明细：凭证号、经办人、付款时间逐笔列 */
+  seg('二、线下实付明细');
+  L.push(csvRow(['骑手编号', '姓名', '期间', '凭证号', '经办人', '付款时间（北京时间）',
+    '金额（分）', '备注']));
+  const payoutRows: Array<{ id: string; name: string; d: PayrollDetail; p: PayrollPayout }> = [];
+  for (const d of doc.riders) {
+    for (const p of d.payouts) {
+      payoutRows.push({ id: d.rider.id, name: d.rider.name, d, p });
+      L.push(csvRow([d.rider.id, d.rider.name, d.period, p.voucherNo,
+        p.handlerName, BEIJING_CLOCK(p.paidAt), p.amountCents, p.note]));
+    }
+  }
+  if (!payoutRows.length) L.push(csvRow(['（本月没有实付记录）', '', '', '', '', '', 0, '']));
+
+  /* 三、逐人汇总：应付、已付、余额 + 工作量与任职说明 */
+  seg('三、逐人汇总');
+  L.push(csvRow(['骑手编号', '姓名', '用工性质', '任职状态', '折算待定', '覆盖天数', '月天数',
+    '一段', '二段', '直送', '应付（分）', '已付（分）', '余额（分）']));
+  for (const d of doc.riders) {
+    L.push(csvRow([d.rider.id, d.rider.name, EMP_LABEL[d.rider.employment],
+      MONTH_LABEL[d.employment.monthStatus],
+      d.employment.prorationPending ? '是（折算规则未定，本月不出基本工资）' : '否',
+      d.employment.coveredDays ?? '', d.employment.monthDays,
+      d.workload.seg1, d.workload.seg2, d.workload.direct,
+      d.payableCents, d.paidCents, d.balanceCents]));
+  }
+
+  /* 四、合计：三项合计是逐人小计之和，不是重算 */
+  seg('四、合计');
+  L.push(csvRow(['应付（分）', '已付（分）', '余额（分）',
+    doc.totals.payableCents, doc.totals.paidCents, doc.totals.balanceCents]));
+  L.push(csvRow(['骑手数', doc.riders.length]));
+
+  /* 结尾换行由 join 补：内容里没有生成时间，重复导出逐字节一致 */
+  return '\uFEFF' + L.join('\r\n') + '\r\n';
 }
 
 /* ---------------- 线下发薪登记 ---------------- */

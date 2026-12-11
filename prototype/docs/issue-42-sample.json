@@ -1,0 +1,104 @@
+{
+  "station": {
+    "id": "xh-z1",
+    "name": "星湖·东门站",
+    "siteId": "xh",
+    "siteName": "星湖校区"
+  },
+  "period": "2026-11",
+  "riders": [
+    {
+      "rider": {
+        "id": "rider-a",
+        "name": "阿青",
+        "employment": "part_time",
+        "stationId": "xh-z1",
+        "stationName": "星湖·东门站",
+        "active": true
+      },
+      "employment": "covered",
+      "prorationPending": false,
+      "workload": {
+        "direct": 0,
+        "seg1": 1,
+        "seg2": 1
+      },
+      "lines": 2,
+      "payouts": 2,
+      "payableCents": 500,
+      "paidCents": 300,
+      "balanceCents": 200
+    },
+    {
+      "rider": {
+        "id": "rider-e",
+        "name": "小林",
+        "employment": "part_time",
+        "stationId": "xh-z1",
+        "stationName": "星湖·东门站",
+        "active": true
+      },
+      "employment": "covered",
+      "prorationPending": false,
+      "workload": {
+        "direct": 1,
+        "seg1": 0,
+        "seg2": 0
+      },
+      "lines": 1,
+      "payouts": 1,
+      "payableCents": 400,
+      "paidCents": 100,
+      "balanceCents": 300
+    },
+    {
+      "rider": {
+        "id": "rider-b",
+        "name": "老周",
+        "employment": "full_time",
+        "stationId": "xh-z1",
+        "stationName": "星湖·东门站",
+        "active": true
+      },
+      "employment": "covered",
+      "prorationPending": false,
+      "workload": {
+        "direct": 0,
+        "seg1": 1,
+        "seg2": 1
+      },
+      "lines": 1,
+      "payouts": 2,
+      "payableCents": 450000,
+      "paidCents": 450000,
+      "balanceCents": 0
+    },
+    {
+      "rider": {
+        "id": "rider-f",
+        "name": "小付",
+        "employment": "full_time",
+        "stationId": "xh-z1",
+        "stationName": "星湖·东门站",
+        "active": true
+      },
+      "employment": "partial",
+      "prorationPending": true,
+      "workload": {
+        "direct": 0,
+        "seg1": 0,
+        "seg2": 0
+      },
+      "lines": 0,
+      "payouts": 0,
+      "payableCents": 0,
+      "paidCents": 0,
+      "balanceCents": 0
+    }
+  ],
+  "totals": {
+    "payableCents": 450900,
+    "paidCents": 450400,
+    "balanceCents": 500
+  }
+}
