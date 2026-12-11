@@ -89,9 +89,6 @@ export function mockPayRecords(): MockPayRecord[] {
   return Object.keys(all).sort().map(k => all[k]);
 }
 
-/** 渠道「结果未知」的统一形状：没有凭据，绝不当失败，也不当成功 */
-const payUnknown = (): ChargeResult => ({ kind: 'pending', gatewayRef: '' });
-
 const toPayResult = (r: MockPayRecord): ChargeResult => {
   if (r.status === 'failed') {
     return {
@@ -104,16 +101,42 @@ const toPayResult = (r: MockPayRecord): ChargeResult => {
   return { kind: 'succeeded', gatewayRef: r.gatewayRef };
 };
 
-/** 记录必须对得上这笔尝试（订单 + 金额），对不上只能当结果未知 */
-function payRecordMatches(rec: MockPayRecord | undefined, intent: ChargeIntent): boolean {
-  return !!rec && rec.orderNo === intent.orderNo
-    && Number.isSafeInteger(rec.amountCents) && rec.amountCents === intent.amountCents;
+/** 凭据不完整的统一去向：结果未知，且**不覆盖原记录、不推进任何状态** */
+const payUnknown = (): ChargeResult => ({ kind: 'pending', gatewayRef: '' });
+
+/* 一条受理记录要能当「支付结论的凭据」，必须同时满足（#40）：
+ *   渠道流水号非空、受理次数是 ≥1 的整数、状态是三态之一、
+ *   原尝试号 / 订单号 / 金额与本次请求逐项一致。
+ * 缺一项都只能算「待核实」：查询与重放都回结果未知，
+ * 不给出成功、不给出失败、不覆盖台账里那份唯一证据。
+ * （实测缺陷：记录 status=unknown、无渠道流水号，查询却返回 succeeded ——
+ *   旧实现只核对订单与金额，状态与流水号没有校验，未知状态落进了成功分支。） */
+export type PayRecordCheck = { ok: true } | { ok: false; reason: string };
+
+export function checkPayRecord(rec: any, intent: ChargeIntent): PayRecordCheck {
+  if (!rec || typeof rec !== 'object') return { ok: false, reason: 'RECORD_MISSING' };
+  if (rec.attemptToken !== intent.attemptToken) return { ok: false, reason: 'TOKEN_MISMATCH' };
+  if (rec.orderNo !== intent.orderNo) return { ok: false, reason: 'ORDER_MISMATCH' };
+  if (!Number.isSafeInteger(rec.amountCents) || rec.amountCents !== intent.amountCents) {
+    return { ok: false, reason: 'AMOUNT_MISMATCH' };
+  }
+  if (!Number.isSafeInteger(rec.requests) || rec.requests < 1) {
+    return { ok: false, reason: 'REQUESTS_INVALID' };
+  }
+  if (!['pending', 'succeeded', 'failed'].includes(rec.status)) {
+    return { ok: false, reason: 'STATUS_UNKNOWN' };
+  }
+  if (typeof rec.gatewayRef !== 'string' || !rec.gatewayRef.trim()) {
+    return { ok: false, reason: 'REF_MISSING' };
+  }
+  return { ok: true };
 }
 
 export const localMockGateway: PaymentGateway = {
   name: 'local-mock',
 
-  /* 发起扣款：同一 attemptToken 只受理一次，重放回受理过的同一结论 */
+  /* 发起扣款：同一 attemptToken 只受理一次，重放回受理过的同一结论。
+     已有记录但凭据不完整/对不上 → 结果未知，且不覆盖原记录（requests 不动）。 */
   async charge(intent) {
     return withStoreLock(() => {
       const file = mockPayStorePath();
@@ -125,7 +148,8 @@ export const localMockGateway: PaymentGateway = {
       if (read.state === 'ok') {
         const rec = read.store.records[intent.attemptToken] as MockPayRecord | undefined;
         if (rec) {
-          if (!payRecordMatches(rec, intent)) return payUnknown();
+          const chk = checkPayRecord(rec, intent);
+          if (!chk.ok) return payUnknown();
           rec.requests += 1;
           rec.updatedAt = now;
           saveStoreAt(file, read.store);
@@ -155,8 +179,11 @@ export const localMockGateway: PaymentGateway = {
     });
   },
 
-  /* 查询同一笔扣款的结论：只有渠道受理台账里有可核实的记录才给明确结论。
-     记录不存在（扣款可能仍在途、或从未送达渠道）→ 结果未知，绝不当失败。 */
+  /* 查询同一笔扣款的结论：只有渠道受理台账里**凭据完整且与请求一致**的记录
+     才给明确结论（succeeded / failed，均 proven=true）。
+     记录不存在（扣款可能仍在途、或从未送达渠道）、凭据不完整（状态未知、
+     缺流水号、受理次数不对）、对不上原尝试号/订单/金额 → 结果未知（待核实），
+     绝不当失败，也不当成功，更不覆盖原记录。 */
   async query(intent) {
     return withStoreLock(() => {
       const file = mockPayStorePath();
@@ -164,7 +191,8 @@ export const localMockGateway: PaymentGateway = {
       if (read.state !== 'ok') return payUnknown();
 
       const rec = read.store.records[intent.attemptToken] as MockPayRecord | undefined;
-      if (!payRecordMatches(rec, intent)) return payUnknown();
+      const chk = checkPayRecord(rec, intent);
+      if (!chk.ok) return payUnknown();
 
       if (rec!.status === 'pending') {
         const mode: MockOutcome = intent.simulate || 'success';
