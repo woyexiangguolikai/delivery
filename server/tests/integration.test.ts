@@ -6115,6 +6115,35 @@ try {
     eq('49.16 停用骑手不再出现在最前（active desc 排序）', false,
       csvOrder.indexOf('rider-e') === 0);
 
+    /* ---- E. 指纹覆盖完整业务内容（第二轮复验退回） ----
+     * 改骑手姓名 / 付款经办人姓名这类「不改金额」的字段变化，
+     * 指纹也必须变，旧快照下载一律 409；数据未变则重复导出逐字节一致。 */
+    const snap49 = (await exportOf(nov)).body.export.snapshot;
+    await db48b.query(`update riders set name = '阿改名' where id = 'rider-e'`);
+    const snapRenamed = (await exportOf(nov)).body.export.snapshot;
+    ck48('49.17 改骑手姓名后指纹变化（金额没动也要变）', snapRenamed !== snap49);
+    eq('49.18 旧快照下载改名后的导出 → 409 EXPORT_STALE',
+      409, (await csvOf(nov, MGR, `&snapshot=${snap49}`)).status);
+    eq('49.19 新快照下载 → 200 且 CSV 里是改后的姓名',
+      { status: 200, hasName: true },
+      { status: (await csvOf(nov, MGR, `&snapshot=${snapRenamed}`)).status,
+        hasName: (await csvOf(nov)).text.includes('阿改名') });
+    const handlerSnapBefore = (await exportOf(nov)).body.export.snapshot;
+    await db48b.query(
+      `update payroll_payouts set handler_name = '何姐改称' where voucher_no = 'PV-48-101'`);
+    const snapHandler = (await exportOf(nov)).body.export.snapshot;
+    ck48('49.20 改付款经办人姓名后指纹变化', snapHandler !== handlerSnapBefore);
+    eq('49.21 旧快照（经办人改名前）下载 → 409',
+      409, (await csvOf(nov, MGR, `&snapshot=${handlerSnapBefore}`)).status);
+    const snapA = (await exportOf(nov)).body.export.snapshot;
+    const csvA = await csvOf(nov);
+    const snapB = (await exportOf(nov)).body.export.snapshot;
+    const csvB = await csvOf(nov);
+    eq('49.22 数据未变：重复导出指纹一致、CSV 逐字节一致',
+      { snap: true, bytes: true }, { snap: snapA === snapB, bytes: csvA.text === csvB.text });
+    eq('49.23 CSV 快照行与 JSON 指纹一致',
+      snapA, (csvA.text.split(/\r\n/).find(l => l.startsWith('导出快照,')) || ',').split(',')[1]);
+
     await new Promise<void>(r => srv48b.close(() => r()));
     await db48b.close();
     fs.rmSync(tmp48, { recursive: true, force: true });

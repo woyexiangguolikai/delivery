@@ -119,8 +119,8 @@ npm run db:reset               # 删数据目录 → 迁移 → 导入演示数�
 ```bash
 cd server
 
-npm test                       # 接口级集成测试（1115 项；自建临时库，从空库迁移+导入）
-npm run test:page              # 页面级验收（484 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
+npm test                       # 接口级集成测试（1122 项；自建临时库，从空库迁移+导入）
+npm run test:page              # 页面级验收（489 项；真实浏览器点击，含会话隔离、支付、商家接单、骑手履约与薪酬）
 npm run test:concurrency       # 真并发（105 项；临时起独立 PostgreSQL 19，两条连接并发跑实付登记、拒单退款、售后部分退款与未支付取消）
 npm run typecheck              # TypeScript 类型检查
 npm run test:startup           # 启动前检查（57 项；临时目录与临时库，可重复运行）
@@ -697,7 +697,7 @@ GET /api/payroll/station/export.csv?period=YYYY-MM[&riderId=…&snapshot=…]
   不过注入防护道 —— 负余额是合法对账值，不能被改写。CSV 不含生成时间，
   同一份数据重复导出、重启后再导出，逐字节一致。
 - **快照一致性**（#42 验收补充）：整个导出跑在 `repeatable read` 只读事务里，
-  多条 SQL、多个骑手看到同一时间点；JSON 与 CSV 都带业务内容指纹（`snapshot`）。
+  多条 SQL、多个骑手看到同一时间点；JSON 与 CSV 都带业务内容指纹（`snapshot`）—— 覆盖 CSV/打印版展示的全部业务字段：站点与站长名称、骑手姓名与任职期间、逐笔应付（类别/订单/段次/完成时间/单价版本）、逐笔实付（凭证/经办人/付款时间/备注）与三项合计；任何一处被改（包括不改金额的姓名修改），指纹都会变化，旧快照下载一律 409。
   打印版下载 CSV 时携带页面快照，服务端与当前数据核对：一致才返回同一份文件，
   不一致返回 409 `EXPORT_STALE`（附当前指纹），页面自动重取最新数据再渲染 ——
   绝不提供「旧页面配新文件」的错位组合。
@@ -1052,8 +1052,8 @@ server/
   src/server.ts                 启动入口（先检查，再监听）
   src/migrate.ts / seed.ts / reset.ts
   public/                       学生首页 / 门店菜单 / 结算页 / 订单详情 / 商家接单台 / 骑手任务板 / 薪酬页 / 演示控制台
-  tests/integration.test.ts     接口级（1115 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
-  tests/page.mjs                页面级（484 项，CDP 真点击，多浏览器上下文）
+  tests/integration.test.ts     接口级（1122 项，含三种模式、报价、订单、支付、商家接单、骑手履约、角色可见范围与薪酬）
+  tests/page.mjs                页面级（489 项，CDP 真点击，多浏览器上下文）
   tests/concurrency.pg.test.ts  真并发（105 项，独立 PostgreSQL 19 + 两条连接）
   tests/startup.test.ts         启动检查（57 项：003 / 补齐 / 重启 / 连不上 / 缺目录 / 空目录 / 多出版本）
   shots/                        页面级验收的截图

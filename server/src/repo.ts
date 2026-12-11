@@ -1917,21 +1917,37 @@ export interface PayrollExportDoc {
   totals: { payableCents: number; paidCents: number; balanceCents: number };
 }
 
-/** 导出业务内容的稳定指纹：与键序无关、与生成时间无关 */
+/** 导出业务内容的稳定指纹：与键序无关、与生成时间无关。
+ *  必须覆盖 CSV/打印版会展示的**全部**业务字段（#42 第二轮复验退回）：
+ *  站点/站长名称、骑手姓名与任职期间、每笔应付的类别/订单/段次/完成时间/
+ *  单价版本、每笔实付的凭证/经办人/付款时间/备注 —— 任何一处被改，
+ *  指纹必须变化，旧快照下载一律 409。生成时间等操作性元数据不参与。 */
 function exportFingerprint(doc: Omit<PayrollExportDoc, 'snapshot' | 'generatedAt'>): string {
   const canon = {
-    station: doc.station.id,
+    station: {
+      id: doc.station.id, name: doc.station.name,
+      siteId: doc.station.siteId, siteName: doc.station.siteName
+    },
+    manager: doc.manager,
     period: doc.period,
     riders: doc.riders.map(d => ({
       id: d.rider.id,
+      name: d.rider.name,
+      employment: d.rider.employment,
       active: d.rider.active,
-      status: d.employment.monthStatus,
+      stationId: d.rider.stationId,
+      hiredOn: d.employment.hiredOn,
+      leftOn: d.employment.leftOn,
+      monthStatus: d.employment.monthStatus,
       prorationPending: d.employment.prorationPending,
+      coveredDays: d.employment.coveredDays,
+      monthDays: d.employment.monthDays,
       workload: d.workload,
       lines: d.lines.map(l =>
-        [l.kind, l.orderNo, l.segment, l.completedAt, l.rateId, l.unitCents, l.amountCents]),
+        [l.kind, l.label, l.orderNo, l.segment, l.completedAt,
+          l.rateId, l.rateEffectiveFrom, l.unitCents, l.amountCents]),
       payouts: d.payouts.map(p =>
-        [p.id, p.voucherNo, p.amountCents, p.paidAt, p.note]),
+        [p.id, p.voucherNo, p.handlerId, p.handlerName, p.paidAt, p.amountCents, p.note]),
       payable: d.payableCents, paid: d.paidCents, balance: d.balanceCents
     })),
     totals: doc.totals

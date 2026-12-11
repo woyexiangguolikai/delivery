@@ -3277,7 +3277,48 @@ try {
       (await ds24('#pex-head', 'snapshot')) !== snapPage &&
       (await evalIn(sidPex, "(document.querySelector('#pex-rider-rider-e')||{innerText:''}).innerText"))
         .includes('¥1.50'));
-    check('24.30 第二十四节跑完后无未捕获的页面异常',
+    /* ---- 真实点击下载与 409 自动刷新（第二轮复验退回） ---- */
+    const resetToast = (sid) => evalIn(sid,
+      "(()=>{var t=document.getElementById('toast');if(t)t.classList.remove('on');})()");
+    const toastText = (sid) => evalIn(sid,
+      "(document.getElementById('toast')||{innerText:''}).innerText");
+    await gotoIn(sidPex, `${WEB}/payroll-export.html?period=${PERIOD24}`);
+    check('24.30 打印版重新加载',
+      await waitIn(sidPex, "!!document.querySelector('#pex-doc')"));
+    const snapClick = await ds24('#pex-head', 'snapshot');
+    await resetToast(sidPex);
+    await clickIn(sidPex, '#pex-csv');
+    check('24.31 数据未变时真实点击下载 → 200 路径提示已下载',
+      await waitIn(sidPex, "document.getElementById('toast').classList.contains('on') && "
+        + "document.getElementById('toast').innerText.indexOf('已下载') >= 0", 6000),
+      await toastText(sidPex));
+    /* 登记一笔新付款让页面快照过期，再真实点击：页面收到 409 自动重取重渲染 */
+    await fetchIn(sidPex, '/api/payroll/payouts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ riderId: 'rider-e', period: PERIOD24, amountCents: 50,
+        voucherNo: 'PV-2426-001' })
+    });
+    await resetToast(sidPex);
+    await clickIn(sidPex, '#pex-csv');
+    check('24.32 数据变更后点击下载 → 409 路径提示数据已更新',
+      await waitIn(sidPex, "document.getElementById('toast').innerText.indexOf('已更新') >= 0", 6000),
+      await toastText(sidPex));
+    check('24.33 自动刷新后快照与余额已更新（rider-e 含新付款）',
+      await waitIn(sidPex, "document.querySelector('#pex-head').dataset.snapshot !== "
+        + JSON.stringify(snapClick), 6000) &&
+      (await evalIn(sidPex, "(document.querySelector('#pex-rider-rider-e')||{innerText:''}).innerText"))
+        .includes('¥1.00'));
+    eq('24.34 刷新后旧快照 CSV → 409、新快照 CSV → 200',
+      { old: 409, fresh: 200 },
+      await (async () => {
+        const oldR = await fetchIn(sidPex,
+          `/api/payroll/station/export.csv?period=${PERIOD24}&snapshot=${snapClick}`);
+        const fresh = await ds24('#pex-head', 'snapshot');
+        const newR = await fetchIn(sidPex,
+          `/api/payroll/station/export.csv?period=${PERIOD24}&snapshot=${fresh}`);
+        return { old: oldR.status, fresh: newR.status };
+      })());
+    check('24.35 第二十四节跑完后无未捕获的页面异常',
       pageErrors.length === 0, pageErrors.join(' | ').slice(0, 300));
   }
 

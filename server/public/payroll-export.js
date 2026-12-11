@@ -48,7 +48,8 @@
      数据变了（409 EXPORT_STALE）就重新拉取并重渲染，不承诺「旧页面配新文件」。 */
   async function downloadCsv(doc) {
     try {
-      var r = await fetch('/api/payroll/station/export.csv?period=' +
+      /* 走 Api.base：API 与静态页可能不同源，写死相对路径在分离部署下 404 */
+      var r = await fetch(Api.base + '/api/payroll/station/export.csv?period=' +
         encodeURIComponent(doc.period) + '&snapshot=' + encodeURIComponent(doc.snapshot),
         { credentials: 'include' });
       if (r.status === 409) {
